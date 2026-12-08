@@ -1,0 +1,139 @@
+# Architecture
+
+`ninja-panel` is a **working name** for the hub binary. The owner has not
+chosen the name (O1 is Open, see `DECISIONS.md`). Every other name for something
+that does not exist yet (a crate, a route, a table) is a proposal until the code
+exists. When the code disagrees with this document, the code is right and the
+document is corrected.
+
+```mermaid
+flowchart TD
+    UI["Panel UI in the browser"] -->|"one SSE stream, POST for actions"| HUB["Hub"]
+    HUB --> GH["GitHub API"]
+    HUB --> CF["Cloudflare Analytics API"]
+    HUB --> ING["ninja-ingest"]
+    HUB -->|"admin contract, over Tailscale"| SVC["Services that implement the contract"]
+    HUB -->|"admin contract, over Tailscale"| ADP["Adapters for software that cannot be changed"]
+    GH -->|"deploy.yml on the Proxmox runner"| ND["ninja-deploy on each host"]
+```
+
+## Parts
+
+| Part | Job |
+|---|---|
+| Hub | One process. Runs the collectors, keeps the last known state and rollups in SQLite, serves the UI, the JSON API and the SSE stream, checks sign-in, writes the audit log. |
+| GitHub collector | Repositories, default-branch CI, open pull requests, releases, deployments, commit statuses and workflow runs. Dispatches `deploy.yml` from P2. |
+| Contract poller | Calls `/admin/v1/status` and `/metrics` on each registered service and follows `/events` where a service offers it. |
+| Ingest reader | Reads per-host and per-service CPU, RAM and disk from `ninja-ingest`. Its routes today are `/hosts`, `/hosts/{host}/stats`, `/hosts/{host}/history`, `/hosts/{host}/alerts` and `/stats`. |
+| Cloudflare collector | R2 storage, operations and bandwidth per bucket, and request summaries per zone (P4). |
+| Adapters | Small shims that speak the contract for software that cannot be changed, for example the Minecraft server over RCON. Not scheduled yet. |
+
+## What the hub stores
+
+One SQLite file. Proposed tables:
+
+- `snapshots`: the last value from each source, with when it was fetched.
+- `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
+  for a limited time.
+- `audit`: one row for every action, refused or allowed.
+- `sessions` and `passkeys`.
+- `notifications`: an outbox for Discord lines, with a unique event key so that
+  a retry never sends twice.
+
+## What the hub never holds
+
+- A deploy SSH key. Hosts are changed only by `ninja-deploy`, called by the
+  runner.
+- An R2 or B2 key that can read or list objects.
+- A token that can write code. The GitHub App has no `Contents: write` unless O5
+  is answered yes.
+
+## Collection intervals (proposed)
+
+| Source | Interval |
+|---|---|
+| Service status over the contract | 5 to 10 seconds |
+| GitHub runs in progress | 5 seconds while a run the panel started is live |
+| GitHub releases, deployments, statuses, pull requests | 60 seconds |
+| `ninja-ingest` | 30 seconds |
+| Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request |
+
+## The hub's API for the UI
+
+Under `/api`, described by an OpenAPI document that the hub generates (as
+`riot-proxy` does with `utoipa`). The UI's TypeScript types are generated from
+it and a gate step fails when they are out of date.
+
+- `GET /api/stream` is the one SSE stream. It sends a full snapshot on connect,
+  then changes, each tagged with a topic (`repos`, `services`, `deploys`,
+  `hosts`, `storage`).
+- Read routes: `/api/repos`, `/api/services`, `/api/services/{name}`,
+  `/api/deploys`, `/api/hosts`, `/api/audit`.
+- Write routes arrive in P2 and P3 and each writes an audit row.
+
+## Security
+
+- **Network.** The hub and all admin listeners are on the tailnet only.
+  Tailscale ACLs let the owner's devices reach the hub and only the hub reach
+  the admin ports.
+- **Sign-in.** Passkey, then a server-side session in an `HttpOnly`, `Secure`,
+  `SameSite=Strict` cookie. Thirty days of sliding expiry and an absolute cap.
+  The SSE stream uses the same cookie. When the session ends the stream answers
+  `401` and the UI goes to sign-in and does not retry in a loop.
+  (Sign-in rests on D6, which is Proposed.)
+- **Step-up.** Deploying to production, any `step_up` action and any change to
+  the hub's own settings ask for a passkey check made in the last ten minutes.
+  (Step-up rests on D6, which is Proposed.)
+- **Service tokens.** One per service, hashed where the service stores it,
+  rotated by hand.
+- **Secrets.** Read from a root-owned environment file into memory. Never in the
+  repository, the config file, a log line or the audit log, not even partly.
+  Examples use obvious placeholders such as `<ACCOUNT_ID>`.
+- **Audit.** Every write route records who, what, the request, and whether it
+  was refused.
+
+## Deploys and releases through the existing pipeline
+
+The panel adds no second way to change a host.
+
+1. **Reading.** Latest version from GitHub releases. Whether it passed staging
+   from the `staging/smoke` commit status. What is live per environment from
+   GitHub deployments and `prod/deployed`. What a service really runs from the
+   `version` in its contract `status`. `ninja-deploy` also writes
+   `/srv/<service>/live.json` on the host; `ninja-monitor` does not report that
+   file today, and having it do so is a proposal for that repository.
+2. **Deploying.** The hub applies the same checks as `tools/ngf-deploy` in
+   `ninja-actions` (nothing to do if the version is live or a run is in
+   progress; refuse production unless the version passed staging or was live in
+   production before). It then dispatches `deploy.yml` with `env` and `version`
+   and follows the run. A rollback is a deploy of an older version.
+3. **Releasing.** A release page shows the commits since the last stable tag,
+   the state of CI and the version file. It refuses before a tag exists if the
+   tag would not match the version file. The tag itself follows O5.
+
+## Dependencies
+
+This list is proposed. It holds only what `docs/PLAN_HANDOFF.md` names, and it
+is settled with O3 (Open) and P0-02. It is not an approved list.
+
+- The hub: Rust, axum, tokio and rusqlite (Proposed, D8).
+- The UI: Svelte 5, Vite and Tailwind 4 (Proposed, D8).
+- serde, for the contract types (named by P0-04).
+
+The OpenAPI document is generated as `riot-proxy` does it, and the UI is
+embedded in the binary as `ninja-docs` does it. Which crates do that here is
+not chosen.
+
+## Service registry example
+
+The proposed shape of `config/services.example.toml`. The file itself is not
+created yet.
+
+```toml
+[[service]]
+name = "riot-proxy"
+repo = "NinjaGoldfinch/riot-proxy"
+ingest_host = "ngf-prod-syd1"
+admin_url = "http://<tailnet-name>:<port>/admin/v1"   # omitted until the service implements the contract
+deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
+```

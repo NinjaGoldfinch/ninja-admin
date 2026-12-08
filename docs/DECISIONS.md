@@ -1,0 +1,161 @@
+# Decisions
+
+Each decision has one of three statuses:
+
+- **Agreed**: the owner said yes.
+- **Proposed**: recommended, not yet confirmed. Do not treat a Proposed line as
+  decided.
+- **Open**: the owner must choose.
+
+If a task depends on an Open or Proposed line, say so in the plan you propose
+and stop at the plan gate. When the code disagrees with a document, the code is
+right and the document is corrected.
+
+## Decisions
+
+### D1
+
+The universal part is a small HTTP and JSON admin contract that any language can implement. The panel speaks only that contract and a few collectors.
+
+Status: Agreed.
+
+### D2
+
+Live data reaches the browser over one multiplexed SSE stream from the hub. Commands are ordinary POSTs. WebSockets are used only if an interactive console is ever added.
+
+Status: Agreed.
+
+### D3
+
+The browser talks only to the hub. The hub keeps the last known state of every source, so a restarting service shows as stale and not blank.
+
+Status: Agreed.
+
+### D4
+
+The hub and every service's admin listener are reachable only over Tailscale. Admin routes are served on a separate listener bound to the tailnet interface, never on the public port.
+
+Status: Agreed.
+
+### D5
+
+Hub to service calls carry a static bearer token per service, with separate `read` and `act` scopes, on top of the tailnet.
+
+Status: Agreed.
+
+### D6
+
+The owner signs in to the hub with a passkey. Sessions are server-side with a 30-day sliding expiry. Destructive actions ask for a fresh passkey check.
+
+Status: Proposed.
+
+### D7
+
+Cloudflare and R2 summaries come from one collector in the hub that reads Cloudflare's GraphQL Analytics API with an analytics-read token. The hub never holds a key that can read objects. Each service keeps its own R2 keys.
+
+Status: Agreed.
+
+### D8
+
+The hub is Rust (axum, tokio, rusqlite) and ships as one static binary. The UI is Svelte 5 with Vite and Tailwind 4, built to static files and embedded in the binary.
+
+Status: Proposed.
+
+### D9
+
+The panel is a new repository. It reads host metrics from `ninja-ingest` and does not collect them again.
+
+Status: Proposed.
+
+### D10
+
+Deploys stay in `ninja-actions`. The panel dispatches each repository's `deploy.yml` and follows the run. The hub holds no deploy SSH key.
+
+Status: Proposed.
+
+### D11
+
+`ninja-monitor` stays read-only. Every privileged change on a host goes through `ninja-deploy`.
+
+Status: Proposed.
+
+### D12
+
+Tagged releases move from the factory to the panel once the read-only views work. The factory keeps its own self-deploy.
+
+Status: Proposed.
+
+### D13
+
+The plan for `ninja-proxmox` becomes a module of the hub instead of a separate control plane.
+
+Status: Proposed.
+
+### D14
+
+The Discord status bot and the test-results view are hub modules, not repositories.
+
+Status: Proposed.
+
+## Open questions
+
+### O1
+
+Repository name and visibility.
+
+Recommendation: None given.
+
+Blocks: P0-01.
+
+Status: Open.
+
+### O2
+
+Which box runs the hub. It holds a GitHub App key and a Cloudflare token and has no public face.
+
+Recommendation: A Proxmox container at home, as the factory has. `ngf-mon-syd1` is a shared staging box.
+
+Blocks: P1-08.
+
+Status: Open.
+
+### O3
+
+Confirm D8, the language.
+
+Recommendation: Rust and TypeScript.
+
+Blocks: P0-02.
+
+Status: Open.
+
+### O4
+
+Who approves a production deploy.
+
+Recommendation: Keep GitHub's environment approval and link to it from the panel.
+
+Blocks: P2-04.
+
+Status: Open.
+
+### O5
+
+Whether the hub may create release tags. The owner's tags are SSH-signed and made locally; the REST API cannot sign.
+
+Recommendation: Keep tagging local: the panel shows the command and continues when the tag appears.
+
+Blocks: P3-03.
+
+Status: Open.
+
+### O6
+
+Who opens the version-bump pull request for repositories the factory does not manage.
+
+Recommendation: A `release-prep.yml` workflow in each repository, dispatched by the panel, using a GitHub App token so that CI runs on the pull request.
+
+Blocks: P3-05.
+
+Status: Open.
+

@@ -1,0 +1,17 @@
+{
+  "state": "degraded",
+  "version": "v2.12.0",
+  "started_at": "2026-12-01T00:00:00Z",
+  "checks": [
+    {
+      "id": "database",
+      "state": "ok",
+      "detail": ""
+    },
+    {
+      "id": "upstream",
+      "state": "degraded",
+      "detail": "slow responses"
+    }
+  ]
+}

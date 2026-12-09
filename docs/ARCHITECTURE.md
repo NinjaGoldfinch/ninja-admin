@@ -119,6 +119,9 @@ asked for first.
 - The hub: Rust, axum, tokio and rusqlite (Agreed, D8).
 - The UI: Svelte 5, Vite, Tailwind 4 and TypeScript (Agreed, D8).
 - serde, for the contract types (named by P0-04).
+- For the contract crate, agreed by the owner for P0-04: `serde_json`, and
+  `sha2` for the token digests; `axum` as its optional `server` feature.
+- Development only, for the contract crate's tests: `tokio` and `tower`.
 
 Development only: Biome, Vitest and TypeScript for `web/`, and rustfmt and
 clippy from the Rust toolchain.

@@ -36,10 +36,11 @@ test-frontend:
     npm --prefix web test
 
 test-rust:
-    cargo test --workspace --locked --offline
+    cargo test --workspace --all-features --locked --offline
 
 clippy:
-    cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+    cargo clippy -p ninja-admin-contract --all-targets --locked --offline -- -D warnings
 
 # Run the hub. P0-05 and P0-06 extend this.
 dev:

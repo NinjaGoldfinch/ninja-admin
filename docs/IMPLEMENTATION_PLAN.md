@@ -118,16 +118,16 @@ After: P0-02. Checked by: CI.
 
 Read: `docs/CONTRACT.md`. After: P0-02. Checked by: the gate.
 
-- [ ] Types for the manifest, status, metrics, an action call, an action result,
+- [x] Types for the manifest, status, metrics, an action call, an action result,
       an event and the error body, with serde.
-- [ ] One fixture file per type under `fixtures/contract/`, and a test that
+- [x] One fixture file per type under `fixtures/contract/`, and a test that
       reads each and writes it back unchanged.
-- [ ] A client ignores an unknown response field; a server type refuses an
+- [x] A client ignores an unknown response field; a server type refuses an
       unknown request field. Both are tested.
-- [ ] An optional `server` feature gives an axum router that serves `manifest`
+- [x] An optional `server` feature gives an axum router that serves `manifest`
       and `status` from a value the service supplies, and checks the bearer
       token and its scope.
-- [ ] `docs/CONTRACT.md` is corrected wherever the types had to differ.
+- [x] `docs/CONTRACT.md` is corrected wherever the types had to differ.
 
 ## P0-05 The hub skeleton
 

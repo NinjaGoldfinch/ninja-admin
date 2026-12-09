@@ -99,6 +99,9 @@ fn wrong_type_error_does_not_echo_the_value() {
         "{err}"
     );
     assert!(err.contains("line 1"), "{err}");
+    let err = parse(&format!("storage = \"a, expected {SECRET}\"\n{text}")).unwrap_err();
+    assert!(!err.contains(SECRET), "{err}");
+    assert!(err.contains("expected"), "{err}");
     let err = parse(&GOOD.replace("\"x.db\"", "12345678")).unwrap_err();
     assert!(!err.contains("12345678"), "{err}");
 }

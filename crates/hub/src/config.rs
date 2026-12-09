@@ -85,7 +85,7 @@ impl Config {
 fn redact(message: &str) -> String {
     for kind in ["invalid type", "invalid value"] {
         if message.starts_with(kind) {
-            return match message.find(", expected ") {
+            return match message.rfind(", expected ") {
                 Some(i) => format!("{kind}{}", &message[i..]),
                 None => kind.to_string(),
             };

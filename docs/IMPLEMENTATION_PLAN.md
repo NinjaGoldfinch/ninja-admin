@@ -134,14 +134,16 @@ Read: `docs/CONTRACT.md`. After: P0-02. Checked by: the gate.
 Read: `docs/ARCHITECTURE.md`; `ninja-monitor/ingest/src` for a small axum and
 rusqlite service in the same style. After: P0-04. Checked by: the gate.
 
-- [ ] The hub starts from a config file; an unknown key is an error that names
+- [x] The hub starts from a config file; an unknown key is an error that names
       the key.
-- [ ] It opens one SQLite file and applies numbered migrations in order.
-- [ ] `/healthz` and `/readyz` answer, and `/readyz` reports the version.
-- [ ] `--version` prints the version, and the release build embeds the commit.
-- [ ] The hub serves its own `/admin/v1/manifest` and `/status` through
+- [x] It opens one SQLite file and applies numbered migrations in order.
+- [x] `/healthz` and `/readyz` answer, and `/readyz` reports the version.
+- [x] `--version` prints the version, and the release build embeds the commit.
+      The commit comes from `NINJA_ADMIN_HUB_COMMIT` at compile time and is
+      `unknown` when unset.
+- [x] The hub serves its own `/admin/v1/manifest` and `/status` through
       `crates/contract`.
-- [ ] Secrets come from the environment file only and are never logged. A test
+- [x] Secrets come from the environment file only and are never logged. A test
       proves a secret value does not appear in the log output.
 
 ## P0-06 The web skeleton
@@ -182,6 +184,9 @@ Read: `ninja-monitor`'s `release.yml` and `deploy.yml`; `ninja-actions/README.md
       with `env` and `version` inputs, as the other repositories do.
 - [ ] A pull request that touches `release.yml` runs the build and publishes
       nothing.
+- [ ] `release.yml` sets `NINJA_ADMIN_HUB_COMMIT` and
+      `NINJA_ADMIN_HUB_BUILT_AT`, and the job fails unless the built binary's
+      `--version` shows the tagged commit.
 
 ---
 

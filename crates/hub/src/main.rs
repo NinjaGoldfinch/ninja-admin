@@ -1,20 +1,153 @@
-fn banner() -> String {
-    format!("ninja-admin-hub {}", env!("CARGO_PKG_VERSION"))
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use hub::build_info::{COMMIT, VERSION, version_line};
+use hub::config::Config;
+use hub::secrets::Secrets;
+
+const DEFAULT_CONFIG: &str = "/etc/ninja-admin/hub.toml";
+const USAGE: &str = "usage: ninja-admin-hub [--config <path>] [--check] [--version] [--help]";
+
+struct Args {
+    config: PathBuf,
+    check: bool,
 }
 
-fn main() {
-    println!("{}", banner());
+enum Parsed {
+    Run(Args),
+    Version,
+    Help,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn banner_names_the_hub_and_version() {
-        assert_eq!(
-            banner(),
-            format!("ninja-admin-hub {}", env!("CARGO_PKG_VERSION"))
-        );
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
+    let mut config = PathBuf::from(DEFAULT_CONFIG);
+    let mut check = false;
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--version" | "-V" => return Ok(Parsed::Version),
+            "--help" | "-h" => return Ok(Parsed::Help),
+            "--check" => check = true,
+            "--config" => {
+                config = PathBuf::from(args.next().ok_or("--config needs a path")?);
+            }
+            other => match other.strip_prefix("--config=") {
+                Some(path) => config = PathBuf::from(path),
+                None => return Err(format!("unknown argument `{other}`")),
+            },
+        }
     }
+    Ok(Parsed::Run(Args { config, check }))
+}
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("ninja-admin-hub: {message}");
+    ExitCode::from(2)
+}
+
+fn init_logging() {
+    let level = std::env::var("NINJA_ADMIN_HUB_LOG")
+        .ok()
+        .and_then(|v| v.parse::<tracing::Level>().ok())
+        .unwrap_or(tracing::Level::INFO);
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .init();
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(Parsed::Version) => {
+            println!("{}", version_line(VERSION, COMMIT));
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Run(a)) => a,
+        Err(e) => return fail(&format!("{e}\n{USAGE}")),
+    };
+    let config = match Config::load(&args.config) {
+        Ok(c) => c,
+        Err(e) => return fail(&e),
+    };
+    let secrets = match Secrets::from_env() {
+        Ok(s) => s,
+        Err(e) => return fail(&e.to_string()),
+    };
+    if args.check {
+        let token = if secrets.read_token_set() {
+            "set"
+        } else {
+            "unset"
+        };
+        println!("config ok; admin read token {token}");
+        return ExitCode::SUCCESS;
+    }
+    init_logging();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("cannot start the runtime: {e}")),
+    };
+    match runtime.block_on(run(config, secrets)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("cannot bind {addr}: {e}"))
+}
+
+async fn run(config: Config, secrets: Secrets) -> Result<(), String> {
+    let hub = hub::startup(&config, &secrets)?;
+    let public = bind(config.server.listen).await?;
+    let admin = bind(config.server.admin_listen).await?;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = tx.send(true);
+    });
+    let serve = |listener, router, mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = rx.wait_for(|stop| *stop).await;
+            })
+            .await
+    };
+    let (a, b) = tokio::join!(
+        serve(public, hub.public, rx.clone()),
+        serve(admin, hub.admin, rx)
+    );
+    a.map_err(|e| format!("main listener: {e}"))?;
+    b.map_err(|e| format!("admin listener: {e}"))?;
+    Ok(())
 }

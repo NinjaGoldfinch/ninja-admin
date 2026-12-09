@@ -1,0 +1,10 @@
+[package]
+name = "ninja-admin-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ninja-admin-hub"
+path = "src/main.rs"

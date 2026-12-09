@@ -93,14 +93,14 @@ code. Keep Agreed, Proposed and Open apart exactly as they are here.
 Read: `kage-recorder`'s `justfile` and `CLAUDE.md`; `riot-proxy`'s
 `rust-toolchain.toml`. After: P0-01, O3. Checked by: the gate.
 
-- [ ] A Cargo workspace with `crates/contract` and `crates/hub`, and a `web/`
+- [x] A Cargo workspace with `crates/contract` and `crates/hub`, and a `web/`
       package, each with one trivial passing test.
-- [ ] `rust-toolchain.toml` pins an exact version.
-- [ ] `just setup`, `just check` and `just dev` exist. `just check` runs
+- [x] `rust-toolchain.toml` pins an exact version.
+- [x] `just setup`, `just check` and `just dev` exist. `just check` runs
       formatting checks, lint, type checks, the frontend tests, the Rust tests
       and clippy with warnings as errors.
-- [ ] `just check` needs no network once `just setup` has run.
-- [ ] `CLAUDE.md` names `just check` as the gate.
+- [x] `just check` needs no network once `just setup` has run.
+- [x] `CLAUDE.md` names `just check` as the gate.
 
 ## P0-03 CI
 

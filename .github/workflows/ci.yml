@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p reports
-          cargo llvm-cov nextest --workspace --locked --profile ci \
+          cargo llvm-cov nextest --workspace --all-features --locked --profile ci \
             --ignore-run-fail --cobertura --output-path reports/coverage.xml
           cp target/nextest/ci/junit.xml reports/junit.xml
           ! grep -qE '<testsuites[^>]* (failures|errors)="[1-9]' reports/junit.xml

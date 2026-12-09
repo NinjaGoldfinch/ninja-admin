@@ -108,6 +108,15 @@ fn cargo_test_and_clippy_run_offline_and_locked() {
 }
 
 #[test]
+fn test_and_clippy_switch_on_every_feature() {
+    let justfile = repo_file("justfile");
+    let test = recipe_lines(&justfile, "test-rust");
+    assert!(test[0].contains("--all-features"), "{}", test[0]);
+    let clippy = recipe_lines(&justfile, "clippy");
+    assert!(clippy[0].contains("--all-features"), "{}", clippy[0]);
+}
+
+#[test]
 fn claude_md_commands_section_names_the_gate() {
     let claude = repo_file("CLAUDE.md");
     let section = claude

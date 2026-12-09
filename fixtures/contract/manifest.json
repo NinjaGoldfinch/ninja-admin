@@ -1,0 +1,39 @@
+{
+  "contract": "1",
+  "service": "riot-proxy",
+  "version": "v2.12.0",
+  "commit": "<sha>",
+  "built_at": "2026-12-01T00:00:00Z",
+  "capabilities": [
+    "status",
+    "metrics",
+    "events",
+    "actions",
+    "config"
+  ],
+  "metrics": [
+    {
+      "id": "cache_entries",
+      "label": "Cache entries",
+      "kind": "gauge",
+      "unit": "count"
+    },
+    {
+      "id": "requests_total",
+      "label": "Requests",
+      "kind": "counter",
+      "unit": "count"
+    }
+  ],
+  "actions": [
+    {
+      "id": "cache.flush",
+      "label": "Flush the cache",
+      "danger": "confirm",
+      "params": {
+        "properties": {},
+        "type": "object"
+      }
+    }
+  ]
+}

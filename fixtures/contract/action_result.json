@@ -1,0 +1,8 @@
+{
+  "run_id": "run-0001",
+  "request_id": "6f1c1a52-7c4e-4d0e-9a54-0f4f6c2b8a10",
+  "state": "succeeded",
+  "result": {
+    "flushed": 1234
+  }
+}

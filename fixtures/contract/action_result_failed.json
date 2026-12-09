@@ -1,0 +1,9 @@
+{
+  "run_id": "run-0002",
+  "request_id": "0b9d4c1e-2f3a-4b7c-8d6e-1a2b3c4d5e6f",
+  "state": "failed",
+  "error": {
+    "code": "bad_request",
+    "message": "unknown namespace"
+  }
+}

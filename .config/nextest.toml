@@ -1,0 +1,7 @@
+# Used by CI only: `cargo nextest --profile ci` writes
+# target/nextest/ci/junit.xml for the test-report action.
+[profile.ci]
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"

@@ -107,10 +107,12 @@ Read: `kage-recorder`'s `justfile` and `CLAUDE.md`; `riot-proxy`'s
 Read: `ninja-actions/README.md` ("Report contract"); `riot-proxy`'s `ci.yml`.
 After: P0-02. Checked by: CI.
 
-- [ ] `ci.yml` runs `just check` on pull requests and on `main`.
-- [ ] Test results are reported through `ninja-actions`' `test-report` action,
+- [x] `ci.yml` runs `just check` on pull requests and on `main`.
+- [x] Test results are reported through `ninja-actions`' `test-report` action,
       as `ninja-monitor`'s `ci.yml` does.
-- [ ] Actions are pinned as the other repositories pin them.
+      The report holds the Rust tests only. The Vitest results are not in it
+      yet, because that needs a dependency the owner has not agreed.
+- [x] Actions are pinned as the other repositories pin them.
 
 ## P0-04 The contract crate
 

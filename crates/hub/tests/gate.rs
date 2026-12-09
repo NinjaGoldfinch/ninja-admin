@@ -119,3 +119,82 @@ fn claude_md_commands_section_names_the_gate() {
         "the Commands section does not name `just check` as the gate"
     );
 }
+
+fn workflow_files() -> Vec<(String, String)> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+    {
+        let path = entry.expect("directory entry").path();
+        let ext = path.extension().and_then(|e| e.to_str());
+        if matches!(ext, Some("yml" | "yaml")) {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = fs::read_to_string(&path).expect("workflow is readable");
+            files.push((name, text));
+        }
+    }
+    files
+}
+
+/// Whether one `uses:` line is pinned the way this repository allows.
+fn uses_is_pinned(line: &str) -> bool {
+    let (value, comment) = match line.split_once('#') {
+        Some((v, c)) => (v.trim(), Some(c.trim())),
+        None => (line.trim(), None),
+    };
+    let value = value.trim_matches(['"', '\'']);
+    if value.starts_with("./") {
+        return true;
+    }
+    if value.starts_with("NinjaGoldfinch/ninja-actions/") && value.ends_with("@v1") {
+        return true;
+    }
+    let Some((name, sha)) = value.rsplit_once('@') else {
+        return false;
+    };
+    let version = comment
+        .and_then(|c| c.strip_prefix('v'))
+        .is_some_and(|c| c.starts_with(|ch: char| ch.is_ascii_digit()));
+    name.contains('/') && sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) && version
+}
+
+#[test]
+fn workflow_actions_are_pinned() {
+    let files = workflow_files();
+    assert!(
+        !files.is_empty(),
+        "no workflow file under .github/workflows"
+    );
+    for (name, text) in files {
+        for line in text.lines() {
+            let trimmed = line.trim_start().trim_start_matches("- ").trim_start();
+            if let Some(rest) = trimmed.strip_prefix("uses:") {
+                assert!(uses_is_pinned(rest), "{name}: unpinned action: {trimmed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pin_check_rejects_loose_references() {
+    let sha = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+    assert!(uses_is_pinned(&format!(" actions/checkout@{sha} # v7.0.1")));
+    assert!(uses_is_pinned(
+        " NinjaGoldfinch/ninja-actions/test-report@v1"
+    ));
+    assert!(uses_is_pinned(" ./.github/actions/x"));
+    assert!(!uses_is_pinned(" actions/checkout@v7"));
+    assert!(!uses_is_pinned(&format!(" actions/checkout@{sha}")));
+    assert!(!uses_is_pinned(
+        " NinjaGoldfinch/ninja-actions/test-report@main"
+    ));
+}
+
+#[test]
+fn ci_runs_the_gate_on_pull_requests_and_main() {
+    let ci = repo_file(".github/workflows/ci.yml");
+    assert!(ci.contains("\n  pull_request:"), "no pull_request trigger");
+    assert!(!ci.contains("pull_request_target"));
+    assert!(ci.contains("branches: [main]"), "no push to main");
+    assert!(ci.contains("run: just check"), "no `just check` step");
+}

@@ -6,6 +6,8 @@ Each decision has one of three statuses:
 - **Proposed**: recommended, not yet confirmed. Do not treat a Proposed line as
   decided.
 - **Open**: the owner must choose.
+- **Answered**: the owner has answered an open question, and the answer is
+  recorded in the decision it settles.
 
 If a task depends on an Open or Proposed line, say so in the plan you propose
 and stop at the plan gate. When the code disagrees with a document, the code is
@@ -57,9 +59,9 @@ Status: Agreed.
 
 ### D8
 
-The hub is Rust (axum, tokio, rusqlite) and ships as one static binary. The UI is Svelte 5 with Vite and Tailwind 4, built to static files and embedded in the binary.
+The hub is Rust (axum, tokio, rusqlite) and ships as one static binary. The UI is Svelte 5 with Vite, Tailwind 4 and TypeScript, built to static files and embedded in the binary.
 
-Status: Proposed.
+Status: Agreed.
 
 ### D9
 
@@ -107,7 +109,7 @@ Recommendation: None given.
 
 Blocks: P0-01.
 
-Status: Open.
+Status: Open. The owner has answered the name: `ninja-admin`. The visibility is still Open.
 
 ### O2
 
@@ -127,7 +129,7 @@ Recommendation: Rust and TypeScript.
 
 Blocks: P0-02.
 
-Status: Open.
+Status: Answered. The owner confirmed D8, so D8 is Agreed and P0-02 is no longer blocked.
 
 ### O4
 

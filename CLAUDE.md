@@ -32,12 +32,17 @@ around it silently.
 
 ## Commands
 
-None of these exists until P0-02 adds them. There are no tests or commands to
-run yet.
+The machine must already have `just`, rustup 1.28 or newer, and Node 22.12 or
+newer with npm. `just setup` does not install them.
 
-- `just setup` installs what it needs, with network.
-- `just check` is the gate. It runs with no network.
-- `just dev` is added by P0-02.
+- `just setup` installs the pinned Rust toolchain, fetches the Rust crates and
+  runs `npm ci` in `web/`. It needs network and runs once.
+- `just check` is the gate. It runs formatting, lint, type checks, the frontend
+  tests, the Rust tests and clippy with warnings as errors, and it needs no
+  network once `just setup` has run.
+- `just dev` runs the hub (`ninja-admin-hub`).
+- `just --list` shows every recipe. Each step of `just check` also runs alone
+  by its recipe name.
 
 ## Repository layout and conventions (proposed)
 

@@ -1,7 +1,7 @@
 # Architecture
 
-`ninja-panel` is a **working name** for the hub binary. The owner has not
-chosen the name (O1 is Open, see `DECISIONS.md`). Every other name for something
+The hub binary is `ninja-admin-hub`. The owner chose the name `ninja-admin`
+(O1, see `DECISIONS.md`). Every other name for something
 that does not exist yet (a crate, a route, a table) is a proposal until the code
 exists. When the code disagrees with this document, the code is right and the
 document is corrected.
@@ -113,12 +113,15 @@ The panel adds no second way to change a host.
 
 ## Dependencies
 
-This list is proposed. It holds only what `docs/PLAN_HANDOFF.md` names, and it
-is settled with O3 (Open) and P0-02. It is not an approved list.
+The owner has agreed the languages and frameworks below (D8). Anything else is
+asked for first.
 
-- The hub: Rust, axum, tokio and rusqlite (Proposed, D8).
-- The UI: Svelte 5, Vite and Tailwind 4 (Proposed, D8).
+- The hub: Rust, axum, tokio and rusqlite (Agreed, D8).
+- The UI: Svelte 5, Vite, Tailwind 4 and TypeScript (Agreed, D8).
 - serde, for the contract types (named by P0-04).
+
+Development only: Biome, Vitest and TypeScript for `web/`, and rustfmt and
+clippy from the Rust toolchain.
 
 The OpenAPI document is generated as `riot-proxy` does it, and the UI is
 embedded in the binary as `ninja-docs` does it. Which crates do that here is

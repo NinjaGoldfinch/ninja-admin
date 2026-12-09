@@ -16,6 +16,11 @@ pub fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), St
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| format!("cannot read schema version: {e}"))?;
     let have = migrations.len() as i64;
+    if current < 0 {
+        return Err(format!(
+            "database schema version {current} is not valid (it must not be negative)"
+        ));
+    }
     if current > have {
         return Err(format!(
             "database schema version {current} is newer than this binary ({have})"

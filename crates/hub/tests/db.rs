@@ -122,3 +122,15 @@ fn missing_directory_is_not_created_and_error_names_the_path() {
     assert!(err.contains("missing"), "{err}");
     assert!(!dir.join("missing").exists());
 }
+
+#[test]
+fn negative_user_version_is_refused() {
+    let dir = common::test_dir("db_negative");
+    let path = dir.join("hub.sqlite3");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("PRAGMA user_version = -1;").unwrap();
+    }
+    let err = Db::open(&path).err().expect("must refuse");
+    assert!(err.contains("-1"), "{err}");
+}

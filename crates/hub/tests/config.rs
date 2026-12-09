@@ -88,3 +88,17 @@ fn missing_file_is_an_error_naming_the_path() {
     let err = Config::load(std::path::Path::new("/nonexistent/hub.toml")).unwrap_err();
     assert!(err.contains("/nonexistent/hub.toml"), "{err}");
 }
+
+#[test]
+fn wrong_type_error_does_not_echo_the_value() {
+    let text = "[server]\nlisten = \"127.0.0.1:1\"\nadmin_listen = \"127.0.0.1:2\"\n";
+    let err = parse(&format!("storage = \"{SECRET}\"\n{text}")).unwrap_err();
+    assert!(!err.contains(SECRET), "{err}");
+    assert!(
+        err.contains("invalid type") && err.contains("expected"),
+        "{err}"
+    );
+    assert!(err.contains("line 1"), "{err}");
+    let err = parse(&GOOD.replace("\"x.db\"", "12345678")).unwrap_err();
+    assert!(!err.contains("12345678"), "{err}");
+}

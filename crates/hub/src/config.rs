@@ -40,12 +40,13 @@ impl Config {
         let config: Config = toml::from_str(text).map_err(|err| {
             // `Display` of the toml error prints the offending line, which
             // could be a secret: use the message and the line number only.
+            let message = redact(err.message());
             let line = err
                 .span()
                 .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
             match line {
-                Some(n) => format!("config {name}: line {n}: {}", err.message()),
-                None => format!("config {name}: {}", err.message()),
+                Some(n) => format!("config {name}: line {n}: {message}"),
+                None => format!("config {name}: {message}"),
             }
         })?;
         config.validate()?;
@@ -77,4 +78,18 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// serde quotes the unexpected value in `invalid type` and `invalid value`
+/// messages. Keep only what was expected.
+fn redact(message: &str) -> String {
+    for kind in ["invalid type", "invalid value"] {
+        if message.starts_with(kind) {
+            return match message.find(", expected ") {
+                Some(i) => format!("{kind}{}", &message[i..]),
+                None => kind.to_string(),
+            };
+        }
+    }
+    message.to_string()
 }

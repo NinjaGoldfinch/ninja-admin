@@ -131,3 +131,21 @@ fn binary_check_never_prints_the_value() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_value_is_an_error_naming_the_variable() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = common::test_dir("secrets_non_unicode");
+    let cfg = dir.join("hub.toml");
+    fs::write(&cfg, common::config_text(&dir.join("hub.sqlite3"))).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_ninja-admin-hub"))
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .env(READ_TOKEN_VAR, std::ffi::OsStr::from_bytes(b"\xff\xfe"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains(READ_TOKEN_VAR));
+}

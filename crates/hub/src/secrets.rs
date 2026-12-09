@@ -17,7 +17,23 @@ pub struct Secrets {
 #[derive(Debug)]
 pub struct SecretsError {
     pub variable: &'static str,
-    pub reason: TokenError,
+    pub reason: SecretsReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretsReason {
+    /// The value is not valid Unicode.
+    NotUnicode,
+    Token(TokenError),
+}
+
+impl fmt::Display for SecretsReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecretsReason::NotUnicode => f.write_str("the value is not valid Unicode"),
+            SecretsReason::Token(e) => e.fmt(f),
+        }
+    }
 }
 
 impl fmt::Display for SecretsError {
@@ -41,7 +57,7 @@ impl Secrets {
                     .with_sha256_hex(v.trim(), Scope::Read)
                     .map_err(|reason| SecretsError {
                         variable: READ_TOKEN_VAR,
-                        reason,
+                        reason: SecretsReason::Token(reason),
                     })?;
                 Ok(Secrets {
                     tokens,
@@ -52,6 +68,12 @@ impl Secrets {
     }
 
     pub fn from_env() -> Result<Secrets, SecretsError> {
+        if std::env::var_os(READ_TOKEN_VAR).is_some_and(|v| v.to_str().is_none()) {
+            return Err(SecretsError {
+                variable: READ_TOKEN_VAR,
+                reason: SecretsReason::NotUnicode,
+            });
+        }
         Secrets::from_lookup(|k| std::env::var(k).ok())
     }
 

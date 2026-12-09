@@ -97,3 +97,20 @@ fn unknown_argument_is_refused() {
     let o = bin().arg("--token=abc").output().unwrap();
     assert!(!o.status.success());
 }
+
+#[test]
+fn check_does_not_echo_a_string_given_where_a_table_is_expected() {
+    let dir = common::test_dir("cli_wrong_type");
+    let cfg = dir.join("hub.toml");
+    fs::write(&cfg, format!("storage = \"{SECRET}\"\n[server]\nlisten = \"127.0.0.1:1\"\nadmin_listen = \"127.0.0.1:2\"\n")).unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let t = text(&o);
+    assert!(!t.contains(SECRET), "{t}");
+    assert!(t.contains("expected"), "{t}");
+}

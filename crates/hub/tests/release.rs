@@ -550,8 +550,9 @@ fn release_sets_the_commit_and_build_time_and_checks_the_version() {
     let build = job(&release(), "build");
     let step = &build[pos(&build, "- name: Build the hub")..];
     let step = &step[..step.find("- name: The binary is static").unwrap()];
-    assert!(step.contains("NINJA_ADMIN_HUB_COMMIT: ${{ env.COMMIT }}"));
-    assert!(step.contains("NINJA_ADMIN_HUB_BUILT_AT: ${{ env.BUILT_AT }}"));
+    assert!(step.contains("export NINJA_ADMIN_HUB_COMMIT=\"$COMMIT\""));
+    assert!(step.contains("export NINJA_ADMIN_HUB_BUILT_AT=\"$BUILT_AT\""));
+    assert!(!step.contains("${{ env."));
     assert!(build.contains("COMMIT=$SHA"));
     assert!(build.contains("SHA: ${{ github.sha }}"));
     assert!(build.contains("git rev-parse HEAD"));

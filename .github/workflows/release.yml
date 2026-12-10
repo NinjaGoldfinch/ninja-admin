@@ -82,11 +82,13 @@ jobs:
       - name: Build the UI
         run: just npm-install build-web
 
+      # COMMIT and BUILT_AT come from GITHUB_ENV, which is process environment
+      # in later steps, not part of the `env` expression context.
       - name: Build the hub
-        env:
-          NINJA_ADMIN_HUB_COMMIT: ${{ env.COMMIT }}
-          NINJA_ADMIN_HUB_BUILT_AT: ${{ env.BUILT_AT }}
-        run: cargo build --release --locked -p ninja-admin-hub --target x86_64-unknown-linux-musl
+        run: |
+          export NINJA_ADMIN_HUB_COMMIT="$COMMIT"
+          export NINJA_ADMIN_HUB_BUILT_AT="$BUILT_AT"
+          cargo build --release --locked -p ninja-admin-hub --target x86_64-unknown-linux-musl
 
       - name: The binary is static
         run: |

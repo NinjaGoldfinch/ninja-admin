@@ -112,6 +112,19 @@ The panel adds no second way to change a host.
    the state of CI and the version file. It refuses before a tag exists if the
    tag would not match the version file. The tag itself follows O5.
 
+`release.yml` runs on a `v*` tag. It refuses a tag that is not the workspace
+version, builds the UI and then a static musl binary, checks that the binary
+serves the UI and shows the tagged commit, and publishes
+`ninja-admin-hub-x86_64-linux.tar.gz` (one top-level directory holding the
+binary and `version.json`) with `SHA256SUMS`. It then calls `deploy.yml` for
+`staging`. `deploy.yml` calls `NinjaGoldfinch/ninja-actions/deploy@v1` for the
+service `ninja-admin-hub`, in the environments `staging` and `prod`, with the
+secret `DEPLOY_SSH_KEY` and the variables `DEPLOY_HOST` and
+`DEPLOY_KNOWN_HOSTS`. The health URL on the host is `/readyz`, because it
+reports the version and `ninja-deploy` waits until that is the release. A
+healthy staging deploy sets `staging/smoke`, which `prod` requires; the hub has
+no public staging URL, so the host's own checks stand in for a smoke script.
+
 ## Dependencies
 
 The owner has agreed the languages and frameworks below (D8). Anything else is

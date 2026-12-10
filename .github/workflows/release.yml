@@ -1,0 +1,148 @@
+# Builds the static musl hub and, on a `v*` tag, publishes it and deploys it to
+# staging. A pull request that touches this file or its scripts runs the build
+# job only: nothing is published and the self-hosted runner is never used.
+# Outside actions are pinned by full commit SHA with a version comment;
+# NinjaGoldfinch/ninja-actions is pinned by its `v1` tag. Every value reaches a
+# `run:` block through `env:`, never through an expression.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - 'scripts/release-*.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A tag on a commit that fails `just check` publishes nothing.
+  ci:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: just
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: musl tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+
+      - name: Version and commit
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = push ]; then
+            VERSION="$(bash scripts/release-version.sh Cargo.toml "$REF_NAME")"
+          else
+            VERSION="$(bash scripts/release-version.sh Cargo.toml)"
+          fi
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            echo "::error::HEAD is not the commit that triggered the run"
+            exit 1
+          fi
+          {
+            echo "VERSION=$VERSION"
+            echo "COMMIT=$SHA"
+            echo "BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >>"$GITHUB_ENV"
+
+      - name: Build the UI
+        run: just npm-install build-web
+
+      - name: Build the hub
+        env:
+          NINJA_ADMIN_HUB_COMMIT: ${{ env.COMMIT }}
+          NINJA_ADMIN_HUB_BUILT_AT: ${{ env.BUILT_AT }}
+        run: cargo build --release --locked -p ninja-admin-hub --target x86_64-unknown-linux-musl
+
+      - name: The binary is static
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/ninja-admin-hub
+          file "$bin"
+          file "$bin" | grep -Eq 'static(ally|-pie) linked'
+
+      - name: The binary shows the commit
+        run: bash scripts/release-check-version.sh target/x86_64-unknown-linux-musl/release/ninja-admin-hub "${VERSION#v}" "$COMMIT"
+
+      - name: The binary serves the UI
+        run: bash scripts/release-smoke.sh target/x86_64-unknown-linux-musl/release/ninja-admin-hub web/dist "${VERSION#v}" "$COMMIT"
+
+      - name: Package
+        run: bash scripts/release-package.sh target/x86_64-unknown-linux-musl/release/ninja-admin-hub "$VERSION" "$COMMIT" "$BUILT_AT" dist
+
+      - name: Keep the release files
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [ci, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+
+      - name: Check the checksums
+        run: sha256sum --strict -c SHA256SUMS
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" --generate-notes \
+            ninja-admin-hub-x86_64-linux.tar.gz SHA256SUMS
+
+  staging:
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      statuses: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      env: staging
+      version: ${{ github.ref_name }}
+    secrets: inherit

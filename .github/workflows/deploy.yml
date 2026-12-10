@@ -1,0 +1,88 @@
+# Deploys a published release through NinjaGoldfinch/ninja-actions, as the
+# other repositories do. The host, its known-hosts line and the SSH key come
+# from the environment (`vars.DEPLOY_HOST`, `vars.DEPLOY_KNOWN_HOSTS`,
+# `secrets.DEPLOY_SSH_KEY`); no host is named here.
+#
+# This differs from the other repositories in one way: they run a smoke script
+# from the runner against a public staging URL. The hub has no public staging
+# URL, so the host's own checks stand in for it: ninja-deploy waits for
+# /readyz to report the new version, then fetches the smoke URL. A healthy
+# staging deploy therefore sets `staging/smoke`, which prod requires.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Environment to deploy to
+        type: choice
+        options: [staging, prod]
+        default: staging
+      version:
+        description: Release tag, for example v0.1.0
+        type: string
+        required: true
+      break_glass:
+        description: Reason, to deploy to prod without a passing staging/smoke
+        type: string
+        required: false
+  workflow_call:
+    inputs:
+      env:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SERVICE: ninja-admin-hub
+  ASSET: ninja-admin-hub-x86_64-linux.tar.gz
+
+jobs:
+  check:
+    runs-on: [self-hosted, linux, proxmox]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check the inputs
+        env:
+          TARGET: ${{ inputs.env }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$TARGET" in
+            staging | prod) ;;
+            *) echo "::error::env must be staging or prod"; exit 1 ;;
+          esac
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::version must be a v<major>.<minor>.<patch> tag"
+            exit 1
+          fi
+
+  deploy:
+    needs: check
+    runs-on: [self-hosted, linux, proxmox]
+    timeout-minutes: 20
+    environment: ${{ inputs.env }}
+    concurrency:
+      group: deploy-${{ inputs.env }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: NinjaGoldfinch/ninja-actions/deploy@v1
+        with:
+          service: ${{ env.SERVICE }}
+          version: ${{ inputs.version }}
+          asset: ${{ env.ASSET }}
+          host: ${{ vars.DEPLOY_HOST }}
+          known-hosts: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          set-status: ${{ inputs.env == 'prod' && 'prod/deployed' || 'staging/smoke' }}
+          require-status: ${{ inputs.env == 'prod' && 'staging/smoke prod/deployed' || '' }}
+          unverified-reason: ${{ inputs.env == 'prod' && inputs.break_glass || '' }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}

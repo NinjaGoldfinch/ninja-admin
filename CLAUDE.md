@@ -58,6 +58,7 @@ crates/hub/          the hub binary
 web/                 Svelte 5, Vite, Tailwind 4, ninja-design tokens; built to web/dist
 fixtures/            recorded GitHub, Cloudflare, ingest and contract responses
 config/              services.example.toml, hub.example.toml, hub.dev.toml
+scripts/             the release workflow's checks and packaging, run as `bash scripts/<name>.sh`
 docs/                CONTRACT.md, ARCHITECTURE.md, DECISIONS.md, IMPLEMENTATION_PLAN.md
 .github/workflows/   ci.yml, release.yml, deploy.yml
 justfile  CLAUDE.md  README.md  rust-toolchain.toml

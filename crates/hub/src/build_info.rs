@@ -18,13 +18,14 @@ pub const BUILT_AT: &str = match option_env!("NINJA_ADMIN_HUB_BUILT_AT") {
     None => "1970-01-01T00:00:00Z",
 };
 
-/// `unknown`, or 7 to 40 lowercase hexadecimal characters.
+/// `unknown`, or 7 to 64 lowercase hexadecimal characters (64 is a full
+/// SHA-256 commit id).
 pub const fn is_commit(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() == 7 && b[0] == b'u' && b[1] == b'n' && b[2] == b'k' && b[3] == b'n' {
         return b[4] == b'o' && b[5] == b'w' && b[6] == b'n';
     }
-    if b.len() < 7 || b.len() > 40 {
+    if b.len() < 7 || b.len() > 64 {
         return false;
     }
     let mut i = 0;
@@ -62,7 +63,7 @@ pub const fn is_built_at(s: &str) -> bool {
 
 const _: () = assert!(
     is_commit(COMMIT),
-    "NINJA_ADMIN_HUB_COMMIT must be `unknown` or 7 to 40 lowercase hex characters"
+    "NINJA_ADMIN_HUB_COMMIT must be `unknown` or 7 to 64 lowercase hex characters"
 );
 const _: () = assert!(
     is_built_at(BUILT_AT),
@@ -82,7 +83,8 @@ mod tests {
         assert!(is_commit("unknown"));
         assert!(is_commit("c7d3675"));
         assert!(is_commit(&"a".repeat(40)));
-        assert!(!is_commit(&"a".repeat(41)));
+        assert!(is_commit(&"a".repeat(64)));
+        assert!(!is_commit(&"a".repeat(65)));
         assert!(!is_commit("abc123"));
         assert!(!is_commit("C7D3675"));
         assert!(!is_commit("c7d367g"));

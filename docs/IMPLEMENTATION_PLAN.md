@@ -178,15 +178,15 @@ Read: `docs/ARCHITECTURE.md` ("Parts"). After: P0-05. Checked by: the gate.
 Read: `ninja-monitor`'s `release.yml` and `deploy.yml`; `ninja-actions/README.md`
 ("Deploys"). After: P0-06. Checked by: CI.
 
-- [ ] `release.yml` refuses a tag that does not match the workspace version.
-- [ ] It builds a static musl binary and publishes
+- [x] `release.yml` refuses a tag that does not match the workspace version.
+- [x] It builds a static musl binary and publishes
       `<name>-x86_64-linux.tar.gz` with one top-level directory holding the
       binary and `version.json`, and a checksums file.
-- [ ] `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`
+- [x] `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`
       with `env` and `version` inputs, as the other repositories do.
-- [ ] A pull request that touches `release.yml` runs the build and publishes
+- [x] A pull request that touches `release.yml` runs the build and publishes
       nothing.
-- [ ] `release.yml` sets `NINJA_ADMIN_HUB_COMMIT` and
+- [x] `release.yml` sets `NINJA_ADMIN_HUB_COMMIT` and
       `NINJA_ADMIN_HUB_BUILT_AT`, and the job fails unless the built binary's
       `--version` shows the tagged commit.
 

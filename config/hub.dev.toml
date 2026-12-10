@@ -1,0 +1,8 @@
+# For `just dev`: loopback only, and a database under target/.
+
+[server]
+listen = "127.0.0.1:8480"
+admin_listen = "127.0.0.1:8481"
+
+[storage]
+database = "target/hub-dev.sqlite3"

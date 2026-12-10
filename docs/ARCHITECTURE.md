@@ -30,7 +30,8 @@ flowchart TD
 
 ## What the hub stores
 
-One SQLite file. Proposed tables:
+One SQLite file. Only `meta` exists so far (a key and value table, migration
+1). The other tables are still proposed:
 
 - `snapshots`: the last value from each source, with when it was fetched.
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
@@ -122,6 +123,11 @@ asked for first.
 - For the contract crate, agreed by the owner for P0-04: `serde_json`, and
   `sha2` for the token digests; `axum` as its optional `server` feature.
 - Development only, for the contract crate's tests: `tokio` and `tower`.
+- For the hub, agreed by the owner for P0-05: `toml` (the config file),
+  `tracing` and `tracing-subscriber` (logging). rusqlite is used with its
+  `bundled` feature, so SQLite is compiled into the one static binary. The
+  hub uses the contract crate's `server` feature.
+- Development only, for the hub's tests: `tower` and `serde_json`.
 
 Development only: Biome, Vitest and TypeScript for `web/`, and rustfmt and
 clippy from the Rust toolchain.
@@ -129,6 +135,31 @@ clippy from the Rust toolchain.
 The OpenAPI document is generated as `riot-proxy` does it, and the UI is
 embedded in the binary as `ninja-docs` does it. Which crates do that here is
 not chosen.
+
+## The hub process
+
+- **Config file.** `--config <path>`, default `/etc/ninja-admin/hub.toml`.
+  Keys: `server.listen`, `server.admin_listen` and `storage.database`. Unknown
+  keys are errors. No key holds a secret, and an error names the key and the
+  line but never prints the file's text. Examples: `config/hub.example.toml`
+  and `config/hub.dev.toml`.
+- **Two listeners.** `listen` serves `/healthz` and `/readyz` and nothing under
+  `/admin/v1`. `admin_listen` serves the hub's own `/admin/v1/manifest` and
+  `/admin/v1/status` through the contract crate (D4). The two must differ, and
+  neither may be `0.0.0.0` or `::`: at deploy the admin listener binds the
+  tailnet address, so the unit must start after Tailscale.
+- **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
+  `ready`, `version`, `commit` and the schema version, with 503 if the
+  database does not answer.
+- **Build information.** `NINJA_ADMIN_HUB_COMMIT` and `NINJA_ADMIN_HUB_BUILT_AT`
+  are read at compile time and checked then. They are `unknown` and
+  `1970-01-01T00:00:00Z` when unset. The release workflow (P0-08) sets them.
+  `--version` prints `ninja-admin-hub <version> (<commit>)`.
+- **Secrets.** systemd reads the root-owned environment file; the hub reads its
+  own process environment and never opens that file. The one variable is
+  `NINJA_ADMIN_HUB_READ_TOKEN_SHA256`, the hex SHA-256 digest of the hub's own
+  `read` token. Unset means every admin request is refused. The value is never
+  printed or logged. `--check` loads the config and secrets and exits.
 
 ## Service registry example
 

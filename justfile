@@ -42,6 +42,7 @@ clippy:
     cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
     cargo clippy -p ninja-admin-contract --all-targets --locked --offline -- -D warnings
 
-# Run the hub. P0-05 and P0-06 extend this.
+# Run the hub. P0-06 extends this.
 dev:
-    cargo run --locked -p ninja-admin-hub
+    mkdir -p target
+    cargo run --locked -p ninja-admin-hub -- --config config/hub.dev.toml

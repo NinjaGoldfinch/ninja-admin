@@ -1,0 +1,13 @@
+# The hub's config file. Install it as /etc/ninja-admin/hub.toml.
+# Unknown keys are errors. No secret belongs here: the hub's token digest comes
+# from the environment (NINJA_ADMIN_HUB_READ_TOKEN_SHA256).
+
+[server]
+# The main listener: /healthz and /readyz.
+listen = "127.0.0.1:8480"
+# The admin listener serves /admin/v1 only. Replace this loopback address with
+# the hub's own tailnet address. 0.0.0.0 and :: are refused.
+admin_listen = "127.0.0.1:8481"
+
+[storage]
+database = "/var/lib/ninja-admin/hub.sqlite3"

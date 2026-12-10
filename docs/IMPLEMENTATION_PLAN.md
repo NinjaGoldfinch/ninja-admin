@@ -151,13 +151,15 @@ rusqlite service in the same style. After: P0-04. Checked by: the gate.
 Read: `ninja-design`'s `README.md` and `tokens/`; `ninja-docs` for how it embeds
 assets with `include_dir`. After: P0-05. Checked by: the gate.
 
-- [ ] `web/` is Svelte 5 with Vite and Tailwind 4, and takes its colours, type
-      and spacing from `ninja-design`'s tokens.
-- [ ] `just check` builds it to static files and the hub binary embeds and
+- [x] `web/` is Svelte 5 with Vite and Tailwind 4, and takes its colours and
+      type from `ninja-design`'s tokens and its spacing from Tailwind's 4px
+      `--spacing` unit, as `ninja-design`'s DESIGN.md sets out (ninja-design
+      0.2.0 has no spacing token).
+- [x] `just check` builds it to static files and the hub binary embeds and
       serves them. No Node runtime is needed to run the hub.
-- [ ] One empty shell page with the navigation: Repositories, Services,
+- [x] One empty shell page with the navigation: Repositories, Services,
       Deploys, Hosts, Storage, Audit.
-- [ ] A screenshot test covers the shell, in the way `kage-recorder`'s gate
+- [x] A screenshot test covers the shell, in the way `kage-recorder`'s gate
       does.
 
 ## P0-07 Fixtures and fakes

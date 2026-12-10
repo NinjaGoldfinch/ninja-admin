@@ -128,13 +128,23 @@ asked for first.
   `bundled` feature, so SQLite is compiled into the one static binary. The
   hub uses the contract crate's `server` feature.
 - Development only, for the hub's tests: `tower` and `serde_json`.
+- For the hub, agreed by the owner for P0-06: `include_dir` 0.7.4, which embeds
+  `web/dist` in the binary.
+- For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
+  `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
+  `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
+  5.1.2, `playwright` 1.65.2 (the browser on the build box is its headless
+  shell), `@fontsource/ibm-plex-sans` 5.3.1 and `ninja-design` 0.2.0 (not on
+  npm; installed from git by its 64-character SHA-256 commit ref).
 
 Development only: Biome, Vitest and TypeScript for `web/`, and rustfmt and
 clippy from the Rust toolchain.
 
 The OpenAPI document is generated as `riot-proxy` does it, and the UI is
-embedded in the binary as `ninja-docs` does it. Which crates do that here is
-not chosen.
+embedded in the binary as `ninja-docs` does it: `include_dir` embeds
+`web/dist`, and `crates/hub/build.rs` points the embed at an empty directory,
+with a cargo warning, when `web/dist/index.html` is missing, so a fresh clone
+still compiles. The OpenAPI crate is not chosen.
 
 ## The hub process
 
@@ -144,7 +154,9 @@ not chosen.
   line but never prints the file's text. Examples: `config/hub.example.toml`
   and `config/hub.dev.toml`.
 - **Two listeners.** `listen` serves `/healthz` and `/readyz` and nothing under
-  `/admin/v1`. `admin_listen` serves the hub's own `/admin/v1/manifest` and
+  `/admin/v1`. It also serves the embedded UI at `/` and `/assets/…`. The UI
+  uses hash routes and there is no `index.html` fallback, so any other path is
+  404. The admin listener never serves the UI. `admin_listen` serves the hub's own `/admin/v1/manifest` and
   `/admin/v1/status` through the contract crate (D4). The two must differ, and
   neither may be `0.0.0.0` or `::`: at deploy the admin listener binds the
   tailnet address, so the unit must start after Tailscale.

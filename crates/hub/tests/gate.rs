@@ -74,6 +74,8 @@ fn check_runs_every_step_in_order() {
             "lint",
             "typecheck",
             "test-frontend",
+            "test-screenshots",
+            "build-web",
             "test-rust",
             "clippy"
         ]
@@ -206,4 +208,83 @@ fn ci_runs_the_gate_on_pull_requests_and_main() {
     assert!(!ci.contains("pull_request_target"));
     assert!(ci.contains("branches: [main]"), "no push to main");
     assert!(ci.contains("run: just check"), "no `just check` step");
+}
+
+fn package_json() -> String {
+    repo_file("web/package.json")
+}
+
+#[test]
+fn build_web_builds_the_ui_before_the_rust_steps() {
+    let justfile = repo_file("justfile");
+    assert_eq!(
+        recipe_lines(&justfile, "build-web"),
+        ["npm --prefix web run build"]
+    );
+    let header = justfile
+        .lines()
+        .find(|l| l.starts_with("check:"))
+        .expect("recipe `check` is missing");
+    let steps: Vec<&str> = header
+        .trim_start_matches("check:")
+        .split_whitespace()
+        .collect();
+    let at = |name: &str| steps.iter().position(|s| *s == name).unwrap();
+    assert!(at("build-web") < at("test-rust"));
+    assert!(at("build-web") < at("clippy"));
+    let dev = justfile
+        .lines()
+        .find(|l| l.starts_with("dev:"))
+        .expect("recipe `dev` is missing");
+    assert!(dev.contains("build-web"), "{dev}");
+}
+
+#[test]
+fn setup_installs_only_the_headless_shell() {
+    let justfile = repo_file("justfile");
+    let header = justfile
+        .lines()
+        .find(|l| l.starts_with("setup:"))
+        .expect("recipe `setup` is missing");
+    assert!(header.contains("playwright-browser"), "{header}");
+    assert_eq!(
+        recipe_lines(&justfile, "playwright-browser"),
+        ["npm --prefix web run playwright:install"]
+    );
+    assert!(package_json().contains("\"playwright install --only-shell chromium\""));
+}
+
+#[test]
+fn playwright_is_pinned_to_the_browser_on_the_box() {
+    assert!(package_json().contains("\"playwright\": \"1.65.2\""));
+}
+
+#[test]
+fn screenshot_suite_is_strict_and_has_a_reference_image() {
+    let config = repo_file("web/vitest.screenshots.config.ts");
+    for needle in [
+        "...process.env",
+        "FONTCONFIG_FILE",
+        "headless: true",
+        "allowedMismatchedPixels: 0",
+        "threshold: 0.1",
+    ] {
+        assert!(config.contains(needle), "config lacks {needle}");
+    }
+    let package = package_json();
+    let script = package
+        .lines()
+        .find(|l| l.contains("\"test:screenshots\""))
+        .expect("no test:screenshots script");
+    assert!(script.contains("--update=none"), "{script}");
+    let update = package
+        .lines()
+        .find(|l| l.contains("\"screenshots\""))
+        .expect("no screenshots script");
+    assert!(update.contains("--update\""), "{update}");
+    let fonts = repo_file("web/fixtures/fonts/screenshots.fonts.conf");
+    assert!(!fonts.contains("<dir"), "fontconfig lists a font directory");
+    assert!(!fonts.contains("<include"), "fontconfig includes a file");
+    let png = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/screenshots/shell.png");
+    assert!(png.is_file(), "web/screenshots/shell.png is missing");
 }

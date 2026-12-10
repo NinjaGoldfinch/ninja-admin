@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod routes;
 pub mod secrets;
+pub mod web;
 
 use axum::Router;
 
@@ -30,6 +31,9 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
         schema,
         "ninja-admin-hub starting"
     );
+    if !web::is_built() {
+        tracing::warn!("the web UI is not built into this binary: run `just build-web`");
+    }
     if secrets.read_token_set() {
         tracing::info!("admin read token is set");
     } else {

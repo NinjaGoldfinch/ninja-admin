@@ -1,0 +1,36 @@
+import { mount } from "svelte";
+import { expect, test } from "vitest";
+import { page } from "vitest/browser";
+import "../styles";
+import { SECTIONS } from "./nav";
+import Shell from "./Shell.svelte";
+
+test("the shell renders with the bundled font and six section links", async () => {
+	await document.fonts.load('400 14px "IBM Plex Sans"');
+	await document.fonts.load('500 14px "IBM Plex Sans"');
+	await document.fonts.ready;
+	mount(Shell, { target: document.body, props: { current: "repositories" } });
+	await document.fonts.ready;
+	expect(document.fonts.check('400 14px "IBM Plex Sans"')).toBe(true);
+	expect(document.fonts.check('500 14px "IBM Plex Sans"')).toBe(true);
+
+	const links = [...document.querySelectorAll('nav[aria-label="Sections"] a')];
+	expect(links.map((a) => a.textContent?.trim())).toEqual(
+		SECTIONS.map((s) => s.label),
+	);
+	expect(links.map((a) => a.getAttribute("href"))).toEqual(
+		SECTIONS.map((s) => `#/${s.id}`),
+	);
+	expect(links.map((a) => a.getAttribute("aria-current"))).toEqual([
+		"page",
+		null,
+		null,
+		null,
+		null,
+		null,
+	]);
+
+	await expect
+		.element(page.elementLocator(document.body))
+		.toMatchScreenshot("shell");
+});

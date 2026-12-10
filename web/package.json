@@ -9,12 +9,26 @@
 	"scripts": {
 		"check": "biome ci .",
 		"format": "biome check --write .",
-		"typecheck": "tsc --noEmit",
-		"test": "vitest run"
+		"typecheck": "tsc --noEmit && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+		"test": "vitest run",
+		"build": "vite build",
+		"test:screenshots": "vitest run --config vitest.screenshots.config.ts --update=none",
+		"screenshots": "vitest run --config vitest.screenshots.config.ts --update",
+		"playwright:install": "playwright install --only-shell chromium"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.5.14",
+		"@fontsource/ibm-plex-sans": "5.3.1",
+		"@sveltejs/vite-plugin-svelte": "7.3.3",
+		"@tailwindcss/vite": "4.3.5",
+		"@vitest/browser-playwright": "5.1.2",
+		"ninja-design": "github:NinjaGoldfinch/ninja-design#4f802cea03c627b241cea843a2984acbd2beeec47e4a59cb53daaba58246768e",
+		"playwright": "1.65.2",
+		"svelte": "5.60.2",
+		"svelte-check": "4.7.9",
+		"tailwindcss": "4.3.5",
 		"typescript": "~6.0.3",
+		"vite": "8.4.2",
 		"vitest": "^5.0.2"
 	}
 }

@@ -36,11 +36,17 @@ The machine must already have `just`, rustup 1.28 or newer, and Node 22.12 or
 newer with npm. `just setup` does not install them.
 
 - `just setup` installs the pinned Rust toolchain, fetches the Rust crates and
-  runs `npm ci` in `web/`. It needs network and runs once.
+  runs `npm ci` in `web/`. It also installs Playwright's Chromium headless
+  shell (`playwright install --only-shell chromium`). It needs network and runs
+  once.
 - `just check` is the gate. It runs formatting, lint, type checks, the frontend
-  tests, the Rust tests and clippy with warnings as errors, and it needs no
-  network once `just setup` has run.
-- `just dev` runs the hub (`ninja-admin-hub`).
+  tests, the Linux-only screenshot test, a build of the UI to `web/dist`, the
+  Rust tests and clippy with warnings as errors, and it needs no network once
+  `just setup` has run. The UI is built before the Rust steps because the hub
+  embeds it.
+- `just screenshots` regenerates the reference image in `web/screenshots`.
+  Review the PNG before you commit it.
+- `just dev` builds the UI and runs the hub (`ninja-admin-hub`).
 - `just --list` shows every recipe. Each step of `just check` also runs alone
   by its recipe name.
 

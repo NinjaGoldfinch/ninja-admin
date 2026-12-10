@@ -55,6 +55,7 @@ pub fn public_router(db: Db) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state(db)
+        .merge(crate::web::router())
 }
 
 pub fn admin_router(db: Db, tokens: Tokens) -> Router {

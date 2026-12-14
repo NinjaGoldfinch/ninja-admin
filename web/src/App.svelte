@@ -1,5 +1,6 @@
 <script lang="ts">
 import Deploys from "./lib/Deploys.svelte";
+import Hosts from "./lib/Hosts.svelte";
 import { sectionFromHash } from "./lib/nav";
 import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
@@ -32,6 +33,8 @@ $effect(() => {
 		<Deploys {stream} />
 	{:else if section.id === "services"}
 		<Services {stream} />
+	{:else if section.id === "hosts"}
+		<Hosts {stream} />
 	{:else}
 		<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
 	{/if}

@@ -37,7 +37,7 @@ key `stream.last_event_id`. `snapshots` holds the last value from each source:
 (milliseconds since the epoch), `error` and `error_at_ms`. A source that has
 never answered has a row with an error and no body, and a failed fetch changes
 only the error, so the old body and its fetch time stay. The sources so far are
-`github`, `contract` and `ingest`.
+`github`, `contract`, `ingest` and `board`.
 
 The `contract` source (P1-04) has one key for each configured service,
 `service/{name}`. Its body is always written from the parsed contract types,

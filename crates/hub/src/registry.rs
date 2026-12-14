@@ -192,6 +192,169 @@ impl<'de> Deserialize<'de> for AdminUrl {
     }
 }
 
+/// Why an ingest URL was refused. The text is fixed and never holds the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestUrlError {
+    Scheme,
+    Host,
+    Port,
+    Path,
+    Characters,
+    PlainHttp,
+}
+
+impl fmt::Display for IngestUrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Path => "must have no path",
+            Self::Scheme => "must begin with http:// or https:// in lower case",
+            Self::Host => "must name a lower-case DNS name, an IPv4 address or a bracketed IPv6 address",
+            Self::Port => "has a port that is not 1 to 65535 in digits",
+            Self::Characters => "holds a character that is not allowed (no userinfo, query, fragment, escape or space)",
+            Self::PlainHttp => {
+                "uses plain http for a host outside the tailnet and this machine: use https or a tailnet name"
+            }
+        })
+    }
+}
+
+impl std::error::Error for IngestUrlError {}
+
+impl From<AdminUrlError> for IngestUrlError {
+    fn from(e: AdminUrlError) -> Self {
+        match e {
+            AdminUrlError::Scheme => Self::Scheme,
+            AdminUrlError::Host => Self::Host,
+            AdminUrlError::Port => Self::Port,
+            AdminUrlError::Path => Self::Path,
+            AdminUrlError::Characters => Self::Characters,
+            AdminUrlError::PlainHttp => Self::PlainHttp,
+        }
+    }
+}
+
+/// The three requests the hub makes of `ninja-ingest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestPath<'a> {
+    Hosts,
+    Stats(&'a str),
+    Alerts(&'a str),
+}
+
+/// How many alert events one `alerts` request asks for. A hundred events fit
+/// the body cap of the service wire.
+pub const ALERT_LIMIT: u32 = 100;
+
+/// The base URL of `ninja-ingest`, kept as its parts: scheme, host and port.
+/// It has no path, and every request URL is built from the parts and one of
+/// three fixed shapes. The one value from an answer that reaches a path is a
+/// host name from the list, and only after [`valid_ingest_host`] passed it:
+/// letters, digits, `.` and `-`, so it cannot hold `/`, `%`, `?` or `#`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IngestUrl {
+    https: bool,
+    host: String,
+    port: Option<u16>,
+}
+
+impl IngestUrl {
+    /// Checks `text`: the rules of [`AdminUrl`], with an empty path (or one
+    /// `/`) in place of `/admin/v1`.
+    pub fn parse(text: &str) -> Result<IngestUrl, IngestUrlError> {
+        if !text.chars().all(|c| c.is_ascii_graphic()) {
+            return Err(IngestUrlError::Characters);
+        }
+        let (https, rest) = if let Some(r) = text.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = text.strip_prefix("http://") {
+            (false, r)
+        } else {
+            return Err(IngestUrlError::Scheme);
+        };
+        if rest
+            .chars()
+            .any(|c| matches!(c, '@' | '?' | '#' | '%' | '\\'))
+        {
+            return Err(IngestUrlError::Characters);
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(i) => rest.split_at(i),
+            None => (rest, ""),
+        };
+        let (host_text, bracketed, port_text) = split_authority(authority)?;
+        let host = parse_host(host_text, bracketed)?;
+        let port = match port_text {
+            None => None,
+            Some(p) => Some(parse_port(p)?),
+        };
+        if !path.is_empty() && path != "/" {
+            return Err(IngestUrlError::Path);
+        }
+        if !https && !plain_http_allowed(&host) {
+            return Err(IngestUrlError::PlainHttp);
+        }
+        Ok(IngestUrl { https, host, port })
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.https
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.https { "https" } else { "http" }
+    }
+
+    /// `host` or `host:port`, with an IPv6 host in brackets.
+    pub fn authority(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
+    /// The URL of one request, checked to keep the scheme and the authority.
+    /// A host name that fails [`valid_ingest_host`] is refused.
+    pub fn join(&self, path: IngestPath<'_>) -> Result<Uri, SourceError> {
+        let refused = || SourceError::Refused("bad request URL".into());
+        let tail = match path {
+            IngestPath::Hosts => "/hosts".to_string(),
+            IngestPath::Stats(h) | IngestPath::Alerts(h) if !valid_ingest_host(h) => {
+                return Err(SourceError::Refused("bad host name".into()));
+            }
+            IngestPath::Stats(h) => format!("/hosts/{h}/stats"),
+            IngestPath::Alerts(h) => format!("/hosts/{h}/alerts?limit={ALERT_LIMIT}"),
+        };
+        let uri: Uri = format!("{}://{}{tail}", self.scheme(), self.authority())
+            .parse()
+            .map_err(|_| refused())?;
+        let same = uri.scheme_str() == Some(self.scheme())
+            && uri
+                .authority()
+                .is_some_and(|a| a.as_str() == self.authority());
+        if same { Ok(uri) } else { Err(refused()) }
+    }
+}
+
+// Not derived: only the scheme and the authority are printed.
+impl fmt::Debug for IngestUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IngestUrl({self})")
+    }
+}
+
+impl fmt::Display for IngestUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}://{}", self.scheme(), self.authority())
+    }
+}
+
+impl<'de> Deserialize<'de> for IngestUrl {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        IngestUrl::parse(&text).map_err(|e| serde::de::Error::custom(format!("ingest.url {e}")))
+    }
+}
+
 /// The host, whether it was in brackets, and the port text if there is one.
 fn split_authority(authority: &str) -> Result<(&str, bool, Option<&str>), AdminUrlError> {
     if let Some(inner) = authority.strip_prefix('[') {
@@ -291,7 +454,7 @@ fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn valid_ingest_host(host: &str) -> bool {
+pub(crate) fn valid_ingest_host(host: &str) -> bool {
     (1..=253).contains(&host.len())
         && host != "."
         && host != ".."

@@ -14,3 +14,10 @@ database = "/var/lib/ninja-admin/hub.sqlite3"
 
 # The services the hub watches are `[[service]]` tables in this file. See
 # services.example.toml for the keys and a first entry.
+
+# ninja-ingest, read for the Hosts screen. Its read routes take no token, so
+# there is no secret here. Scheme, host and optional port, with no path. Plain
+# http is for a tailnet name, a 100.64.0.0/10 address or this machine only.
+# Without this table the hosts collector does not run.
+# [ingest]
+# url = "http://<INGEST_TAILNET_NAME>:9091"

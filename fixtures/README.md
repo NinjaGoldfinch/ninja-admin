@@ -29,7 +29,9 @@ was recorded from a real system.
   reads.
 - `ingest/` follows `ingest/src/api.rs` and `src/sample.rs` in
   `NinjaGoldfinch/ninja-monitor`. The stats fixtures follow `Sample` in
-  `src/sample.rs`, plus `received_at`, with every field present.
+  `src/sample.rs`, plus `received_at`, with every field present. The fake
+  answers 404 (an unknown host) when `hosts/<host>/` does not exist, and 503
+  (no samples yet) when the directory has no `stats.json`.
 - `cloudflare/` follows the GraphQL Analytics documentation. It uses the
   placeholders `<ACCOUNT_ID>` and `<ZONE_ID>`.
 - `contract/` is written to `docs/CONTRACT.md`.

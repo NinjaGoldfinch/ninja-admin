@@ -19,14 +19,32 @@ pub trait Ingest {
     /// `GET /hosts`.
     fn hosts(&self) -> impl Future<Output = Result<Vec<Host>, SourceError>> + Send;
     /// `GET /hosts/{host}/stats`.
-    fn host_stats(&self, host: &str)
-    -> impl Future<Output = Result<HostStats, SourceError>> + Send;
+    ///
+    /// Ingest answers 404 for a host it does not know and 503 for a configured
+    /// host that has sent no sample. Both are answers, not errors.
+    fn host_stats(
+        &self,
+        host: &str,
+    ) -> impl Future<Output = Result<StatsAnswer, SourceError>> + Send;
     /// `GET /hosts/{host}/alerts`, newest first.
     fn host_alerts(
         &self,
         host: &str,
     ) -> impl Future<Output = Result<Vec<AlertEvent>, SourceError>> + Send;
 }
+
+/// What `GET /hosts/{host}/stats` can say.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatsAnswer {
+    Sample(HostStats),
+    /// A configured host that has never reported (503).
+    NoSamplesYet,
+    /// A host ingest does not know (404).
+    UnknownHost,
+}
+
+/// The `error` text ingest gives with a 503 for a host with no sample.
+pub const NO_SAMPLES_TEXT: &str = "no samples received yet";
 
 /// Whether a host is sending samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -222,6 +240,20 @@ pub fn parse_host_alerts(body: &[u8]) -> Result<Vec<AlertEvent>, SourceError> {
     Ok(from_body::<WireAlerts>("host alerts", body)?.events)
 }
 
+#[derive(Deserialize)]
+struct WireError {
+    error: String,
+}
+
+/// Reads the `error` text of an ingest error body, `None` when the body is
+/// not `{"error": "..."}`. The text is only compared and never kept in an
+/// error.
+pub fn parse_ingest_error(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<WireError>(body)
+        .ok()
+        .map(|e| e.error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +297,16 @@ mod tests {
         assert!(s.services[0].running);
         assert_eq!(s.services[0].mem_current_bytes, Some(7));
         assert_eq!(s.services[0].disk_bytes, Some(9));
+    }
+
+    #[test]
+    fn error_body_is_read_only_when_it_has_the_shape() {
+        assert_eq!(
+            parse_ingest_error(br#"{"error":"no samples received yet"}"#).as_deref(),
+            Some(NO_SAMPLES_TEXT)
+        );
+        assert_eq!(parse_ingest_error(b"<html>"), None);
+        assert_eq!(parse_ingest_error(br#"{"other":1}"#), None);
     }
 
     #[test]

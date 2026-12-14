@@ -52,3 +52,7 @@ required-features = ["fakes"]
 [[test]]
 name = "contract_poller"
 required-features = ["fakes"]
+
+[[test]]
+name = "hosts_collector"
+required-features = ["fakes"]

@@ -351,3 +351,165 @@ fn the_token_variable_is_the_upper_cased_name() {
         "NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_A1"
     );
 }
+
+// ---- P1-06: the AdminUrl results are pinned, and IngestUrl ----
+
+#[test]
+fn the_error_of_each_bad_admin_url_is_pinned() {
+    use AdminUrlError::{Characters, Host, Path, PlainHttp, Port, Scheme};
+    for (url, want) in [
+        ("http://bad_host", Path),
+        ("http://host:0", Path),
+        ("http://host:99999", Path),
+        ("https://host", Path),
+        ("http://0x7f000001/admin/v1", Host),
+        ("http://Host/admin/v1", Host),
+        ("http://example.com/admin/v1", PlainHttp),
+        ("ftp://host/admin/v1", Scheme),
+        ("HTTP://host/admin/v1", Scheme),
+        ("http://host/admin/v1?x=1", Characters),
+        ("http://user@host/admin/v1", Characters),
+        ("http://host /admin/v1", Characters),
+        ("http://host/admin", Path),
+        ("http://host:0/admin/v1", Port),
+        ("http://host:99999/admin/v1", Port),
+    ] {
+        assert_eq!(bad(url), want, "{url}");
+    }
+}
+
+mod ingest_url {
+    use hub::config::Config;
+    use hub::registry::{IngestPath, IngestUrl, IngestUrlError};
+
+    const BASE: &str = "[server]\nlisten = \"127.0.0.1:1\"\nadmin_listen = \"127.0.0.1:2\"\n[storage]\ndatabase = \"x.db\"\n";
+    const MARKER: &str = "marker-value-zq7";
+
+    fn bad(url: &str) -> IngestUrlError {
+        IngestUrl::parse(url).unwrap_err()
+    }
+
+    #[test]
+    fn tailnet_and_https_urls_are_accepted() {
+        for ok in [
+            "http://ingest:9091",
+            "http://ingest:9091/",
+            "http://ingest",
+            "http://ingest.tail1234.ts.net:9091",
+            "http://100.64.0.7:9091",
+            "http://100.127.255.255",
+            "http://127.0.0.1:9091",
+            "http://[::1]:9091",
+            "http://[fd7a:115c:a1e0::1]:9091",
+            "https://ingest.example.com",
+            "https://ingest.example.com:8443/",
+        ] {
+            IngestUrl::parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+    }
+
+    #[test]
+    fn each_bad_url_gets_its_own_error() {
+        use IngestUrlError::{Characters, Host, Path, PlainHttp, Port, Scheme};
+        for (url, want) in [
+            ("http://ingest.example.com", PlainHttp),
+            ("http://8.8.8.8:9091", PlainHttp),
+            ("http://100.128.0.1", PlainHttp),
+            ("http://1234", Host),
+            ("http://0x7f000001", Host),
+            ("http://0x08080808:9091", Host),
+            ("http://134744072", Host),
+            ("http://ingest/hosts", Path),
+            ("http://ingest/admin/v1", Path),
+            ("http://ingest//", Path),
+            ("http://user@ingest", Characters),
+            ("http://ingest?x=1", Characters),
+            ("http://ingest/#f", Characters),
+            ("http://ingest%2f", Characters),
+            ("http://ingest name", Characters),
+            ("ftp://ingest", Scheme),
+            ("ingest:9091", Scheme),
+            ("HTTP://ingest", Scheme),
+            ("http://ingest:0", Port),
+            ("http://ingest:99999", Port),
+            ("http://ingest:80a", Port),
+            ("http://Ingest", Host),
+            ("http://", Host),
+        ] {
+            assert_eq!(bad(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn the_url_is_kept_as_parts_and_never_prints_a_path() {
+        let u = IngestUrl::parse("http://ingest:9091/").unwrap();
+        assert_eq!(u.to_string(), "http://ingest:9091");
+        assert_eq!(format!("{u:?}"), "IngestUrl(http://ingest:9091)");
+        assert!(!u.is_https());
+        assert_eq!(u.authority(), "ingest:9091");
+        let v = IngestUrl::parse("https://[fd7a:115c:a1e0::1]").unwrap();
+        assert_eq!(v.authority(), "[fd7a:115c:a1e0::1]");
+        assert!(v.is_https());
+    }
+
+    #[test]
+    fn only_three_shapes_are_joined() {
+        let u = IngestUrl::parse("http://ingest:9091").unwrap();
+        let uri = |p| u.join(p).unwrap().to_string();
+        assert_eq!(uri(IngestPath::Hosts), "http://ingest:9091/hosts");
+        assert_eq!(
+            uri(IngestPath::Stats("ngf-1.x")),
+            "http://ingest:9091/hosts/ngf-1.x/stats"
+        );
+        assert_eq!(
+            uri(IngestPath::Alerts("h")),
+            "http://ingest:9091/hosts/h/alerts?limit=100"
+        );
+        assert_eq!(hub::registry::ALERT_LIMIT, 100);
+        for host in [
+            "", ".", "..", "a/b", "a%2fb", "a?b", "a#b", "a b", "a_b", "h\n",
+        ] {
+            assert!(u.join(IngestPath::Stats(host)).is_err(), "{host:?}");
+            assert!(u.join(IngestPath::Alerts(host)).is_err(), "{host:?}");
+        }
+    }
+
+    fn parse(extra: &str) -> Result<Config, String> {
+        Config::parse(&format!("{BASE}{extra}"), "test.toml")
+    }
+
+    #[test]
+    fn the_ingest_table_is_optional_and_checked() {
+        assert!(parse("").unwrap().ingest.is_none());
+        let c = parse("[ingest]\nurl = \"http://ingest:9091\"\n").unwrap();
+        assert_eq!(c.ingest.unwrap().url.to_string(), "http://ingest:9091");
+    }
+
+    #[test]
+    fn no_error_echoes_the_value() {
+        for url in [
+            format!("http://{MARKER}.example.com"),
+            format!("http://{MARKER}/path"),
+            format!("http://{MARKER}:99999"),
+            format!("http://user@{MARKER}"),
+            format!("ftp://{MARKER}"),
+            format!("http://{MARKER}?q=1"),
+        ] {
+            let err = parse(&format!("[ingest]\nurl = \"{url}\"\n")).unwrap_err();
+            assert!(err.contains("ingest.url"), "{err}");
+            assert!(!err.contains(MARKER), "{err}");
+        }
+    }
+
+    #[test]
+    fn another_key_in_the_table_is_refused_without_its_value() {
+        let err = parse(&format!(
+            "[ingest]\nurl = \"http://ingest\"\ntoken = \"{MARKER}\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("token"), "{err}");
+        assert!(!err.contains(MARKER), "{err}");
+        let err = parse("[ingest]\n").unwrap_err();
+        assert!(err.contains("url"), "{err}");
+    }
+}

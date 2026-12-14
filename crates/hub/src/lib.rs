@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use crate::collectors::contract::{self as contract_collector, ContractPoller, Entry};
 use crate::collectors::github::{self as github_collector, GitHubCollector, ServiceRepo};
+use crate::collectors::hosts::{self as hosts_collector, HostsCollector};
 use crate::config::Config;
 use crate::db::Db;
 use crate::registry::{Service, service_token_var};
@@ -25,6 +26,7 @@ use crate::secrets::{READ_TOKEN_VAR, Secrets};
 use crate::sources::contract_http::HttpContractService;
 use crate::sources::github_rest::RestGitHub;
 use crate::sources::https::HttpsTransport;
+use crate::sources::ingest_http::HttpIngest;
 use crate::sources::service::ContractTarget;
 
 /// The collector `startup` builds when the GitHub App is set.
@@ -32,6 +34,9 @@ type RealCollector = GitHubCollector<RestGitHub<HttpsTransport>>;
 
 /// The poller `startup` builds when the config has a service.
 type RealPoller = ContractPoller<HttpContractService>;
+
+/// The collector `startup` builds when the config has `[ingest]`.
+type RealHosts = HostsCollector<HttpIngest>;
 
 /// What `startup` builds: the two routers, ready to be served.
 pub struct Hub {
@@ -43,6 +48,7 @@ pub struct Hub {
     pump: Option<stream::Pump>,
     github: Option<RealCollector>,
     contract: Option<RealPoller>,
+    hosts: Option<RealHosts>,
 }
 
 impl Hub {
@@ -56,6 +62,12 @@ impl Hub {
     /// has at least one service.
     pub fn runs_contract(&self) -> bool {
         self.contract.is_some()
+    }
+
+    /// Whether `startup` built the hosts collector, that is, whether the config
+    /// has an `[ingest]` table.
+    pub fn runs_hosts(&self) -> bool {
+        self.hosts.is_some()
     }
 
     /// The services the GitHub collector was given, `None` when it does not
@@ -83,6 +95,14 @@ impl Hub {
                 poller,
                 stream::SystemClock,
                 contract_collector::Intervals::default(),
+                stop.clone(),
+            ));
+        }
+        if let Some(collector) = self.hosts.take() {
+            tokio::spawn(hosts_collector::run_loop(
+                collector,
+                stream::SystemClock,
+                hosts_collector::Intervals::default(),
                 stop,
             ));
         }
@@ -144,6 +164,24 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
             now_ms,
         ))
     };
+    let hosts = match &config.ingest {
+        Some(ingest) => {
+            tracing::info!("the hosts collector runs");
+            Some(HostsCollector::new(
+                HttpIngest::new(ingest.url.clone()),
+                db.clone(),
+                &config.services,
+                now_ms,
+            ))
+        }
+        None => {
+            tracing::warn!("[ingest] is not set: the hosts collector does not run");
+            if let Err(e) = db.prune_snapshots(hosts_collector::SOURCE, &[]) {
+                tracing::error!(error = %e, "cannot prune old host snapshots");
+            }
+            None
+        }
+    };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     Ok(Hub {
         public: routes::public_router(db.clone()).merge(stream::router(feed.clone())),
@@ -153,6 +191,7 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
         pump: Some(pump),
         github,
         contract,
+        hosts,
     })
 }
 

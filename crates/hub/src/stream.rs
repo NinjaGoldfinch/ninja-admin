@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::collectors::{contract, github};
+use crate::collectors::{contract, github, hosts};
 use crate::db::{Db, Snapshot};
 
 /// A comment line goes out at least this often.
@@ -73,6 +73,7 @@ impl Default for Intervals {
         Intervals(HashMap::new())
             .with(github::SOURCE, github::INTERVAL)
             .with(contract::SOURCE, contract::INTERVAL)
+            .with(hosts::SOURCE, hosts::INTERVAL)
     }
 }
 
@@ -111,6 +112,9 @@ impl Default for Limits {
 pub fn topic(source: &str, key: &str) -> Option<&'static str> {
     if source == contract::SOURCE {
         return key.starts_with("service/").then_some("services");
+    }
+    if source == hosts::SOURCE {
+        return key.starts_with("host/").then_some("hosts");
     }
     if source != github::SOURCE {
         return None;

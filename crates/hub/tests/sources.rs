@@ -19,7 +19,7 @@ use hub::sources::github::{
     parse_release, parse_repositories, rate_limit,
 };
 use hub::sources::ingest::{
-    AlertKind, HostStatus, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
+    AlertKind, HostStatus, Ingest, StatsAnswer, parse_host_alerts, parse_host_stats, parse_hosts,
 };
 use hub::sources::service::{
     ContractService, ContractTarget, parse_manifest, parse_metrics, parse_status,
@@ -157,7 +157,9 @@ async fn read_all_ingest<I: Ingest>(i: &I) {
     let silent = hosts.iter().find(|h| h.name == "ngf-staging-syd1").unwrap();
     assert!(silent.silent_since_ms.is_some());
 
-    let prod = i.host_stats("ngf-prod-syd1").await.unwrap();
+    let StatsAnswer::Sample(prod) = i.host_stats("ngf-prod-syd1").await.unwrap() else {
+        panic!("a sample")
+    };
     assert_eq!(prod.host, "ngf-prod-syd1");
     assert_eq!(prod.cores, Some(4));
     assert_eq!(prod.cpu_percent, Some(12.5));
@@ -174,13 +176,21 @@ async fn read_all_ingest<I: Ingest>(i: &I) {
     assert!(prod.services[0].running);
     assert_eq!(prod.services[0].mem_current_bytes, Some(104_857_600));
     assert_eq!(prod.services[1].cpu_percent, None);
-    let staging = i.host_stats("ngf-staging-syd1").await.unwrap();
+    let StatsAnswer::Sample(staging) = i.host_stats("ngf-staging-syd1").await.unwrap() else {
+        panic!("a sample")
+    };
     assert_eq!(staging.host, "ngf-staging-syd1");
     assert!(!staging.services[0].running);
-    assert!(matches!(
-        i.host_stats("nope").await,
-        Err(SourceError::Refused(_))
-    ));
+    // No directory for the host: ingest would answer 404.
+    assert_eq!(
+        i.host_stats("nope").await.unwrap(),
+        StatsAnswer::UnknownHost
+    );
+    // A configured host that has never reported: ingest would answer 503.
+    assert_eq!(
+        i.host_stats("ngf-spare-syd1").await.unwrap(),
+        StatsAnswer::NoSamplesYet
+    );
 
     let alerts = i.host_alerts("ngf-prod-syd1").await.unwrap();
     assert_eq!(alerts.len(), 2);
@@ -813,6 +823,7 @@ const FIXTURES_READ: &[&str] = &[
     "ingest/hosts.json",
     "ingest/hosts/ngf-prod-syd1/alerts.json",
     "ingest/hosts/ngf-prod-syd1/stats.json",
+    "ingest/hosts/ngf-spare-syd1/alerts.json",
     "ingest/hosts/ngf-staging-syd1/stats.json",
 ];
 

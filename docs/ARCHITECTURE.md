@@ -37,7 +37,7 @@ key `stream.last_event_id`. `snapshots` holds the last value from each source:
 (milliseconds since the epoch), `error` and `error_at_ms`. A source that has
 never answered has a row with an error and no body, and a failed fetch changes
 only the error, so the old body and its fetch time stay. The sources so far are
-`github` and `contract`.
+`github`, `contract` and `ingest`.
 
 The `contract` source (P1-04) has one key for each configured service,
 `service/{name}`. Its body is always written from the parsed contract types,
@@ -61,6 +61,40 @@ failed poll keeps the last known status and manifest, and records its error
 text in the row, which is never streamed. After a restart the last status,
 manifest and last-seen time come back from the row (a row with no `status` gives
 no last-seen time), and rows of services no longer in the config are removed.
+The `ingest` source (P1-06) has one key for each host, `host/{name}`. Its body is
+written from the parsed types, never from the bytes `ninja-ingest` sent, holds
+no time from the hub's clock, and so does not change while a host stays silent:
+
+```json
+{"name": "ngf-prod-syd1", "status": "reporting", "last_seen_ms": 1765700000000,
+ "silent_since_ms": null, "agent": "<as ingest gave it>",
+ "stats_state": "ok", "fresh": true,
+ "sample": {"timestamp_ms": 1765700000000, "cpu_percent": 12.5, "cores": 4,
+  "mem_total": 8589934592, "mem_used": 0, "mem_available": 0,
+  "disks": [{"mount": "/", "total_bytes": 0, "used_bytes": 0, "avail_bytes": 0,
+             "used_percent": 35.0}],
+  "services": [{"name": "s", "unit": "s.service", "running": true,
+                "cpu_percent": 1.5, "mem_current_bytes": 0, "disk_bytes": 0}]},
+ "firing": [{"rule": "disk-high", "scope": "host", "metric": "disk_used_percent"}],
+ "services": ["riot-proxy"]}
+```
+
+`status` is what the host list says: `reporting`, `silent`, `unknown`, or
+`not_listed` for a host the registry names (`ingest_host`) that ingest does not
+list. `stats_state` is `ok`, `no_samples` (ingest answered 503 "no samples
+received yet" for a configured host that has never reported), `unknown_host`
+(404) or `failed` (the call failed or timed out; the last `sample` is kept and
+`fresh` is false). `firing` holds each (rule, scope) whose newest event among
+the newest 100 events is `firing` or `repeat`; an alert whose last event is
+older than that window is not counted. `services` lists the registry services
+with that `ingest_host`. The row's `fetched_at_ms` is the time of the last good
+answer to `stats` (the hub's start before any), and a "no samples" or "unknown
+host" answer counts as good. A failed `alerts` call keeps the last `firing`. A
+host whose name holds anything but letters, digits, `.` and `-` is not read or
+shown, and at most 64 hosts are read (the registry's first, then the list's).
+After a restart the last views come back from the rows, and rows of hosts no
+longer listed or named are removed.
+
 The other tables are still proposed:
 
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
@@ -95,7 +129,7 @@ The other tables are still proposed:
 | Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. The owner agreed all three on 2026-12-14. |
 | GitHub runs in progress | 5 seconds while a run the panel started is live |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds (agreed by the owner on 2026-12-14) |
-| `ninja-ingest` | 30 seconds |
+| `ninja-ingest` | 30 seconds. The hosts collector uses it, one pass after the last ended, with 20 seconds for each host's calls. **Proposed**, not agreed: so is the stale line of 90 seconds. |
 | Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request |
 
 ## The hub's API for the UI
@@ -106,7 +140,7 @@ it and a gate step fails when they are out of date.
 
 - `GET /api/stream` is the one SSE stream. It sends a full snapshot on connect,
   then changes, each tagged with a topic (`repos`, `services`, `deploys`,
-  `hosts`, `storage`). Only `repos`, `services` and `deploys` are sent so far.
+  `hosts`, `storage`). Only `repos`, `services`, `deploys` and `hosts` are sent so far.
   - **Snapshot.** `event: snapshot`, `id:` the last event id, and
     `data: {"items":[...]}`. A `snapshot` event replaces everything the client
     holds. It can also arrive in the middle of a stream, for a client that fell
@@ -125,7 +159,8 @@ it and a gate step fails when they are out of date.
   - **Topics so far.** For `github`, the keys `repos`, `ci/`, `pulls/` and
     `release/` are `repos`, and `deployments/` and `statuses/` are `deploys`.
     For `contract`, the keys that begin with `service/` are `services`. Any
-    other `contract` key has no topic.
+    other `contract` key has no topic. For `ingest`, the keys that begin with
+    `host/` are `hosts`, and any other `ingest` key has no topic.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -138,7 +173,8 @@ it and a gate step fails when they are out of date.
     pass checks staleness, so the flag can lag by up to 15 seconds.
   - **Stale.** An item is stale when its snapshot is older than its source's
     interval times three. GitHub is 60 seconds, so 180 seconds. A service's status
-    is 10 seconds, so 30 seconds. The owner agreed both on 2026-12-14.
+    is 10 seconds, so 30 seconds. The owner agreed both on 2026-12-14. A host's
+    figures are 30 seconds, so 90 seconds: **proposed**, not agreed.
   - **Limits.** At most 64 streams at once; one more gets `503`, as does any
     request after the hub began to stop. A client that falls 1024 frames behind
     gets a snapshot and holds nobody else back. The response is
@@ -168,6 +204,9 @@ it and a gate step fails when they are out of date.
   Examples use obvious placeholders such as `<ACCOUNT_ID>`.
 - **Audit.** Every write route records who, what, the request, and whether it
   was refused.
+- **ninja-ingest.** Its read routes take no token (only `POST /v1/ingest`
+  does). The hub sends it no credential, so who may read ingest rests on the
+  tailnet and on where ingest listens.
 
 ## Deploys and releases through the existing pipeline
 
@@ -290,6 +329,23 @@ still compiles. The OpenAPI crate is not chosen.
   sends nothing. 200 is parsed. Another 4xx is `Refused("HTTP n")`; a 5xx or any
   other code is `Unavailable("HTTP n")`. No error, log line or `Debug` output
   holds a token, a header value, a URL or text from an answer.
+- **Ingest transport.** The hosts collector reaches `ninja-ingest` through
+  `sources/ingest_http.rs`, over `ServiceWire` (the same rules: no redirect, a
+  128 KiB cap, a 3 second connect timeout and an 8 second total timeout). The
+  base URL is `[ingest] url` in the config file, kept as scheme, host and port;
+  it has the rules of `admin_url` (same characters, numeric-host refusal and
+  plain `http` only to the tailnet or this machine) but takes no path, or one
+  `/`. Without `[ingest]` the collector does not run. Only three requests are
+  made: `GET /hosts`, `GET /hosts/{host}/stats` and
+  `GET /hosts/{host}/alerts?limit=100`, with `Accept` and `User-Agent` and no
+  other header. The one value from an answer that reaches a path is a host name
+  from the list, and only after it passed the check above. A `stats` 404 is an
+  unknown host and a 503 "no samples received yet" is a host with no sample; any
+  other 503 or 5xx is `Unavailable("HTTP n")`, and another 4xx is
+  `Refused("HTTP n")`. The `error` text of an answer is only compared, never
+  kept. ninja-ingest listens on loopback by default: for the hub to read it, it
+  must listen on its tailnet address (`allow_non_loopback = true`) and the
+  Tailscale ACLs must let only the hub reach that port.
 - **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.
@@ -375,5 +431,7 @@ deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
   resolves. A name with no dot must begin with a letter, and no label may be
   `0x` and hex digits, because the system resolver reads some numeric-looking
   names, such as `0x08080808`, as IP addresses. `https` may name any host.
+- `[ingest] url` (optional): as `admin_url`, with no path in place of
+  `/admin/v1`. Any other key in the table is an error.
 - A service with no `admin_url` is listed as `no_contract` and shown as "no
   contract yet".

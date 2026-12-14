@@ -23,7 +23,7 @@ use super::github::{
     parse_pulls, parse_ref_statuses, parse_release, parse_repositories,
 };
 use super::ingest::{
-    AlertEvent, Host, HostStats, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
+    AlertEvent, Host, Ingest, StatsAnswer, parse_host_alerts, parse_host_stats, parse_hosts,
 };
 use super::service::{
     ContractService, ContractTarget, parse_manifest, parse_metrics, parse_status,
@@ -86,6 +86,18 @@ impl Source {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(SourceError::Unavailable(format!("{rel}: {:?}", e.kind()))),
         }
+    }
+
+    /// Whether a directory exists under the fixture directory.
+    fn dir_exists(&self, rel: &str) -> Result<bool, SourceError> {
+        let relative = Path::new(rel);
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(SourceError::Refused(format!("bad path: {rel}")));
+        }
+        Ok(self.dir.join(relative).is_dir())
     }
 
     /// Like [`body`](Self::body), but a missing file is a 404.
@@ -262,8 +274,16 @@ impl Ingest for FakeIngest {
         parse_hosts(&self.source.required("hosts.json")?)
     }
 
-    async fn host_stats(&self, host: &str) -> Result<HostStats, SourceError> {
-        parse_host_stats(&self.source.required(&format!("hosts/{host}/stats.json"))?)
+    /// No `hosts/{host}/` directory is an unknown host. A directory with no
+    /// `stats.json` is a configured host with no sample yet.
+    async fn host_stats(&self, host: &str) -> Result<StatsAnswer, SourceError> {
+        match self.source.body(&format!("hosts/{host}/stats.json"))? {
+            Some(body) => Ok(StatsAnswer::Sample(parse_host_stats(&body)?)),
+            None if self.source.dir_exists(&format!("hosts/{host}"))? => {
+                Ok(StatsAnswer::NoSamplesYet)
+            }
+            None => Ok(StatsAnswer::UnknownHost),
+        }
     }
 
     async fn host_alerts(&self, host: &str) -> Result<Vec<AlertEvent>, SourceError> {

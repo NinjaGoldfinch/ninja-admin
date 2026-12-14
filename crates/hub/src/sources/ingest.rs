@@ -3,6 +3,10 @@
 //! The shapes follow ninja-monitor's `ingest/src/api.rs` and `src/sample.rs`.
 //! ninja-ingest is the owner's own service, so an unknown host status or alert
 //! kind is `Malformed`. Times are Unix milliseconds.
+//!
+//! `GET /hosts/{host}/stats` is ninja-monitor's `Sample` (`src/sample.rs`)
+//! serialised as is, plus `received_at`. Every field is present and may be
+//! null. The hub reads only some of them; the rest are ignored.
 
 use std::future::Future;
 
@@ -49,25 +53,25 @@ pub struct Host {
 }
 
 /// Memory of a host, in bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Memory {
-    #[serde(rename = "total_bytes")]
-    pub total: u64,
-    #[serde(rename = "used_bytes")]
-    pub used: u64,
-    #[serde(rename = "available_bytes")]
-    pub available: u64,
+    pub total: Option<u64>,
+    pub used: Option<u64>,
+    pub available: Option<u64>,
 }
 
 /// One mounted disk.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Disk {
     pub mount: String,
-    #[serde(rename = "total_bytes")]
-    pub total: u64,
-    #[serde(rename = "used_bytes")]
-    pub used: u64,
-    pub used_percent: f64,
+    #[serde(default, rename = "total_bytes")]
+    pub total: Option<u64>,
+    #[serde(default, rename = "used_bytes")]
+    pub used: Option<u64>,
+    #[serde(default, rename = "avail_bytes")]
+    pub available: Option<u64>,
+    #[serde(default)]
+    pub used_percent: Option<f64>,
 }
 
 /// One systemd service on a host.
@@ -90,7 +94,7 @@ pub struct HostStats {
     pub received_at_ms: i64,
     pub cpu_percent: Option<f64>,
     pub cores: Option<u32>,
-    pub memory: Option<Memory>,
+    pub memory: Memory,
     pub disks: Vec<Disk>,
     pub services: Vec<HostService>,
 }
@@ -125,24 +129,27 @@ struct WireHosts {
 }
 
 #[derive(Deserialize)]
-struct WireCpu {
+struct WireHost {
+    name: String,
     #[serde(default)]
-    percent: Option<f64>,
+    cpu_percent: Option<f64>,
     #[serde(default)]
     cores: Option<u32>,
+    #[serde(default)]
+    mem_total_bytes: Option<u64>,
+    #[serde(default)]
+    mem_used_bytes: Option<u64>,
+    #[serde(default)]
+    mem_available_bytes: Option<u64>,
+    #[serde(default)]
+    disks: Vec<Disk>,
 }
 
 #[derive(Deserialize)]
 struct WireStats {
-    host: String,
     timestamp: i64,
+    host: WireHost,
     received_at: i64,
-    #[serde(default)]
-    cpu: Option<WireCpu>,
-    #[serde(default, rename = "mem")]
-    memory: Option<Memory>,
-    #[serde(default)]
-    disks: Vec<Disk>,
     #[serde(default)]
     services: Vec<WireService>,
 }
@@ -193,14 +200,19 @@ pub fn parse_host_stats(body: &[u8]) -> Result<HostStats, SourceError> {
             disk_bytes: s.disk_bytes,
         });
     }
+    let host = wire.host;
     Ok(HostStats {
-        host: wire.host,
+        host: host.name,
         timestamp_ms: wire.timestamp,
         received_at_ms: wire.received_at,
-        cpu_percent: wire.cpu.as_ref().and_then(|c| c.percent),
-        cores: wire.cpu.as_ref().and_then(|c| c.cores),
-        memory: wire.memory,
-        disks: wire.disks,
+        cpu_percent: host.cpu_percent,
+        cores: host.cores,
+        memory: Memory {
+            total: host.mem_total_bytes,
+            used: host.mem_used_bytes,
+            available: host.mem_available_bytes,
+        },
+        disks: host.disks,
         services,
     })
 }
@@ -208,4 +220,58 @@ pub fn parse_host_stats(body: &[u8]) -> Result<HostStats, SourceError> {
 /// Parses `GET /hosts/{host}/alerts`.
 pub fn parse_host_alerts(body: &[u8]) -> Result<Vec<AlertEvent>, SourceError> {
     Ok(from_body::<WireAlerts>("host alerts", body)?.events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(state: &str) -> String {
+        format!(
+            r#"{{
+  "timestamp": 1765700000000,
+  "host": {{
+    "name": "h1", "cpu_percent": 2.5, "cores": 2,
+    "load1": 0.1, "load5": 0.2, "load15": 0.3,
+    "mem_total_bytes": 100, "mem_available_bytes": 60, "mem_used_bytes": 40,
+    "mem_cache_bytes": 10, "swap_total_bytes": 0, "swap_used_bytes": 0,
+    "uptime_secs": 5, "extra": true,
+    "disks": [{{"mount": "/", "total_bytes": 1000, "used_bytes": 400,
+      "avail_bytes": 600, "used_percent": 40.0}}]
+  }},
+  "services": [{{
+    "name": "s", "unit": "s.service", "state": "{state}",
+    "cpu_percent": 1.5, "mem_current_bytes": 7, "mem_anon_bytes": 3,
+    "mem_file_bytes": 4, "mem_peak_bytes": 8, "oom_kills": 0, "pids": null,
+    "restarts_seen": 2, "disk_bytes": 9, "disk_measured_at": null
+  }}],
+  "received_at": 1765700000120
+}}"#
+        )
+    }
+
+    #[test]
+    fn real_shape_parses_and_ignores_unread_fields() {
+        let s = parse_host_stats(body("running").as_bytes()).unwrap();
+        assert_eq!(s.host, "h1");
+        assert_eq!(s.timestamp_ms, 1_765_700_000_000);
+        assert_eq!(s.received_at_ms, 1_765_700_000_120);
+        assert_eq!((s.cpu_percent, s.cores), (Some(2.5), Some(2)));
+        assert_eq!(s.memory.total, Some(100));
+        assert_eq!(s.memory.used, Some(40));
+        assert_eq!(s.memory.available, Some(60));
+        assert_eq!(s.disks[0].available, Some(600));
+        assert_eq!(s.disks[0].used_percent, Some(40.0));
+        assert!(s.services[0].running);
+        assert_eq!(s.services[0].mem_current_bytes, Some(7));
+        assert_eq!(s.services[0].disk_bytes, Some(9));
+    }
+
+    #[test]
+    fn unknown_service_state_is_malformed() {
+        assert!(matches!(
+            parse_host_stats(body("starting").as_bytes()),
+            Err(SourceError::Malformed(_))
+        ));
+    }
 }

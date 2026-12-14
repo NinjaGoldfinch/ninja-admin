@@ -1,0 +1,83 @@
+# Deploys one release through ninja-actions, as the other repositories do.
+# It differs from them in one way: the hub has no public staging URL, so there
+# is no smoke script run from the runner. The host's own checks stand in for it:
+# ninja-deploy waits for /readyz to report the new version, then fetches the
+# smoke URL set when the host was added. A healthy staging deploy sets
+# `staging/smoke`, which `prod` requires. No host is named here; it comes from
+# the environment's variables.
+name: deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Environment to deploy to
+        type: choice
+        options: [staging, prod]
+        default: staging
+      version:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+      break_glass:
+        description: Reason for deploying to prod without the staging status
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      env:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SERVICE: ninja-admin-hub
+  ASSET: ninja-admin-hub-x86_64-linux.tar.gz
+
+jobs:
+  check:
+    runs-on: [self-hosted, linux, proxmox]
+    timeout-minutes: 5
+    steps:
+      - name: Check the inputs
+        env:
+          ENV_NAME: ${{ inputs.env }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          case "$ENV_NAME" in
+            staging|prod) ;;
+            *) echo "::error::env must be staging or prod"; exit 1 ;;
+          esac
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::version is not a release tag"
+            exit 1
+          fi
+
+  deploy:
+    needs: check
+    runs-on: [self-hosted, linux, proxmox]
+    timeout-minutes: 20
+    environment: ${{ inputs.env }}
+    concurrency:
+      group: deploy-${{ inputs.env }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: NinjaGoldfinch/ninja-actions/deploy@v1
+        with:
+          service: ${{ env.SERVICE }}
+          version: ${{ inputs.version }}
+          asset: ${{ env.ASSET }}
+          host: ${{ vars.DEPLOY_HOST }}
+          known-hosts: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
+          set-status: ${{ inputs.env == 'prod' && 'prod/deployed' || 'staging/smoke' }}
+          require-status: ${{ inputs.env == 'prod' && 'staging/smoke prod/deployed' || '' }}
+          unverified-reason: ${{ inputs.env == 'prod' && inputs.break_glass || '' }}

@@ -164,9 +164,22 @@ still compiles. The OpenAPI crate is not chosen.
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.
 - **Build information.** `NINJA_ADMIN_HUB_COMMIT` and `NINJA_ADMIN_HUB_BUILT_AT`
-  are read at compile time and checked then. They are `unknown` and
-  `1970-01-01T00:00:00Z` when unset. The release workflow (P0-08) sets them.
+  are read at compile time and checked then. A release build sets the commit to
+  the full 64-character SHA-256 commit id (this repository uses SHA-256
+  objects). A development build leaves them unset, giving `unknown` and
+  `1970-01-01T00:00:00Z`; the check also accepts a short id of 7 or more
+  lowercase hex characters. The release workflow (P0-08) sets them.
   `--version` prints `ninja-admin-hub <version> (<commit>)`.
+- **Release and deploy.** `release.yml` runs the gate, checks the tag against
+  the workspace version, builds a static musl binary, checks its `--version`
+  and that it serves the UI, and packages `ninja-admin-hub-x86_64-linux.tar.gz`
+  (one top-level directory with the binary and `version.json`) with
+  `SHA256SUMS`. A `v*` tag publishes both and then calls `deploy.yml` for
+  `staging`. `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`.
+  `/readyz` is the health URL because it reports the version, so the host waits
+  until the new release answers. A healthy staging deploy sets `staging/smoke`,
+  which `prod` requires. A pull request that touches the workflow builds and
+  publishes nothing.
 - **Secrets.** systemd reads the root-owned environment file; the hub reads its
   own process environment and never opens that file. The one variable is
   `NINJA_ADMIN_HUB_READ_TOKEN_SHA256`, the hex SHA-256 digest of the hub's own

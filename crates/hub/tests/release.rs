@@ -1,0 +1,664 @@
+//! Checks on the release and deploy workflows (P0-08) and on the scripts they
+//! call. They read files and run the scripts on small inputs; they open no
+//! socket and need no network. The smoke script is not run here.
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+
+fn repo_file(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(name);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The text of each job under `jobs:`, as (id, text).
+fn jobs(workflow: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut in_jobs = false;
+    for line in workflow.lines() {
+        if line.starts_with("jobs:") {
+            in_jobs = true;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if !line.is_empty() && indent_of(line) == 0 && !line.starts_with('#') {
+            break;
+        }
+        if indent_of(line) == 2 && line.trim_end().ends_with(':') && !line.trim().starts_with('#') {
+            out.push((line.trim().trim_end_matches(':').to_string(), Vec::new()));
+        } else if let Some((_, lines)) = out.last_mut() {
+            lines.push(line);
+        }
+    }
+    out.into_iter().map(|(id, l)| (id, l.join("\n"))).collect()
+}
+
+fn job(workflow: &str, id: &str) -> String {
+    jobs(workflow)
+        .into_iter()
+        .find(|(i, _)| i == id)
+        .unwrap_or_else(|| panic!("no job `{id}`"))
+        .1
+}
+
+/// The body of every `run:` step in the text.
+fn run_blocks(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim_start();
+        let t = t.strip_prefix("- ").unwrap_or(t);
+        if let Some(rest) = t.strip_prefix("run:") {
+            let rest = rest.trim();
+            if rest == "|" || rest == ">" {
+                let base = indent_of(lines[i]);
+                let mut body = Vec::new();
+                i += 1;
+                while i < lines.len() && (lines[i].trim().is_empty() || indent_of(lines[i]) > base)
+                {
+                    body.push(lines[i].trim());
+                    i += 1;
+                }
+                out.push(body.join("\n"));
+                continue;
+            }
+            out.push(rest.to_string());
+        }
+        i += 1;
+    }
+    out
+}
+
+fn position(text: &str, needle: &str) -> usize {
+    text.find(needle)
+        .unwrap_or_else(|| panic!("`{needle}` not found"))
+}
+
+#[test]
+fn text_helpers_split_jobs_and_run_blocks() {
+    let wf = "name: x\njobs:\n  a:\n    runs-on: y\n    steps:\n      - run: echo one\n      - name: n\n        run: |\n          echo two\n          echo three\n        env:\n          K: v\n  b:\n    steps:\n      - run: echo four\n";
+    let js = jobs(wf);
+    assert_eq!(js.len(), 2);
+    assert_eq!(js[0].0, "a");
+    assert_eq!(js[1].0, "b");
+    assert_eq!(run_blocks(&js[0].1), ["echo one", "echo two\necho three"]);
+    assert_eq!(run_blocks(&js[1].1), ["echo four"]);
+}
+
+fn release() -> String {
+    repo_file(".github/workflows/release.yml")
+}
+fn deploy() -> String {
+    repo_file(".github/workflows/deploy.yml")
+}
+
+const SCRIPTS: [&str; 4] = [
+    "scripts/release-version.sh",
+    "scripts/release-check-version.sh",
+    "scripts/release-smoke.sh",
+    "scripts/release-package.sh",
+];
+
+// ---- Box 1: the tag must match the workspace version ----
+
+#[test]
+fn release_runs_on_v_tags() {
+    let wf = release();
+    assert!(wf.contains("tags: ['v*']"));
+}
+
+#[test]
+fn tag_check_runs_before_the_build() {
+    let build = job(&release(), "build");
+    let check = position(&build, "scripts/release-version.sh");
+    assert!(check < position(&build, "cargo build"));
+    assert!(check < position(&build, "just npm-install build-web"));
+}
+
+#[test]
+fn gate_runs_before_anything_is_published() {
+    let wf = release();
+    let ci = job(&wf, "ci");
+    assert!(ci.contains("uses: ./.github/workflows/ci.yml"));
+    assert!(ci.contains("if: github.event_name == 'push'"));
+    assert!(job(&wf, "release").contains("needs: [ci, build]"));
+    assert!(repo_file(".github/workflows/ci.yml").contains("  workflow_call:"));
+}
+
+// ---- Box 2: a static musl build, packaged ----
+
+#[test]
+fn build_is_static_musl_and_checked_before_packaging() {
+    let build = job(&release(), "build");
+    assert!(build.contains("rustup target add x86_64-unknown-linux-musl"));
+    assert!(build.contains("musl-tools"));
+    assert!(build.contains("--target x86_64-unknown-linux-musl"));
+    assert!(build.contains("--release --locked -p ninja-admin-hub"));
+    assert!(build.contains("static(ally|-pie) linked"));
+    assert!(position(&build, "static(ally|-pie)") < position(&build, "release-package.sh"));
+    assert!(!build.contains("stable"));
+}
+
+#[test]
+fn publish_step_names_the_tarball_and_checksums() {
+    let rel = job(&release(), "release");
+    assert!(rel.contains("gh release create"));
+    assert!(rel.contains("ninja-admin-hub-x86_64-linux.tar.gz SHA256SUMS"));
+    assert!(rel.contains("--verify-tag"));
+    assert!(rel.contains("sha256sum --strict -c SHA256SUMS"));
+    assert!(rel.contains("name: release-files"));
+}
+
+// ---- Box 3: the deploy ----
+
+#[test]
+fn deploy_uses_the_ninja_actions_action_with_env_and_version() {
+    let wf = deploy();
+    assert!(wf.contains("NinjaGoldfinch/ninja-actions/deploy@v1"));
+    assert!(wf.contains("workflow_dispatch:"));
+    assert!(wf.contains("workflow_call:"));
+    let d = job(&wf, "deploy");
+    assert!(d.contains("environment: ${{ inputs.env }}"));
+    assert!(d.contains("version: ${{ inputs.version }}"));
+    assert!(d.contains("group: deploy-${{ inputs.env }}"));
+    assert!(d.contains("cancel-in-progress: false"));
+    assert!(d.contains("needs: check"));
+}
+
+#[test]
+fn deploy_asset_matches_the_package() {
+    let wf = deploy();
+    assert!(wf.contains("ASSET: ninja-admin-hub-x86_64-linux.tar.gz"));
+    assert!(wf.contains("SERVICE: ninja-admin-hub"));
+    assert!(
+        repo_file("scripts/release-package.sh")
+            .contains("asset=\"ninja-admin-hub-x86_64-linux.tar.gz\"")
+    );
+    assert!(job(&release(), "release").contains("ninja-admin-hub-x86_64-linux.tar.gz"));
+}
+
+#[test]
+fn staging_calls_deploy_with_inherited_secrets() {
+    let s = job(&release(), "staging");
+    assert!(s.contains("uses: ./.github/workflows/deploy.yml"));
+    assert!(s.contains("env: staging"));
+    assert!(s.contains("version: ${{ github.ref_name }}"));
+    assert!(s.contains("secrets: inherit"));
+    assert!(s.contains("needs: release"));
+    assert!(s.contains("statuses: write"));
+    assert!(s.contains("startsWith(github.ref, 'refs/tags/v')"));
+}
+
+#[test]
+fn deploy_statuses_follow_the_environment() {
+    let d = job(&deploy(), "deploy");
+    assert!(
+        d.contains("set-status: ${{ inputs.env == 'prod' && 'prod/deployed' || 'staging/smoke' }}")
+    );
+    assert!(d.contains(
+        "require-status: ${{ inputs.env == 'prod' && 'staging/smoke prod/deployed' || '' }}"
+    ));
+    assert!(
+        d.contains("unverified-reason: ${{ inputs.env == 'prod' && inputs.break_glass || '' }}")
+    );
+    assert!(d.contains("statuses: write"));
+}
+
+#[test]
+fn check_job_refuses_other_environments_and_versions() {
+    let wf = deploy();
+    let c = job(&wf, "check");
+    assert!(c.contains("staging|prod) ;;"));
+    assert!(c.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"));
+    assert!(c.contains("ENV_NAME: ${{ inputs.env }}"));
+    assert!(c.contains("VERSION: ${{ inputs.version }}"));
+    assert!(c.contains("timeout-minutes: 5"));
+    assert!(job(&wf, "deploy").contains("needs: check"));
+}
+
+#[test]
+fn deploy_names_no_host() {
+    let wf = deploy();
+    assert!(wf.contains("host: ${{ vars.DEPLOY_HOST }}"));
+    assert!(wf.contains("known-hosts: ${{ vars.DEPLOY_KNOWN_HOSTS }}"));
+    assert!(wf.contains("ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}"));
+}
+
+// ---- Box 4: a pull request publishes nothing ----
+
+#[test]
+fn pull_request_trigger_covers_the_release_files() {
+    let wf = release();
+    let trigger = &wf[position(&wf, "pull_request:")..position(&wf, "permissions:")];
+    assert!(trigger.contains(".github/workflows/release.yml"));
+    assert!(trigger.contains(".github/workflows/deploy.yml"));
+    assert!(trigger.contains("scripts/release-*.sh"));
+    assert!(trigger.contains("crates/hub/src/build_info.rs"));
+}
+
+#[test]
+fn only_pushes_run_ci_release_staging_and_upload() {
+    let wf = release();
+    for id in ["ci", "release", "staging"] {
+        assert!(
+            job(&wf, id).contains("if: github.event_name == 'push'"),
+            "{id}"
+        );
+    }
+    let build = job(&wf, "build");
+    let upload = &build[position(&build, "Upload the release files")..];
+    assert!(upload.contains("if: github.event_name == 'push'"));
+    assert!(upload.contains("actions/upload-artifact@"));
+}
+
+#[test]
+fn build_runs_on_a_hosted_runner_with_read_rights() {
+    let build = job(&release(), "build");
+    assert!(build.contains("runs-on: ubuntu-24.04"));
+    assert!(build.contains("contents: read"));
+    assert!(!build.contains("self-hosted"));
+    assert!(!build.contains("write"));
+}
+
+#[test]
+fn only_the_release_job_runs_gh_release() {
+    let wf = release();
+    for (id, text) in jobs(&wf) {
+        let runs = run_blocks(&text).join("\n");
+        assert_eq!(runs.contains("gh release"), id == "release", "{id}");
+    }
+    assert!(!deploy().contains("gh release"));
+}
+
+// ---- Box 5: the commit and the build time ----
+
+#[test]
+fn build_step_exports_both_variables_and_checks_the_commit() {
+    let build = job(&release(), "build");
+    assert!(build.contains("export NINJA_ADMIN_HUB_COMMIT=\"$SHA\""));
+    assert!(build.contains("export NINJA_ADMIN_HUB_BUILT_AT=\"$BUILT_AT\""));
+    assert!(build.contains("SHA: ${{ github.sha }}"));
+    assert!(build.contains("^[0-9a-f]{64}$"));
+    assert!(position(&build, "export NINJA_ADMIN_HUB_COMMIT") < position(&build, "cargo build"));
+}
+
+#[test]
+fn version_check_follows_the_build_then_smoke_then_package() {
+    let build = job(&release(), "build");
+    let b = position(&build, "cargo build");
+    let c = position(&build, "release-check-version.sh");
+    let s = position(&build, "release-smoke.sh");
+    let p = position(&build, "release-package.sh");
+    assert!(b < c && c < s && s < p);
+    assert!(build.contains("\"${VERSION#v}\" \"$COMMIT\""));
+}
+
+#[test]
+fn full_commit_checks_are_64_characters() {
+    for file in [
+        ".github/workflows/release.yml",
+        "scripts/release-package.sh",
+    ] {
+        let text = repo_file(file);
+        assert!(text.contains("^[0-9a-f]{64}$"), "{file}");
+        assert!(!text.contains("{40}"), "{file}");
+    }
+}
+
+// ---- Hygiene ----
+
+#[test]
+fn permissions_are_the_narrowest() {
+    for (name, wf) in [("release", release()), ("deploy", deploy())] {
+        assert!(
+            wf.contains("\npermissions:\n  contents: read\n"),
+            "{name}: top-level permissions"
+        );
+        for bad in ["write-all", "id-token", "pull_request_target"] {
+            assert!(!wf.contains(bad), "{name}: {bad}");
+        }
+        for (id, text) in jobs(&wf) {
+            assert!(
+                text.contains("timeout-minutes:") || text.contains("uses: ./"),
+                "{name}/{id}: no timeout"
+            );
+            let writes = text.matches("contents: write").count();
+            assert_eq!(writes, usize::from(name == "release" && id == "release"));
+            let statuses = text.matches("statuses: write").count();
+            let expect =
+                (name == "deploy" && id == "deploy") || (name == "release" && id == "staging");
+            assert_eq!(statuses, usize::from(expect), "{name}/{id}");
+        }
+    }
+}
+
+#[test]
+fn no_expression_inside_a_run_block() {
+    for (name, wf) in [("release", release()), ("deploy", deploy())] {
+        for block in run_blocks(&wf) {
+            assert!(!block.contains("${{"), "{name}: {block}");
+        }
+    }
+}
+
+#[test]
+fn secrets_are_referenced_once() {
+    assert_eq!(deploy().matches("${{ secrets.").count(), 1);
+    assert_eq!(release().matches("secrets.").count(), 0);
+    assert!(release().contains("secrets: inherit"));
+}
+
+#[test]
+fn every_action_is_on_the_allowlist() {
+    const ALLOWED: [&str; 9] = [
+        "./.github/workflows/ci.yml",
+        "./.github/workflows/deploy.yml",
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+        "taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941",
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "NinjaGoldfinch/ninja-actions/deploy@v1",
+        "NinjaGoldfinch/ninja-actions/test-report@v1",
+    ];
+    for wf in [release(), deploy()] {
+        for line in wf.lines() {
+            let t = line.trim_start().trim_start_matches("- ");
+            if let Some(rest) = t.strip_prefix("uses:") {
+                let used = rest.split('#').next().unwrap().trim();
+                assert!(ALLOWED.contains(&used), "not allowed: {used}");
+            }
+        }
+    }
+}
+
+#[test]
+fn scripts_are_strict_and_quiet() {
+    for s in SCRIPTS {
+        let text = repo_file(s);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("#!/usr/bin/env bash"), "{s}");
+        assert!(
+            text.lines().any(|l| l == "set -euo pipefail"),
+            "{s}: not strict"
+        );
+        assert!(!text.contains("set -x"), "{s}");
+        assert!(!text.contains("printenv"), "{s}");
+        assert!(
+            !text.lines().any(|l| l.trim() == "env" || l.trim() == "set"),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn smoke_script_is_loopback_and_cleans_up() {
+    let t = repo_file("scripts/release-smoke.sh");
+    assert!(t.contains("127.0.0.1:18580"));
+    assert!(!t.contains("0.0.0.0"));
+    assert!(t.contains("unset NINJA_ADMIN_HUB_READ_TOKEN_SHA256"));
+    assert!(t.contains("curl --fail --silent --show-error --max-time 5"));
+    assert!(t.contains("trap cleanup EXIT"));
+    assert!(t.contains("rm -rf \"$tmp\""));
+    assert!(t.contains("kill \"$pid\""));
+    assert!(t.contains("cmp -s"));
+}
+
+// ---- The scripts, run ----
+
+#[cfg(target_os = "linux")]
+mod scripts {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const HEX40: &str = "0123456789abcdef0123456789abcdef01234567";
+    const WHEN: &str = "2026-12-10T01:02:03Z";
+
+    fn root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn bash(args: &[&str]) -> Output {
+        Command::new("bash")
+            .args(args)
+            .current_dir(root())
+            .output()
+            .expect("run bash")
+    }
+
+    fn text(o: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    }
+
+    fn version_of(manifest: &Path, tag: Option<&str>) -> Output {
+        let m = manifest.to_str().unwrap();
+        match tag {
+            Some(t) => bash(&["scripts/release-version.sh", m, t]),
+            None => bash(&["scripts/release-version.sh", m]),
+        }
+    }
+
+    const CARGO_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    #[test]
+    fn bash_accepts_every_script() {
+        for s in SCRIPTS {
+            let o = bash(&["-n", s]);
+            assert!(o.status.success(), "{s}: {}", text(&o));
+        }
+    }
+
+    #[test]
+    fn version_script_accepts_the_matching_tag() {
+        let tag = format!("v{CARGO_VERSION}");
+        let o = version_of(&root().join("Cargo.toml"), Some(&tag));
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), tag);
+        let o = version_of(&root().join("Cargo.toml"), None);
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), tag);
+    }
+
+    #[test]
+    fn version_script_refuses_other_tags() {
+        for tag in ["v9.9.9", CARGO_VERSION, &format!("v{CARGO_VERSION}-x")] {
+            let o = version_of(&root().join("Cargo.toml"), Some(tag));
+            assert_eq!(o.status.code(), Some(1), "{tag}");
+            assert!(text(&o).contains("::error::tag"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn version_script_reads_the_workspace_section_only() {
+        let dir = common::test_dir("release_version_section");
+        let m = dir.join("Cargo.toml");
+        fs::write(
+            &m,
+            "[package]\nversion = \"7.7.7\"\n\n[workspace.package]\nedition = \"2024\"\nversion = \"1.2.3\"\n\n[dependencies]\nversion = \"4.4.4\"\n",
+        )
+        .unwrap();
+        let o = version_of(&m, None);
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "v1.2.3");
+        assert!(version_of(&m, Some("v1.2.3")).status.success());
+        assert!(!version_of(&m, Some("v7.7.7")).status.success());
+    }
+
+    #[test]
+    fn version_script_fails_without_a_workspace_version() {
+        let dir = common::test_dir("release_version_missing");
+        let m = dir.join("Cargo.toml");
+        fs::write(
+            &m,
+            "[package]\nversion = \"7.7.7\"\n\n[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let o = version_of(&m, None);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(text(&o).contains("::error::no version under [workspace.package]"));
+        let o = bash(&["scripts/release-version.sh"]);
+        assert_eq!(o.status.code(), Some(2));
+    }
+
+    fn check_version(version: &str, commit: &str) -> Output {
+        bash(&[
+            "scripts/release-check-version.sh",
+            env!("CARGO_BIN_EXE_ninja-admin-hub"),
+            version,
+            commit,
+        ])
+    }
+
+    #[test]
+    fn check_version_accepts_the_binary_and_refuses_a_wrong_commit() {
+        let o = check_version(CARGO_VERSION, hub::build_info::COMMIT);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = check_version(CARGO_VERSION, OTHER);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(text(&o).contains("::error::--version mismatch"));
+    }
+
+    #[test]
+    fn check_version_refuses_a_wrong_or_empty_version() {
+        let o = check_version("9.9.9", hub::build_info::COMMIT);
+        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(
+            check_version("", hub::build_info::COMMIT).status.code(),
+            Some(1)
+        );
+        assert_eq!(check_version(CARGO_VERSION, "").status.code(), Some(1));
+    }
+
+    fn package(dir: &Path, bin: &Path, tag: &str, commit: &str, when: &str) -> Output {
+        bash(&[
+            "scripts/release-package.sh",
+            bin.to_str().unwrap(),
+            tag,
+            commit,
+            when,
+            dir.join("out").to_str().unwrap(),
+        ])
+    }
+
+    /// A stand-in binary: a plain file that is never executed.
+    fn fake_binary(dir: &Path) -> PathBuf {
+        let bin = dir.join("hub-bin");
+        fs::write(&bin, "not really a binary\n").unwrap();
+        bin
+    }
+
+    #[test]
+    fn package_holds_one_directory_with_binary_and_version_json() {
+        let dir = common::test_dir("release_package_ok");
+        let bin = fake_binary(&dir);
+        let o = package(&dir, &bin, "v1.2.3", HEX, WHEN);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let out = dir.join("out");
+        let tar = out.join("ninja-admin-hub-x86_64-linux.tar.gz");
+        assert!(tar.is_file());
+
+        let extract = common::test_dir("release_package_ok_extract");
+        let o = Command::new("tar")
+            .args([
+                "-xzpf",
+                tar.to_str().unwrap(),
+                "-C",
+                extract.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+
+        let top: Vec<_> = fs::read_dir(&extract)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(top, ["ninja-admin-hub"]);
+        let inner = extract.join("ninja-admin-hub");
+        let mut names: Vec<_> = fs::read_dir(&inner)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["ninja-admin-hub", "version.json"]);
+        let mode = fs::metadata(inner.join("ninja-admin-hub"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(
+            fs::read(inner.join("ninja-admin-hub")).unwrap(),
+            fs::read(&bin).unwrap()
+        );
+
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(inner.join("version.json")).unwrap()).unwrap();
+        assert_eq!(v["version"], "1.2.3");
+        assert_eq!(v["commit"], HEX);
+        assert_eq!(v["built_at"], WHEN);
+        assert_eq!(v.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn package_writes_a_checksums_file_that_verifies() {
+        let dir = common::test_dir("release_package_sums");
+        let bin = fake_binary(&dir);
+        assert!(
+            package(&dir, &bin, "v1.2.3-rc.1", HEX, WHEN)
+                .status
+                .success()
+        );
+        let out = dir.join("out");
+        let sums = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+        assert_eq!(sums.lines().count(), 1);
+        assert!(sums.contains("ninja-admin-hub-x86_64-linux.tar.gz"));
+        let o = Command::new("sha256sum")
+            .args(["--strict", "-c", "SHA256SUMS"])
+            .current_dir(&out)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+    }
+
+    #[test]
+    fn package_refuses_bad_input_and_writes_nothing() {
+        let dir = common::test_dir("release_package_bad");
+        let bin = fake_binary(&dir);
+        let long = "a".repeat(65);
+        let upper = HEX.to_uppercase();
+        let cases: Vec<(&str, &str, &str, PathBuf)> = vec![
+            ("v1.2.3", HEX40, WHEN, bin.clone()),
+            ("v1.2.3", &long, WHEN, bin.clone()),
+            ("v1.2.3", &upper, WHEN, bin.clone()),
+            ("v1.2.3", "abc123", WHEN, bin.clone()),
+            ("1.2.3", HEX, WHEN, bin.clone()),
+            ("v1.2", HEX, WHEN, bin.clone()),
+            ("v1.2.3", HEX, "2026-12-10 01:02:03", bin.clone()),
+            ("v1.2.3", HEX, WHEN, dir.join("missing")),
+            ("v1.2.3", HEX, WHEN, dir.clone()),
+        ];
+        for (tag, commit, when, b) in cases {
+            let o = package(&dir, &b, tag, commit, when);
+            assert_eq!(o.status.code(), Some(1), "{tag} {commit} {when}");
+            assert!(text(&o).contains("::error::"), "{tag} {commit} {when}");
+            assert!(!dir.join("out").exists(), "{tag} {commit} {when}");
+        }
+    }
+}

@@ -119,7 +119,7 @@ Recommendation: A Proxmox container at home, as the factory has. `ngf-mon-syd1` 
 
 Blocks: P1-08.
 
-Status: Open.
+Status: Answered. The hub runs in its own container on the owner's Proxmox box at home, reachable over the tailnet only, and not on `ngf-mon-syd1`.
 
 ### O3
 

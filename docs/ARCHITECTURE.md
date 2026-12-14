@@ -251,7 +251,7 @@ GitHub call of its own.
   has `staging/smoke` at success, production's live version is known and it is
   not exactly the latest release's tag. Tags are compared as text, never as
   semver, as `ngf-deploy` does.
-- **Mismatch (proposed: the owner has a question open on which environment).**
+- **Mismatch (agreed by the owner on 2026-12-14: compared against any configured environment).**
   True only when the service has a contract, its state is `fresh` (not
   `stale`), its status reports a version, it has at least one configured
   environment, every configured environment has a known live version, and the

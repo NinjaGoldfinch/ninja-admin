@@ -142,3 +142,51 @@ async fn the_admin_router_does_not_serve_the_ui() {
         assert!(!String::from_utf8_lossy(&body).contains("<div id=\"app\">"));
     }
 }
+
+async fn send(router: Router, method: &str, path: &str) -> (StatusCode, Vec<u8>) {
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 24)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, bytes)
+}
+
+#[tokio::test]
+async fn other_methods_on_unknown_paths_are_404() {
+    for method in ["POST", "DELETE", "PUT"] {
+        for path in [
+            "/nope",
+            "/repositories",
+            "/assets/missing.js",
+            "/admin/v1/manifest",
+            "/admin/v1/status",
+        ] {
+            let (status, body) = send(public("web-method-404"), method, path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert!(!String::from_utf8_lossy(&body).contains("<div id=\"app\">"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn known_routes_keep_their_answers_for_other_methods() {
+    for path in ["/", "/healthz"] {
+        let (status, _) = send(public("web-method-405"), "POST", path).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "POST {path}");
+    }
+    for path in ["/healthz", "/readyz", "/"] {
+        let (status, _) = send(public("web-method-get"), "GET", path).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}");
+    }
+}

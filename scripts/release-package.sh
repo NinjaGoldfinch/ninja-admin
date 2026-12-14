@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Pack the binary and version.json into the release tarball, with SHA256SUMS.
 # Every input is checked before anything is written to <out_dir>.
+# A failure after writing removes what this run wrote, so no partial package
+# is left.
 set -euo pipefail
 
 if [ "$#" -ne 5 ]; then
@@ -33,7 +35,20 @@ if [ ! -f "$bin" ]; then
 fi
 
 stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
+made_out=""
+wrote_asset=""
+wrote_sums=""
+cleanup() {
+  status=$?
+  rm -rf "$stage"
+  if [ "$status" -ne 0 ]; then
+    if [ -n "$wrote_asset" ]; then rm -f "$out/$asset"; fi
+    if [ -n "$wrote_sums" ]; then rm -f "$out/SHA256SUMS" 2>/dev/null || true; fi
+    if [ -n "$made_out" ]; then rmdir "$out" 2>/dev/null || true; fi
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
 
 mkdir -m 0755 "$stage/ninja-admin-hub"
 install -m 0755 "$bin" "$stage/ninja-admin-hub/ninja-admin-hub"
@@ -41,9 +56,12 @@ printf '{"version":"%s","commit":"%s","built_at":"%s"}\n' \
   "${tag#v}" "$commit" "$built_at" >"$stage/ninja-admin-hub/version.json"
 chmod 0644 "$stage/ninja-admin-hub/version.json"
 
+if [ ! -e "$out" ]; then made_out=1; fi
 mkdir -p "$out"
+wrote_asset=1
 tar --sort=name --owner=0 --group=0 --numeric-owner -C "$stage" \
   -czf "$out/$asset" ninja-admin-hub
+wrote_sums=1
 (
   cd "$out"
   sha256sum "$asset" >SHA256SUMS

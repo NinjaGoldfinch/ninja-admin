@@ -34,11 +34,22 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
             }
             other => match other.strip_prefix("--config=") {
                 Some(path) => config = PathBuf::from(path),
-                None => return Err(format!("unknown argument `{other}`")),
+                None => return Err(unknown_argument(other)),
             },
         }
     }
     Ok(Parsed::Run(Args { config, check }))
+}
+
+/// The refusal for an argument that is not known. Only a flag's name is
+/// echoed, never a value: a token passed by mistake must not reach the log.
+fn unknown_argument(arg: &str) -> String {
+    if arg.starts_with('-') {
+        let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+        format!("unknown argument `{name}`")
+    } else {
+        "unexpected argument (not shown)".to_string()
+    }
 }
 
 fn fail(message: &str) -> ExitCode {

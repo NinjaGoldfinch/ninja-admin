@@ -82,11 +82,16 @@ async fn asset(Path(path): Path<String>) -> Response {
     serve(&path)
 }
 
-/// `/` and every embedded file. Nothing else: no fallback to `index.html`.
+async fn not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+/// `/` and every embedded file. Nothing else: no fallback to `index.html`. A
+/// non-GET method on an unknown path is a 404 too.
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/", get(index))
-        .route("/{*path}", get(asset))
+        .route("/{*path}", get(asset).fallback(not_found))
 }
 
 #[cfg(test)]

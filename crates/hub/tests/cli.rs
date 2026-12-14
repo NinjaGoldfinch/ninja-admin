@@ -96,6 +96,21 @@ fn check_accepts_a_good_config() {
 fn unknown_argument_is_refused() {
     let o = bin().arg("--token=abc").output().unwrap();
     assert!(!o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("`--token`"), "{stderr}");
+    assert!(!stderr.contains("abc"), "{stderr}");
+}
+
+#[test]
+fn a_bare_argument_is_refused_without_being_shown() {
+    let o = bin().arg("bare-value-placeholder").output().unwrap();
+    assert!(!o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stderr.contains("unexpected argument (not shown)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("bare-value-placeholder"), "{stderr}");
 }
 
 #[test]

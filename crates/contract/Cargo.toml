@@ -10,7 +10,7 @@ name = "contract"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["json"], optional = true }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1.0.181", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", optional = true }
 

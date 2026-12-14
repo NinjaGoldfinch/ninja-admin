@@ -1,6 +1,6 @@
 # Decisions
 
-Each decision has one of three statuses:
+Each decision has one of four statuses:
 
 - **Agreed**: the owner said yes.
 - **Proposed**: recommended, not yet confirmed. Do not treat a Proposed line as
@@ -119,7 +119,7 @@ Recommendation: A Proxmox container at home, as the factory has. `ngf-mon-syd1` 
 
 Blocks: P1-08.
 
-Status: Answered. The hub runs in its own container on the owner's Proxmox box at home, reachable over the tailnet only, and not on `ngf-mon-syd1`.
+Status: Answered. The hub runs in its own container on the owner's Proxmox box at home, reachable over the tailnet only, and not on `ngf-mon-syd1` or any other shared or production host. It is deployed there at P1-08.
 
 ### O3
 

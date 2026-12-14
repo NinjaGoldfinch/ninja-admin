@@ -14,6 +14,11 @@ on:
       - .github/workflows/deploy.yml
       - scripts/release-*.sh
       - crates/hub/src/build_info.rs
+      - rust-toolchain.toml
+      - Cargo.lock
+      - Cargo.toml
+      - 'crates/**'
+      - 'web/**'
 
 permissions:
   contents: read

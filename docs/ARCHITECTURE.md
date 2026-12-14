@@ -156,10 +156,11 @@ still compiles. The OpenAPI crate is not chosen.
 - **Two listeners.** `listen` serves `/healthz` and `/readyz` and nothing under
   `/admin/v1`. It also serves the embedded UI at `/` and `/assets/…`. The UI
   uses hash routes and there is no `index.html` fallback, so any other path is
-  404. The admin listener never serves the UI. `admin_listen` serves the hub's own `/admin/v1/manifest` and
-  `/admin/v1/status` through the contract crate (D4). The two must differ, and
-  neither may be `0.0.0.0` or `::`: at deploy the admin listener binds the
-  tailnet address, so the unit must start after Tailscale.
+  404. The admin listener never serves the UI. `admin_listen` serves the hub's
+  own `/admin/v1/manifest` and `/admin/v1/status` through the contract crate
+  (D4). The two must differ, and neither may be `0.0.0.0` or `::`: at deploy
+  the admin listener binds the tailnet address, so the unit must start after
+  Tailscale.
 - **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.
@@ -178,18 +179,21 @@ still compiles. The OpenAPI crate is not chosen.
   `staging`. `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`.
   `/readyz` is the health URL because it reports the version, so the host waits
   until the new release answers. A healthy staging deploy sets `staging/smoke`,
-  which `prod` requires. A pull request that touches the workflow builds and
-  publishes nothing.
+  which `prod` requires. A pull request that touches the release files, the
+  toolchain pin, the Cargo files, `crates/` or `web/` builds and checks the
+  release but publishes nothing.
 - **Secrets.** systemd reads the root-owned environment file; the hub reads its
   own process environment and never opens that file. The one variable is
-  `NINJA_ADMIN_HUB_READ_TOKEN_SHA256`, the hex SHA-256 digest of the hub's own
-  `read` token. Unset means every admin request is refused. The value is never
-  printed or logged. `--check` loads the config and secrets and exits.
+  `NINJA_ADMIN_HUB_READ_TOKEN_SHA256`, the SHA-256 digest of the hub's own
+  `read` token as 64 hex characters, in either case. Unset means every admin
+  request is refused. The value is never printed or logged. `--check` loads the
+  config and secrets and exits. It does not open the database, so a bad
+  `storage.database` path is found only when the hub starts.
 
 ## Service registry example
 
-The proposed shape of `config/services.example.toml`. The file itself is not
-created yet.
+The proposed shape of `config/services.example.toml`, which now exists;
+P1-04 validates it and may change its shape.
 
 ```toml
 [[service]]

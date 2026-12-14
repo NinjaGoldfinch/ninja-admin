@@ -158,6 +158,7 @@ fn a_bad_admin_url_is_refused_and_never_echoed() {
         format!("http://host/admin/v1#{MARKER}"),
         format!("http://host/{MARKER}"),
         format!("http://hôst-{MARKER}/admin/v1"),
+        "http://0x08080808/admin/v1".to_string(),
     ] {
         let err = parse(&service(&format!(
             "name = \"a\"\nrepo = \"o/a\"\nadmin_url = \"{url}\""
@@ -170,6 +171,33 @@ fn a_bad_admin_url_is_refused_and_never_echoed() {
 
 fn bad(url: &str) -> AdminUrlError {
     AdminUrl::parse(url).unwrap_err()
+}
+
+#[test]
+fn numeric_looking_host_names_are_refused() {
+    use AdminUrlError::Host;
+    for url in [
+        "http://0x08080808/admin/v1",
+        "http://0x7f000001/admin/v1",
+        "http://0x8.0x8.0x8.0x8/admin/v1",
+        "http://1host/admin/v1",
+        "http://0x/admin/v1",
+        "https://0x08080808/admin/v1",
+        "http://134744072/admin/v1",
+        "http://010.010.010.010/admin/v1",
+        "http://8.8.2056/admin/v1",
+    ] {
+        assert_eq!(bad(url), Host, "{url}");
+    }
+    for ok in [
+        "http://machine/admin/v1",
+        "http://localhost:3000/admin/v1",
+        "http://host.tail1234.ts.net/admin/v1",
+        "http://1host.tail1234.ts.net/admin/v1",
+        "https://1host.example.com/admin/v1",
+    ] {
+        AdminUrl::parse(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
 }
 
 #[test]

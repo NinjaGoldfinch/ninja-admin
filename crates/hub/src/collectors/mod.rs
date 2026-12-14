@@ -3,3 +3,4 @@
 
 pub mod contract;
 pub mod github;
+pub mod hosts;

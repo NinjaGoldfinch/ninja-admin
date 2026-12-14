@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::registry::{self, Service};
+use crate::registry::{self, IngestUrl, Service};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +16,19 @@ pub struct Config {
     /// The service registry: `[[service]]` tables, in the order written.
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
+    /// `ninja-ingest`, read for the Hosts screen. Absent: the hosts collector
+    /// does not run.
+    #[serde(default)]
+    pub ingest: Option<IngestConfig>,
+}
+
+/// The `[ingest]` table. ninja-ingest's read routes take no token, so there is
+/// no secret here, and any other key is an error.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestConfig {
+    /// Scheme, host and optional port, with no path.
+    pub url: IngestUrl,
 }
 
 #[derive(Debug, Clone, Deserialize)]

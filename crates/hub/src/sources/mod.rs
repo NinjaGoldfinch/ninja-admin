@@ -4,7 +4,8 @@
 //! fake. The GitHub client's logic is in [`github_rest`], over a `Transport`
 //! seam. Its real transport is [`https`], with the App sign-in in
 //! [`github_app`]. The contract client is [`contract_http`], over a second
-//! wire in [`https`]. The other real clients are for P1-06 and P4-01. Each
+//! wire in [`https`]. The ingest client is [`ingest_http`], over the same wire.
+//! The other real client is for P4-01. Each
 //! trait has only the calls those tasks' boxes need.
 //!
 //! - [`github::GitHub`], for P1-01: repositories, CI state, pull requests, the
@@ -37,6 +38,7 @@ pub mod github_app;
 pub mod github_rest;
 pub mod https;
 pub mod ingest;
+pub mod ingest_http;
 pub mod service;
 
 use std::fmt;

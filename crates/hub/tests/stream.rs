@@ -788,3 +788,53 @@ async fn contract_service_keys_have_the_services_topic_and_are_sent() {
     assert_eq!(stale.name(), "services");
     assert_eq!(stale.json()["stale"], true);
 }
+
+// ---- P1-06: the hosts topic ----
+
+#[tokio::test]
+async fn an_ingest_host_row_is_on_the_hosts_topic_and_nothing_else_of_ingest_is() {
+    assert_eq!(topic("ingest", "host/ngf-prod-syd1"), Some("hosts"));
+    assert_eq!(topic("ingest", "hosts"), None);
+    assert_eq!(topic("ingest", "other/x"), None);
+    assert_eq!(topic("ingest", ""), None);
+    assert_eq!(
+        Intervals::default().get("ingest"),
+        Some(u64::try_from(hub::collectors::hosts::INTERVAL.as_millis()).unwrap())
+    );
+    assert_eq!(hub::collectors::hosts::INTERVAL, Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_collector_pass_gives_one_hosts_event_per_real_change() {
+    use hub::collectors::hosts::{HostsCollector, Intervals as HostIntervals};
+    use hub::sources::fake::FakeIngest;
+
+    let mut r = rig("stream_hosts");
+    let mut c = connect(&r.router).await;
+    c.next().await;
+    let mut collector = HostsCollector::new(FakeIngest::from_fixtures(), r.db.clone(), &[], T0);
+    collector.pass(T0, &HostIntervals::default()).await;
+    r.pump.refresh(T0).await;
+    let rows = r.db.snapshots("ingest").unwrap().len();
+    assert_eq!(rows, 3);
+    let mut keys = BTreeSet::new();
+    for _ in 0..rows {
+        let ev = c.next().await;
+        assert_eq!(ev.name(), "hosts");
+        let j = ev.json();
+        assert_eq!(j["source"], "ingest");
+        keys.insert(j["key"].as_str().unwrap().to_string());
+    }
+    assert_eq!(keys.len(), rows);
+    assert!(c.quiet());
+    // The same answers again change no body: no event.
+    collector.pass(T0 + 1_000, &HostIntervals::default()).await;
+    r.pump.refresh(T0 + 1_000).await;
+    assert!(c.quiet());
+    // A row that leaves the list is removed with one event.
+    r.db.prune_snapshots("ingest", &[]).unwrap();
+    r.pump.refresh(T0 + 1_000).await;
+    let gone = c.next().await;
+    assert_eq!(gone.name(), "hosts");
+    assert_eq!(gone.json()["removed"], true);
+}

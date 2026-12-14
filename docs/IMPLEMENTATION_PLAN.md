@@ -274,10 +274,10 @@ gate.
 Read: `ninja-monitor/ingest/README.md` and `ingest/src/api.rs`. After: P1-02.
 Checked by: the gate.
 
-- [ ] The ingest reader lists hosts and reads each host's current stats and
+- [x] The ingest reader lists hosts and reads each host's current stats and
       alerts.
 - [ ] The Hosts screen shows CPU, RAM and disk per host and per service.
-- [ ] A host that has gone silent is shown as silent, with when it was last
+- [x] A host that has gone silent is shown as silent, with when it was last
       heard.
 
 ## P1-07 Sign-in

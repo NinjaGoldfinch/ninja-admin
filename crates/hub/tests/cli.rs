@@ -173,3 +173,39 @@ fn check_says_whether_the_github_app_is_set_and_never_shows_a_value() {
     );
     assert!(!text(&o).contains("Iv1.cli0client0id"), "{}", text(&o));
 }
+
+#[test]
+fn check_accepts_an_ingest_url_and_refuses_a_bad_one_without_showing_it() {
+    // `--check` only reads the config: nothing connects to the URL.
+    let dir = common::test_dir("cli_ingest");
+    let cfg = dir.join("hub.toml");
+    let base = common::config_text(&dir.join("hub.sqlite3"));
+    fs::write(
+        &cfg,
+        format!("{base}\n[ingest]\nurl = \"http://ingest:9091\"\n"),
+    )
+    .unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+
+    fs::write(
+        &cfg,
+        format!("{base}\n[ingest]\nurl = \"http://marker-host-q7.example.com\"\n"),
+    )
+    .unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    let t = text(&o);
+    assert!(t.contains("ingest.url"), "{t}");
+    assert!(!t.contains("marker-host-q7"), "{t}");
+}

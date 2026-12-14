@@ -168,6 +168,12 @@ fn deploy_uses_the_ninja_actions_action_with_env_and_version() {
     assert!(wf.contains("workflow_dispatch:"));
     assert!(wf.contains("workflow_call:"));
     let d = job(&wf, "deploy");
+    // ngf-deploy and the hub's GitHub collector read the deployed version from
+    // the job's name, searching for `Deploy (v[^ ]+) to`.
+    assert!(
+        d.trim_start()
+            .starts_with("name: Deploy ${{ inputs.version }} to ${{ inputs.env }}\n")
+    );
     assert!(d.contains("environment: ${{ inputs.env }}"));
     assert!(d.contains("version: ${{ inputs.version }}"));
     assert!(d.contains("group: deploy-${{ inputs.env }}"));

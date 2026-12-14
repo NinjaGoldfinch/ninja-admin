@@ -276,7 +276,7 @@ Checked by: the gate.
 
 - [x] The ingest reader lists hosts and reads each host's current stats and
       alerts.
-- [ ] The Hosts screen shows CPU, RAM and disk per host and per service.
+- [x] The Hosts screen shows CPU, RAM and disk per host and per service.
 - [x] A host that has gone silent is shown as silent, with when it was last
       heard.
 

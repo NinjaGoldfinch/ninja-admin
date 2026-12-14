@@ -288,3 +288,58 @@ fn screenshot_suite_is_strict_and_has_a_reference_image() {
     let png = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/screenshots/shell.png");
     assert!(png.is_file(), "web/screenshots/shell.png is missing");
 }
+
+/// Whether a recipe line runs `npx`, or `npm` with `ci`, `install` or `i`.
+fn installs_or_fetches(line: &str) -> bool {
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'', '{', '}']))
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        *w == "npx"
+            || (*w == "npm"
+                && words[i + 1..]
+                    .iter()
+                    .any(|next| matches!(*next, "ci" | "install" | "i")))
+    })
+}
+
+#[test]
+fn check_recipes_never_install_or_fetch() {
+    let justfile = repo_file("justfile");
+    let header = justfile
+        .lines()
+        .find(|l| l.starts_with("check:"))
+        .expect("recipe `check` is missing");
+    let mut recipes = vec!["check".to_string()];
+    recipes.extend(
+        header
+            .trim_start_matches("check:")
+            .split_whitespace()
+            .map(String::from),
+    );
+    for recipe in recipes {
+        for line in recipe_lines(&justfile, &recipe) {
+            assert!(!installs_or_fetches(&line), "{recipe}: {line}");
+        }
+    }
+}
+
+#[test]
+fn install_check_flags_installs_and_passes_runs() {
+    for line in [
+        "npm --prefix web ci",
+        "npm install",
+        "npx vitest",
+        "npm --prefix web install",
+    ] {
+        assert!(installs_or_fetches(line), "{line}");
+    }
+    for line in [
+        "npm --prefix web run check",
+        "npm --prefix web test",
+        "{{ if os() == \"linux\" { \"npm --prefix web run test:screenshots\" } else { \"echo skipped\" } }}",
+    ] {
+        assert!(!installs_or_fetches(line), "{line}");
+    }
+}

@@ -65,8 +65,9 @@ fn digest(token: &str) -> Digest32 {
     bytes
 }
 
-/// The lowercase hex SHA-256 of a token. For tests and tooling: a service is
-/// given this value, not the token.
+/// The SHA-256 of a token as 64 lowercase hex characters. For tests and
+/// tooling: a service is given this value, not the token.
+/// [`Tokens::with_sha256_hex`] accepts either case.
 pub fn sha256_hex(token: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -110,7 +111,8 @@ impl Tokens {
         Self::default()
     }
 
-    /// Adds the lowercase hex SHA-256 of a token with its scope.
+    /// Adds a token's SHA-256 digest, given as 64 hex characters in either
+    /// case, with its scope.
     pub fn with_sha256_hex(mut self, hex: &str, scope: Scope) -> Result<Self, TokenError> {
         let digest = decode_hex(hex).ok_or(TokenError::NotSha256Hex)?;
         if digest == self::digest("") {

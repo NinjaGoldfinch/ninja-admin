@@ -229,5 +229,5 @@ fn debug_holds_neither_token_nor_digest() {
     assert!(!text.contains(ACT));
     assert!(!text.contains(&sha256_hex(READ)));
     assert!(!text.contains(&sha256_hex(ACT)));
-    assert!(text.contains('2'));
+    assert!(text.contains("count: 2"), "{text}");
 }

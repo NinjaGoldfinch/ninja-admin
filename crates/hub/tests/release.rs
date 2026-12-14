@@ -244,6 +244,15 @@ fn pull_request_trigger_covers_the_release_files() {
     assert!(trigger.contains(".github/workflows/deploy.yml"));
     assert!(trigger.contains("scripts/release-*.sh"));
     assert!(trigger.contains("crates/hub/src/build_info.rs"));
+    for path in [
+        "rust-toolchain.toml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "'crates/**'",
+        "'web/**'",
+    ] {
+        assert!(trigger.contains(path), "{path}");
+    }
 }
 
 #[test]
@@ -660,5 +669,44 @@ mod scripts {
             assert!(text(&o).contains("::error::"), "{tag} {commit} {when}");
             assert!(!dir.join("out").exists(), "{tag} {commit} {when}");
         }
+    }
+
+    #[test]
+    fn check_version_reports_a_binary_that_does_not_start() {
+        let dir = common::test_dir("release_check_no_start");
+        let plain = fake_binary(&dir);
+        for bin in [dir.join("missing"), plain] {
+            let o = bash(&[
+                "scripts/release-check-version.sh",
+                bin.to_str().unwrap(),
+                CARGO_VERSION,
+                HEX,
+            ]);
+            assert_eq!(o.status.code(), Some(1), "{}", bin.display());
+            assert!(
+                text(&o).contains("::error::the binary did not start"),
+                "{}",
+                text(&o)
+            );
+        }
+    }
+
+    #[test]
+    fn package_removes_a_partial_package_on_failure() {
+        let dir = common::test_dir("release_package_partial");
+        let bin = fake_binary(&dir);
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("keep.txt"), "kept\n").unwrap();
+        // A directory in the way makes the checksums file fail after the
+        // tarball is written.
+        fs::create_dir(out.join("SHA256SUMS")).unwrap();
+
+        let o = package(&dir, &bin, "v1.2.3", HEX, WHEN);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(out.is_dir());
+        assert!(!out.join("ninja-admin-hub-x86_64-linux.tar.gz").exists());
+        assert!(out.join("keep.txt").is_file());
+        assert!(out.join("SHA256SUMS").is_dir());
     }
 }

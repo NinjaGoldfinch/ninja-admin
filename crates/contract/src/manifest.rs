@@ -28,6 +28,8 @@ pub enum Capability {
     Events,
     Actions,
     Config,
+    /// Must not be built with a name the enum already has: `Other("status")`
+    /// writes `"status"` and reads back as `Status`.
     #[serde(untagged)]
     Other(String),
 }
@@ -47,6 +49,8 @@ pub struct MetricDecl {
 pub enum MetricKind {
     Gauge,
     Counter,
+    /// Must not be built with a name the enum already has: `Other("gauge")`
+    /// writes `"gauge"` and reads back as `Gauge`.
     #[serde(untagged)]
     Other(String),
 }

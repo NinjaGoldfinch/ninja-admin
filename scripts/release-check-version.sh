@@ -18,7 +18,10 @@ if [ -z "$version" ] || [ -z "$commit" ]; then
 fi
 
 expected="ninja-admin-hub $version ($commit)"
-actual="$("$bin" --version)"
+if ! actual="$("$bin" --version)"; then
+  echo "::error::the binary did not start or --version failed"
+  exit 1
+fi
 
 if [ "$actual" != "$expected" ]; then
   echo "::error::--version mismatch: expected '$expected', got '$actual'"

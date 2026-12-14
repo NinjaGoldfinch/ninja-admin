@@ -1,0 +1,8 @@
+# The shape of the service registry is proposed until P1-04, which validates
+# it and may change it. Nothing reads this file yet.
+[[service]]
+name = "riot-proxy"
+repo = "NinjaGoldfinch/riot-proxy"
+ingest_host = "ngf-prod-syd1"
+# admin_url = "http://<tailnet-name>:<port>/admin/v1"   # omitted until the service implements the contract
+deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }

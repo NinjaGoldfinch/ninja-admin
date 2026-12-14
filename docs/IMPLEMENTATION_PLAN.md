@@ -248,9 +248,9 @@ by: the gate.
 
 - [ ] Services are read from the config file; a service with no `admin_url` is
       listed and shown as "no contract yet".
-- [ ] The poller calls `manifest` once and on a version change, and `status` on
+- [x] The poller calls `manifest` once and on a version change, and `status` on
       its interval.
-- [ ] A service that stops answering becomes stale, then `down`, and keeps its
+- [x] A service that stops answering becomes stale, then `down`, and keeps its
       last known status.
 - [ ] The Services screen lists each service with state, version and when it
       was last seen.

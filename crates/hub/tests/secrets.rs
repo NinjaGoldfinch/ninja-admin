@@ -388,3 +388,226 @@ fn a_non_unicode_app_variable_is_an_error_naming_it() {
         assert!(String::from_utf8_lossy(&o.stderr).contains(var));
     }
 }
+
+// ---- P1-04: the service tokens ----
+
+const SERVICES: &str = "\n[[service]]\nname = \"riot-proxy\"\nrepo = \"o/riot-proxy\"\nadmin_url = \"http://riot-proxy:9000/admin/v1\"\n\n[[service]]\nname = \"no-contract\"\nrepo = \"o/no-contract\"\ndeploy = { workflow = \"d.yml\", environments = [\"staging\", \"prod\"] }\n";
+const SERVICE_TOKEN: &str = "svc-token-placeholder-77";
+const SERVICE_VAR: &str = "NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_RIOT_PROXY";
+
+fn config_text_with_services(dir: &std::path::Path) -> String {
+    format!(
+        "{}{SERVICES}",
+        common::config_text(&dir.join("hub.sqlite3"))
+    )
+}
+
+fn with_services(dir: &std::path::Path) -> Config {
+    Config::parse(&config_text_with_services(dir), "t").unwrap()
+}
+
+fn token_lookup(value: Option<&str>) -> impl Fn(&str) -> Option<String> + '_ {
+    move |k| {
+        if k == SERVICE_VAR {
+            value.map(str::to_string)
+        } else {
+            None
+        }
+    }
+}
+
+fn secrets_with(
+    config: &Config,
+    value: Option<&str>,
+) -> Result<Secrets, hub::secrets::ServiceTokenError> {
+    let mut s = Secrets::from_lookup(|_| None).unwrap();
+    s.read_service_tokens(&config.services, token_lookup(value))?;
+    Ok(s)
+}
+
+#[test]
+fn a_service_with_an_admin_url_needs_its_token_variable() {
+    let dir = common::test_dir("secrets_service_missing");
+    let config = with_services(&dir);
+    let err = secrets_with(&config, None).unwrap_err();
+    assert_eq!(err.variable, SERVICE_VAR);
+    assert!(err.to_string().starts_with(SERVICE_VAR), "{err}");
+    // Only the service with an admin_url needs one.
+    let s = secrets_with(&config, Some(SERVICE_TOKEN)).unwrap();
+    assert_eq!(s.service_tokens_set(), 1);
+    assert!(s.service_token("riot-proxy").is_some());
+    assert!(s.service_token("no-contract").is_none());
+}
+
+#[test]
+fn a_bad_service_token_names_the_variable_and_never_the_value() {
+    let dir = common::test_dir("secrets_service_bad");
+    let config = with_services(&dir);
+    for bad in [
+        "".to_string(),
+        "   ".to_string(),
+        format!("has space {SERVICE_TOKEN}"),
+        format!("{SERVICE_TOKEN}é"),
+        format!("{SERVICE_TOKEN}{}", "a".repeat(4096)),
+    ] {
+        let err = secrets_with(&config, Some(&bad)).unwrap_err();
+        assert_eq!(err.variable, SERVICE_VAR);
+        let text = format!("{err} {err:?}");
+        assert!(text.contains(SERVICE_VAR), "{text}");
+        assert!(!text.contains(SERVICE_TOKEN), "{text}");
+    }
+    // The ends are trimmed.
+    secrets_with(&config, Some(&format!("  {SERVICE_TOKEN}\n"))).unwrap();
+}
+
+#[test]
+fn a_variable_for_a_service_with_no_admin_url_is_ignored() {
+    let dir = common::test_dir("secrets_service_ignored");
+    let config = with_services(&dir);
+    let mut s = Secrets::from_lookup(|_| None).unwrap();
+    s.read_service_tokens(&config.services, |k| match k {
+        SERVICE_VAR => Some(SERVICE_TOKEN.to_string()),
+        // Bad, but for a service that has no contract.
+        "NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_NO_CONTRACT" => Some("bad token".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(s.service_tokens_set(), 1);
+}
+
+#[test]
+fn secrets_debug_counts_service_tokens_and_shows_none() {
+    let dir = common::test_dir("secrets_service_debug");
+    let config = with_services(&dir);
+    let s = secrets_with(&config, Some(SERVICE_TOKEN)).unwrap();
+    let debug = format!("{s:?}");
+    assert!(debug.contains("service_tokens"), "{debug}");
+    assert!(debug.contains("1 set"), "{debug}");
+    assert!(!debug.contains(SERVICE_TOKEN), "{debug}");
+    let token = format!("{:?}", s.service_token("riot-proxy").unwrap());
+    assert!(!token.contains(SERVICE_TOKEN), "{token}");
+}
+
+#[test]
+fn the_variable_for_a_name_is_upper_case_with_underscores() {
+    assert_eq!(hub::registry::service_token_var("riot-proxy"), SERVICE_VAR);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_service_token_variable_is_an_error_naming_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = common::test_dir("secrets_service_non_unicode");
+    let cfg = dir.join("hub.toml");
+    fs::write(&cfg, config_text_with_services(&dir)).unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .env(SERVICE_VAR, std::ffi::OsStr::from_bytes(b"\xff\xfe"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(SERVICE_VAR), "{err}");
+}
+
+#[test]
+fn binary_check_says_how_many_services_and_never_a_token() {
+    let dir = common::test_dir("secrets_service_bin");
+    let cfg = dir.join("hub.toml");
+    fs::write(&cfg, config_text_with_services(&dir)).unwrap();
+    let run = |token: Option<&str>| {
+        let mut c = bin();
+        c.arg("--config").arg(&cfg).arg("--check");
+        c.env_remove(SERVICE_VAR);
+        if let Some(t) = token {
+            c.env(SERVICE_VAR, t);
+        }
+        let o = c.env("NINJA_ADMIN_HUB_LOG", "trace").output().unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o.status.success(), all)
+    };
+    let (ok, out) = run(Some(SERVICE_TOKEN));
+    assert!(ok, "{out}");
+    assert!(out.contains("2 services, 1 with a contract"), "{out}");
+    assert!(!out.contains(SERVICE_TOKEN), "{out}");
+    let (ok, out) = run(None);
+    assert!(!ok && out.contains(SERVICE_VAR), "{out}");
+}
+
+#[tokio::test]
+async fn startup_gives_the_github_collector_the_services_and_builds_the_poller() {
+    let dir = common::test_dir("secrets_startup_services");
+    let config = with_services(&dir);
+    let key = common::key_b64();
+    let mut secrets =
+        Secrets::from_lookup(app_lookup(Some(CLIENT_ID), Some("42"), Some(&key))).unwrap();
+    secrets
+        .read_service_tokens(&config.services, token_lookup(Some(SERVICE_TOKEN)))
+        .unwrap();
+    // Nothing is started: `start_background` would reach the network.
+    let hub = hub::startup(&config, &secrets).unwrap();
+    assert!(hub.runs_contract());
+    let repos = hub.github_services().expect("the collector runs");
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0].repo, "o/riot-proxy");
+    assert!(repos[0].environments.is_empty());
+    assert_eq!(repos[1].name, "no-contract");
+    assert_eq!(repos[1].environments, ["staging", "prod"]);
+}
+
+#[tokio::test]
+async fn startup_with_an_admin_url_and_no_token_is_an_error_not_a_panic() {
+    let dir = common::test_dir("secrets_startup_no_token");
+    let config = with_services(&dir);
+    let secrets = Secrets::from_lookup(|_| None).unwrap();
+    let err = hub::startup(&config, &secrets).err().expect("an error");
+    assert!(err.contains(SERVICE_VAR), "{err}");
+    assert!(!err.contains("riot-proxy:9000"), "{err}");
+}
+
+#[tokio::test]
+async fn startup_with_no_service_runs_no_poller_and_clears_old_rows() {
+    let dir = common::test_dir("secrets_startup_no_services");
+    let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
+    {
+        let db = hub::db::Db::open(&config.storage.database).unwrap();
+        db.put_snapshot("contract", "service/old", "{}", 1).unwrap();
+    }
+    let secrets = Secrets::from_lookup(|_| None).unwrap();
+    let hub = hub::startup(&config, &secrets).unwrap();
+    assert!(!hub.runs_contract());
+    assert!(hub.github_services().is_none());
+    assert!(
+        hub.db
+            .snapshot("contract", "service/old")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn startup_logs_counts_but_no_token_or_url() {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || Buf(writer.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = common::test_dir("secrets_startup_services_log");
+    let config = with_services(&dir);
+    let secrets = secrets_with(&config, Some(SERVICE_TOKEN)).unwrap();
+    let _hub = hub::startup(&config, &secrets).unwrap();
+    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("contract poller runs"), "{log}");
+    for secret in [SERVICE_TOKEN, "riot-proxy:9000", "admin/v1"] {
+        assert!(!log.contains(secret), "{log}");
+    }
+}

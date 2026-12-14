@@ -6,6 +6,7 @@ pub mod build_info;
 pub mod collectors;
 pub mod config;
 pub mod db;
+pub mod registry;
 pub mod routes;
 pub mod secrets;
 pub mod sources;
@@ -15,15 +16,22 @@ pub mod web;
 use axum::Router;
 use tokio::sync::watch;
 
-use crate::collectors::github::{self as github_collector, GitHubCollector};
+use crate::collectors::contract::{self as contract_collector, ContractPoller, Entry};
+use crate::collectors::github::{self as github_collector, GitHubCollector, ServiceRepo};
 use crate::config::Config;
 use crate::db::Db;
+use crate::registry::{Service, service_token_var};
 use crate::secrets::{READ_TOKEN_VAR, Secrets};
+use crate::sources::contract_http::HttpContractService;
 use crate::sources::github_rest::RestGitHub;
 use crate::sources::https::HttpsTransport;
+use crate::sources::service::ContractTarget;
 
 /// The collector `startup` builds when the GitHub App is set.
 type RealCollector = GitHubCollector<RestGitHub<HttpsTransport>>;
+
+/// The poller `startup` builds when the config has a service.
+type RealPoller = ContractPoller<HttpContractService>;
 
 /// What `startup` builds: the two routers, ready to be served.
 pub struct Hub {
@@ -34,6 +42,7 @@ pub struct Hub {
     pub feed: stream::Feed,
     pump: Option<stream::Pump>,
     github: Option<RealCollector>,
+    contract: Option<RealPoller>,
 }
 
 impl Hub {
@@ -41,6 +50,18 @@ impl Hub {
     /// GitHub App is set.
     pub fn runs_github(&self) -> bool {
         self.github.is_some()
+    }
+
+    /// Whether `startup` built the contract poller, that is, whether the config
+    /// has at least one service.
+    pub fn runs_contract(&self) -> bool {
+        self.contract.is_some()
+    }
+
+    /// The services the GitHub collector was given, `None` when it does not
+    /// run.
+    pub fn github_services(&self) -> Option<&[ServiceRepo]> {
+        self.github.as_ref().map(GitHubCollector::services)
     }
 
     /// Starts the stream's ticker and pump, and the GitHub collector's loop
@@ -54,6 +75,14 @@ impl Hub {
             tokio::spawn(github_collector::run_loop(
                 collector,
                 stream::SystemClock,
+                stop.clone(),
+            ));
+        }
+        if let Some(poller) = self.contract.take() {
+            tokio::spawn(contract_collector::run_loop(
+                poller,
+                stream::SystemClock,
+                contract_collector::Intervals::default(),
                 stop,
             ));
         }
@@ -79,14 +108,14 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
     } else {
         tracing::warn!("{READ_TOKEN_VAR} is not set: every admin request will be refused");
     }
-    // The list of services stays empty until the registry is read (P1-04).
+    let entries = entries(&config.services, secrets)?;
     let github = match secrets.github_app() {
         Some(app) => {
             tracing::info!("the GitHub App is set: the GitHub collector runs");
             Some(GitHubCollector::new(
                 RestGitHub::new(HttpsTransport::new(app.clone())),
                 db.clone(),
-                Vec::new(),
+                registry::service_repos(&config.services),
             ))
         }
         None => {
@@ -94,11 +123,28 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
             None
         }
     };
-    let (feed, pump) = stream::open(
-        db.clone(),
-        stream::Intervals::default(),
-        stream::Clock::now_ms(&stream::SystemClock),
-    )?;
+    let now_ms = stream::Clock::now_ms(&stream::SystemClock);
+    let contract = if entries.is_empty() {
+        // No service: rows left from an earlier config go.
+        if let Err(e) = db.prune_snapshots(contract_collector::SOURCE, &[]) {
+            tracing::error!(error = %e, "cannot prune old service snapshots");
+        }
+        None
+    } else {
+        let with_contract = entries.iter().filter(|e| e.target.is_some()).count();
+        tracing::info!(
+            services = entries.len(),
+            with_contract,
+            "the contract poller runs"
+        );
+        Some(ContractPoller::new(
+            HttpContractService::new(),
+            db.clone(),
+            entries,
+            now_ms,
+        ))
+    };
+    let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     Ok(Hub {
         public: routes::public_router(db.clone()).merge(stream::router(feed.clone())),
         admin: routes::admin_router(db.clone(), secrets.tokens()),
@@ -106,5 +152,40 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
         feed,
         pump: Some(pump),
         github,
+        contract,
     })
+}
+
+/// The poller's entries: each service, with a target when it has an
+/// `admin_url`. The target holds that service's own token only. A service
+/// with an `admin_url` and no token is an error that names the variable.
+fn entries(services: &[Service], secrets: &Secrets) -> Result<Vec<Entry>, String> {
+    services
+        .iter()
+        .map(|service| {
+            let target = match &service.admin_url {
+                None => None,
+                Some(url) => {
+                    let token = secrets
+                        .service_token(&service.name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            format!(
+                                "{}: is not set, but the service has an admin_url",
+                                service_token_var(&service.name)
+                            )
+                        })?;
+                    Some(ContractTarget::new(
+                        service.name.clone(),
+                        url.clone(),
+                        Some(token),
+                    ))
+                }
+            };
+            Ok(Entry {
+                service: service.clone(),
+                target,
+            })
+        })
+        .collect()
 }

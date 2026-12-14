@@ -11,3 +11,6 @@ admin_listen = "127.0.0.1:8481"
 
 [storage]
 database = "/var/lib/ninja-admin/hub.sqlite3"
+
+# The services the hub watches are `[[service]]` tables in this file. See
+# services.example.toml for the keys and a first entry.

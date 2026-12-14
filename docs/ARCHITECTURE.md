@@ -23,7 +23,7 @@ flowchart TD
 |---|---|
 | Hub | One process. Runs the collectors, keeps the last known state and rollups in SQLite, serves the UI, the JSON API and the SSE stream, checks sign-in, writes the audit log. |
 | GitHub collector | Repositories, default-branch CI, open pull requests, releases, deployments, commit statuses and workflow runs. Dispatches `deploy.yml` from P2. |
-| Contract poller | Calls `/admin/v1/status` and `/metrics` on each registered service and follows `/events` where a service offers it. |
+| Contract poller | Calls `/admin/v1/status` on each registered service every pass, and `/manifest` once and again when the status reports a new version (P1-04). `/metrics` and `/events` are later tasks. |
 | Ingest reader | Reads per-host and per-service CPU, RAM and disk from `ninja-ingest`. Its routes today are `/hosts`, `/hosts/{host}/stats`, `/hosts/{host}/history`, `/hosts/{host}/alerts` and `/stats`. |
 | Cloudflare collector | R2 storage, operations and bandwidth per bucket, and request summaries per zone (P4). |
 | Adapters | Small shims that speak the contract for software that cannot be changed, for example the Minecraft server over RCON. Not scheduled yet. |
@@ -36,8 +36,32 @@ key `stream.last_event_id`. `snapshots` holds the last value from each source:
 `source`, `key` (together the primary key), `body` (JSON text), `fetched_at_ms`
 (milliseconds since the epoch), `error` and `error_at_ms`. A source that has
 never answered has a row with an error and no body, and a failed fetch changes
-only the error, so the old body and its fetch time stay. The other tables are
-still proposed:
+only the error, so the old body and its fetch time stay. The sources so far are
+`github` and `contract`.
+
+The `contract` source (P1-04) has one key for each configured service,
+`service/{name}`. Its body is always written from the parsed contract types,
+never from the bytes a service sent, and holds no time that changes on every
+poll:
+
+```json
+{"name": "riot-proxy", "repo": "owner/name", "ingest_host": "ngf-prod-syd1",
+ "environments": ["staging", "prod"], "contract": true, "state": "fresh",
+ "version": "v2.12.0", "commit": "<as the manifest gave it>",
+ "status": { }, "manifest": { }}
+```
+
+`state` is `no_contract` (no `admin_url`), `unknown` (no answer yet since the
+hub started), `fresh`, `stale` or `down`. `version` comes from the status, else
+from the manifest. `status` and `manifest` are the contract's own types, or
+`null` while none has been read. The row's `fetched_at_ms` is the time of the
+last good status, on success and on a failure alike (the hub's start time until
+the first good status), so the stream's `stale` flag agrees with `state`. A
+failed poll keeps the last known status and manifest, and records its error
+text in the row, which is never streamed. After a restart the last status,
+manifest and last-seen time come back from the row (a row with no `status` gives
+no last-seen time), and rows of services no longer in the config are removed.
+The other tables are still proposed:
 
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
   for a limited time.
@@ -53,6 +77,10 @@ still proposed:
 - An R2 or B2 key that can read or list objects.
 - A token that can write code. The GitHub App has no `Contents: write` unless O5
   is answered yes.
+- A service token that is more than a `read` token. The variable of each service
+  holds that service's `read` token, in memory only: never in the config file,
+  the database, a log line, an error or a `Debug` output. An `act` token is
+  never put there; it will have its own variable.
 - A GitHub token that can start a workflow, until P2 asks for one. The hub
   exchanges its App's signed token for an installation token that is narrowed to
   `read` on `metadata`, `contents`, `pull_requests`, `checks`, `statuses`,
@@ -64,7 +92,7 @@ still proposed:
 
 | Source | Interval |
 |---|---|
-| Service status over the contract | 5 to 10 seconds |
+| Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. All three are proposed, not agreed. |
 | GitHub runs in progress | 5 seconds while a run the panel started is live |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds (agreed by the owner on 2026-12-14) |
 | `ninja-ingest` | 30 seconds |
@@ -78,7 +106,7 @@ it and a gate step fails when they are out of date.
 
 - `GET /api/stream` is the one SSE stream. It sends a full snapshot on connect,
   then changes, each tagged with a topic (`repos`, `services`, `deploys`,
-  `hosts`, `storage`). Only `repos` and `deploys` are sent so far.
+  `hosts`, `storage`). Only `repos`, `services` and `deploys` are sent so far.
   - **Snapshot.** `event: snapshot`, `id:` the last event id, and
     `data: {"items":[...]}`. A `snapshot` event replaces everything the client
     holds. It can also arrive in the middle of a stream, for a client that fell
@@ -91,10 +119,13 @@ it and a gate step fails when they are out of date.
     writes to one key between two passes of the hub's pump give one event with
     the latest body. An event's `fetched_at_ms` is the time at that change and is
     not refreshed while the body stays the same, so a screen shows freshness from
-    `stale`. A source that has never answered has no item, and no error text is
+    `stale`. A source that has never answered has no item (a service that has not
+    answered yet does have one, with the state `unknown`), and no error text is
     ever sent.
   - **Topics so far.** For `github`, the keys `repos`, `ci/`, `pulls/` and
     `release/` are `repos`, and `deployments/` and `statuses/` are `deploys`.
+    For `contract`, the keys that begin with `service/` are `services`. Any
+    other `contract` key has no topic.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -106,8 +137,8 @@ it and a gate step fails when they are out of date.
   - **Comment line.** `: keep-alive` is sent every 15 seconds, and the same
     pass checks staleness, so the flag can lag by up to 15 seconds.
   - **Stale.** An item is stale when its snapshot is older than its source's
-    interval times three. GitHub is 60 seconds, from the proposed table below,
-    so 180 seconds.
+    interval times three. GitHub is 60 seconds, so 180 seconds. A service's status
+    is 10 seconds, so 30 seconds. Both are from the proposed table above.
   - **Limits.** At most 64 streams at once; one more gets `503`, as does any
     request after the hub began to stop. A client that falls 1024 frames behind
     gets a snapshot and holds nobody else back. The response is
@@ -187,6 +218,9 @@ asked for first.
   `axum::http`. There is no JWT, base64 or date crate: the base64 functions are
   written by hand. `aws-lc-rs`, `aws-lc-sys`, `openssl` and `native-tls` are
   excluded, and `crates/hub/tests/no_network.rs` fails if `Cargo.lock` holds them.
+- For the hub, P1-04 adds no crate and changes no feature. The contract client
+  uses the agreed `hyper-util` and `hyper-rustls` for a second peer, through
+  `https_or_http()`, which is a builder method and not a feature.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
   `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
   `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
@@ -206,8 +240,9 @@ still compiles. The OpenAPI crate is not chosen.
 ## The hub process
 
 - **Config file.** `--config <path>`, default `/etc/ninja-admin/hub.toml`.
-  Keys: `server.listen`, `server.admin_listen` and `storage.database`. Unknown
-  keys are errors. No key holds a secret, and an error names the key and the
+  Keys: `server.listen`, `server.admin_listen` and `storage.database`, and the
+  `[[service]]` tables of the registry (see below), which live in this file.
+  Unknown keys are errors. No key holds a secret, and an error names the key and the
   line but never prints the file's text. Examples: `config/hub.example.toml`
   and `config/hub.dev.toml`.
 - **Two listeners.** `listen` serves `/healthz` and `/readyz` and nothing under
@@ -223,8 +258,11 @@ still compiles. The OpenAPI crate is not chosen.
   streams when it is told to stop, so open clients do not hold shutdown. The
   GitHub collector is started too when the GitHub App is set: one sweep at once
   and then every 60 seconds, or later when a rate-limit pause says so, stopping
-  on the shutdown signal. The list of services stays empty until the registry
-  is read (P1-04).
+  on the shutdown signal. It is given the registry's services: one entry for each
+  distinct `repo`, with the environments of every service of that repository.
+  When the config has at least one service the contract poller is started
+  too, with one task for each service, so a slow or hung service never delays
+  another.
 - **GitHub transport.** `sources/https.rs` is the one real transport. The base
   URL is the constant `https://api.github.com`: no config key, no environment
   variable, HTTPS only, the compiled-in roots, no proxy and no redirect
@@ -239,6 +277,19 @@ still compiles. The OpenAPI crate is not chosen.
   304, which does not count against the rate limit, is handed back as the
   remembered 200. After a sign-in fails for any reason but a rate limit, no new
   sign-in is tried for 60 seconds.
+- **Service transport.** The poller reaches a service through `ServiceWire` in
+  `sources/https.rs`, a second client with its own pool, so `HyperWire` (GitHub,
+  `https_only()`) is unchanged. The base URL comes from the config file only,
+  never from an answer. No redirect is followed (a 3xx is a refusal and nothing
+  more is sent), and nothing from an answer ever becomes part of a URL. The
+  connect timeout is 3 seconds, the total timeout 8 seconds, the pool's idle
+  timeout 30 seconds, there is no proxy support, and the body is capped at
+  128 KiB, because a body is stored and sent to every browser. Each request is a
+  `GET` with `Authorization: Bearer <read token>` (marked sensitive),
+  `Accept: application/json` and the hub's `User-Agent`. A target with no token
+  sends nothing. 200 is parsed. Another 4xx is `Refused("HTTP n")`; a 5xx or any
+  other code is `Unavailable("HTTP n")`. No error, log line or `Debug` output
+  holds a token, a header value, a URL or text from an answer.
 - **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.
@@ -273,13 +324,25 @@ still compiles. The OpenAPI crate is not chosen.
   collector and logs one warning. Some but not all set, or a value that does not
   parse: the hub refuses to start and names the variable, never its value. No
   value is printed or logged. `--check` loads the config and secrets and exits,
-  and says only whether the read token and the GitHub App are set or unset. It does not open the database, so a bad
-  `storage.database` path is found only when the hub starts.
+  and says only whether the read token and the GitHub App are set or unset, and
+  how many services there are and how many have a contract. It does not open the
+  database, so a bad `storage.database` path is found only when the hub starts.
+- **Service tokens.** Each service with an `admin_url` has its own variable,
+  `NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_<NAME>`: the name in upper case with `-`
+  as `_`, for example `NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_RIOT_PROXY`. It holds
+  that service's `read` token (the service keeps the SHA-256 of it), trimmed at
+  the ends, 1 to 4096 visible ASCII characters. A service with an `admin_url`
+  and no variable stops the hub at start with an error that names the variable
+  only. A variable for a service with no `admin_url` is ignored. A target is
+  built once at start from one service's URL and that service's token, so a
+  token goes only to its own service.
 
 ## Service registry example
 
-The proposed shape of `config/services.example.toml`, which now exists;
-P1-04 validates it and may change its shape.
+The `[[service]]` tables go in the hub's config file (`/etc/ninja-admin/hub.toml`),
+after `[server]` and `[storage]`. `config/services.example.toml` shows the keys.
+Unknown keys are errors, so a `token` key is refused, and no error echoes a
+value. A service whose name is not valid is named by its position (`service 2`).
 
 ```toml
 [[service]]
@@ -289,3 +352,26 @@ ingest_host = "ngf-prod-syd1"
 admin_url = "http://<tailnet-name>:<port>/admin/v1"   # omitted until the service implements the contract
 deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
 ```
+
+- `name`: `^[a-z][a-z0-9-]{0,62}$`, and unique.
+- `repo`: `owner/name`, the same rule as the GitHub client (exactly one `/`,
+  letters, digits, `.`, `_` and `-`, no empty, `.` or `..` part). The code
+  shares the function.
+- `ingest_host`: 1 to 253 characters of letters, digits, `.` and `-`, and not `.`
+  or `..`.
+- `deploy.workflow`: a bare `.yml` or `.yaml` file name. `deploy.environments`:
+  a non-empty list of unique names (the GitHub client's rule for an environment).
+- `admin_url`: checked on the text itself and kept as its parts. It is exactly
+  `http://` or `https://` in lower case; then a DNS name in lower case, an IPv4
+  address or an IPv6 address in brackets; then an optional `:port` from 1 to
+  65535; then exactly `/admin/v1`, with one trailing `/` allowed and dropped.
+  Nothing else: no userinfo, `?`, `#`, `%`, `\`, space or other path. Each
+  request URL is built from the scheme, host, port, `/admin/v1` and the route.
+  Plain `http` is accepted only for an IPv4 address in `100.64.0.0/10` or
+  `127.0.0.0/8`, an IPv6 address in `fd7a:115c:a1e0::/48` or `::1`, a name that
+  ends in `.ts.net`, or a name with no dot (a tailnet machine name or
+  `localhost`). This guards against a mistake in the file, because the token
+  would cross the internet in clear text. It is not a check of where the name
+  resolves. `https` may name any host.
+- A service with no `admin_url` is listed as `no_contract` and shown as "no
+  contract yet".

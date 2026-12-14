@@ -1,16 +1,21 @@
 //! The config file. Every struct refuses unknown keys. No field holds a
-//! secret, and an error never prints the file's text.
+//! secret (a service's token comes from the environment), and an error never prints the file's text.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::registry::{self, Service};
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: Server,
     pub storage: Storage,
+    /// The service registry: `[[service]]` tables, in the order written.
+    #[serde(default, rename = "service")]
+    pub services: Vec<Service>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +81,7 @@ impl Config {
         if self.storage.database.as_os_str().is_empty() {
             return Err("storage.database is empty".into());
         }
+        registry::validate(&self.services)?;
         Ok(())
     }
 }

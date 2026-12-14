@@ -89,7 +89,7 @@ fn plain_segment(s: &str) -> bool {
 }
 
 /// `owner/name`, with exactly one `/`.
-fn check_repo(repo: &str) -> Result<(), SourceError> {
+pub(crate) fn check_repo(repo: &str) -> Result<(), SourceError> {
     let mut parts = repo.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(o), Some(n), None) if plain_segment(o) && plain_segment(n) => Ok(()),
@@ -108,7 +108,7 @@ fn check_ref(git_ref: &str) -> Result<(), SourceError> {
 }
 
 /// Letters, digits, `.`, `_` and `-`.
-fn check_env(env: &str) -> Result<(), SourceError> {
+pub(crate) fn check_env(env: &str) -> Result<(), SourceError> {
     if !env.is_empty() && env.chars().all(name_char) {
         Ok(())
     } else {

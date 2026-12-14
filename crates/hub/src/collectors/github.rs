@@ -175,6 +175,11 @@ impl<G: GitHub> GitHubCollector<G> {
         }
     }
 
+    /// The services this collector reads the deployments of.
+    pub fn services(&self) -> &[ServiceRepo] {
+        &self.services
+    }
+
     /// When the next sweep is due: the next interval, or the end of the pause
     /// if that is later.
     pub fn next_due_ms(&self, now_ms: u64, interval_ms: u64) -> u64 {

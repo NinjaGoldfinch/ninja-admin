@@ -743,3 +743,48 @@ async fn the_hub_streams_what_its_own_database_gets_and_stops_on_close() {
     hub.feed.close();
     assert!(c.ended().await);
 }
+
+// ---- P1-04: the `services` topic ----
+
+#[tokio::test]
+async fn contract_service_keys_have_the_services_topic_and_are_sent() {
+    assert_eq!(topic("contract", "service/riot-proxy"), Some("services"));
+    assert_eq!(topic("contract", "other"), None);
+    assert_eq!(topic("contract", "services"), None);
+    assert_eq!(topic("github", "service/x"), None);
+
+    let mut r = rig("stream_services");
+    assert_eq!(Intervals::default().get("contract"), Some(10_000));
+    let mut c = connect(&r.router).await;
+    c.next().await;
+    r.db.put_snapshot(
+        "contract",
+        "service/x",
+        "{\"state\":\"fresh\"}",
+        i64::try_from(T0).unwrap(),
+    )
+    .unwrap();
+    r.pump.refresh(T0).await;
+    let ev = c.next().await;
+    assert_eq!(ev.name(), "services");
+    let j = ev.json();
+    assert_eq!(j["source"], "contract");
+    assert_eq!(j["key"], "service/x");
+    assert_eq!(j["stale"], false);
+    // A body stored again unchanged sends nothing, and an unlisted key none.
+    r.db.put_snapshot(
+        "contract",
+        "service/x",
+        "{\"state\":\"fresh\"}",
+        i64::try_from(T0).unwrap() + 1,
+    )
+    .unwrap();
+    r.db.put_snapshot("contract", "other", "1", 1).unwrap();
+    r.pump.refresh(T0).await;
+    assert!(c.quiet());
+    // Past three intervals the row is stale.
+    r.pump.refresh(T0 + 31_000).await;
+    let stale = c.next().await;
+    assert_eq!(stale.name(), "services");
+    assert_eq!(stale.json()["stale"], true);
+}

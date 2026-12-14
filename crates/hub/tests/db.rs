@@ -269,3 +269,98 @@ fn pruning_deletes_only_the_rows_of_one_source_that_are_not_kept() {
     assert_eq!(db.snapshots("other").unwrap().len(), 1);
     assert_eq!(db.prune_snapshots("github", &[]).unwrap(), 2);
 }
+
+#[test]
+fn event_ids_are_taken_in_blocks_and_survive_a_reopen() {
+    let dir = common::test_dir("db_event_ids");
+    let path = dir.join("hub.sqlite3");
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.take_event_ids(1).unwrap(), 1);
+    assert_eq!(db.take_event_ids(3).unwrap(), 2);
+    assert_eq!(db.take_event_ids(1).unwrap(), 5);
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.take_event_ids(2).unwrap(), 6);
+    let conn = Connection::open(&path).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'stream.last_event_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "7");
+}
+
+#[test]
+fn a_corrupt_or_full_event_counter_is_an_error_that_names_the_key() {
+    let dir = common::test_dir("db_event_ids_bad");
+    let path = dir.join("hub.sqlite3");
+    let db = Db::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    for bad in ["x1", "-3", ""] {
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('stream.last_event_id', ?1) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [bad],
+        )
+        .unwrap();
+        let e = db.take_event_ids(1).unwrap_err();
+        assert!(e.contains("stream.last_event_id"), "{e}");
+        assert!(bad.is_empty() || !e.contains(bad), "{e}");
+    }
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'stream.last_event_id'",
+        [u64::MAX.to_string()],
+    )
+    .unwrap();
+    assert!(db.take_event_ids(1).unwrap_err().contains("overflow"));
+    conn.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'stream.last_event_id'",
+        [(u64::MAX - 1).to_string()],
+    )
+    .unwrap();
+    assert!(db.take_event_ids(5).unwrap_err().contains("overflow"));
+}
+
+#[test]
+fn all_snapshots_are_ordered_by_source_then_key() {
+    let db = open("db_all_snapshots");
+    db.put_snapshot("b", "a", "1", 1).unwrap();
+    db.put_snapshot("a", "z", "1", 1).unwrap();
+    db.put_snapshot("a", "y", "1", 1).unwrap();
+    let all: Vec<_> = db
+        .all_snapshots()
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.source, s.key))
+        .collect();
+    let want = [("a", "y"), ("a", "z"), ("b", "a")];
+    assert_eq!(all, want.map(|(a, b)| (a.to_string(), b.to_string())));
+}
+
+#[test]
+fn the_change_watch_moves_on_a_new_body_and_a_prune_only() {
+    let db = open("db_watch");
+    let mut rx = db.subscribe_changes();
+    let moved = |rx: &mut tokio::sync::watch::Receiver<u64>| {
+        rx.has_changed().unwrap() && {
+            rx.borrow_and_update();
+            true
+        }
+    };
+    assert!(!moved(&mut rx));
+    db.put_snapshot("github", "k", "1", 1).unwrap();
+    assert!(moved(&mut rx));
+    db.put_snapshot("github", "k", "1", 2).unwrap();
+    assert!(!moved(&mut rx), "same body");
+    db.snapshot_failed("github", "k", "unavailable: x", 3)
+        .unwrap();
+    assert!(!moved(&mut rx), "a failure");
+    db.put_snapshot("github", "k", "2", 4).unwrap();
+    assert!(moved(&mut rx));
+    assert_eq!(db.prune_snapshots("github", &["k".to_string()]).unwrap(), 0);
+    assert!(!moved(&mut rx), "a prune that deleted nothing");
+    assert_eq!(db.prune_snapshots("github", &[]).unwrap(), 1);
+    assert!(moved(&mut rx));
+}

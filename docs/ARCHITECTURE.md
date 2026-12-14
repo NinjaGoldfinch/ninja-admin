@@ -31,7 +31,8 @@ flowchart TD
 ## What the hub stores
 
 One SQLite file. `meta` (a key and value table, migration 1) and `snapshots`
-(migration 2) exist so far. `snapshots` holds the last value from each source:
+(migration 2) exist so far. `meta` holds the stream's event counter under the
+key `stream.last_event_id`. `snapshots` holds the last value from each source:
 `source`, `key` (together the primary key), `body` (JSON text), `fetched_at_ms`
 (milliseconds since the epoch), `error` and `error_at_ms`. A source that has
 never answered has a row with an error and no body, and a failed fetch changes
@@ -71,7 +72,41 @@ it and a gate step fails when they are out of date.
 
 - `GET /api/stream` is the one SSE stream. It sends a full snapshot on connect,
   then changes, each tagged with a topic (`repos`, `services`, `deploys`,
-  `hosts`, `storage`).
+  `hosts`, `storage`). Only `repos` and `deploys` are sent so far.
+  - **Snapshot.** `event: snapshot`, `id:` the last event id, and
+    `data: {"items":[...]}`. A `snapshot` event replaces everything the client
+    holds. It can also arrive in the middle of a stream, for a client that fell
+    behind.
+  - **Change.** `event:` the topic, `id:` a number, and `data:` one item with
+    exactly `topic`, `source`, `key`, `body`, `fetched_at_ms`, `stale` and
+    `removed`. A removed item has `removed: true` and a `null` body. There is
+    one event per real change: a new body, a changed `stale` flag, or a key that
+    went away. A body that is stored again unchanged sends nothing, and two
+    writes to one key between two passes of the hub's pump give one event with
+    the latest body. An event's `fetched_at_ms` is the time at that change and is
+    not refreshed while the body stays the same, so a screen shows freshness from
+    `stale`. A source that has never answered has no item, and no error text is
+    ever sent.
+  - **Topics so far.** For `github`, the keys `repos`, `ci/`, `pulls/` and
+    `release/` are `repos`, and `deployments/` and `statuses/` are `deploys`.
+  - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
+    stored before they are sent, and every start of the hub takes a new one, so
+    an id is never used twice and always grows.
+  - **Reconnecting.** A `Last-Event-ID` of ASCII digits (at most 20) that is
+    inside the replay buffer gets the events it missed. The buffer holds the
+    last 1024 events and is empty after a start. Any other value (too old,
+    unknown, from before a restart, above the last id, not a number) gets a
+    fresh snapshot.
+  - **Comment line.** `: keep-alive` is sent every 15 seconds, and the same
+    pass checks staleness, so the flag can lag by up to 15 seconds.
+  - **Stale.** An item is stale when its snapshot is older than its source's
+    interval times three. GitHub is 60 seconds, from the proposed table below,
+    so 180 seconds.
+  - **Limits.** At most 64 streams at once; one more gets `503`, as does any
+    request after the hub began to stop. A client that falls 1024 frames behind
+    gets a snapshot and holds nobody else back. The response is
+    `text/event-stream` with `Cache-Control: no-cache` and no CORS header.
+  - `/api/stream` is on `listen` and has no sign-in until P1-07.
 - Read routes: `/api/repos`, `/api/services`, `/api/services/{name}`,
   `/api/deploys`, `/api/hosts`, `/api/audit`.
 - Write routes arrive in P2 and P3 and each writes an audit row.
@@ -136,6 +171,8 @@ asked for first.
   tests.
 - For the hub, agreed by the owner for P0-06: `include_dir` 0.7.4, which embeds
   `web/dist` in the binary.
+- For the hub, agreed by the owner for P1-02: `futures-core` 0.3 (the `Stream`
+  trait for the SSE body) and tokio's `time` feature.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
   `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
   `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
@@ -167,6 +204,10 @@ still compiles. The OpenAPI crate is not chosen.
   (D4). The two must differ, and neither may be `0.0.0.0` or `::`: at deploy
   the admin listener binds the tailnet address, so the unit must start after
   Tailscale.
+- **Stream.** `listen` also serves `GET /api/stream`, with no sign-in until
+  P1-07. The hub starts its pump and a one-second ticker at start, and ends the
+  streams when it is told to stop, so open clients do not hold shutdown. The
+  collector is not started yet.
 - **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.

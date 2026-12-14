@@ -8,6 +8,7 @@ pub mod db;
 pub mod routes;
 pub mod secrets;
 pub mod sources;
+pub mod stream;
 pub mod web;
 
 use axum::Router;
@@ -20,6 +21,19 @@ use crate::secrets::{READ_TOKEN_VAR, Secrets};
 pub struct Hub {
     pub public: Router,
     pub admin: Router,
+    /// The handle the stream's pump listens to.
+    pub db: Db,
+    pub feed: stream::Feed,
+    pump: Option<stream::Pump>,
+}
+
+impl Hub {
+    /// Starts the stream's ticker and pump on the current runtime. Call it once.
+    pub fn start_background(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            stream::spawn(pump);
+        }
+    }
 }
 
 /// Opens the database and builds both routers. It logs no secret.
@@ -41,8 +55,16 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
     } else {
         tracing::warn!("{READ_TOKEN_VAR} is not set: every admin request will be refused");
     }
+    let (feed, pump) = stream::open(
+        db.clone(),
+        stream::Intervals::default(),
+        stream::Clock::now_ms(&stream::SystemClock),
+    )?;
     Ok(Hub {
-        public: routes::public_router(db.clone()),
-        admin: routes::admin_router(db, secrets.tokens()),
+        public: routes::public_router(db.clone()).merge(stream::router(feed.clone())),
+        admin: routes::admin_router(db.clone(), secrets.tokens()),
+        db,
+        feed,
+        pump: Some(pump),
     })
 }

@@ -265,10 +265,11 @@ pub fn derive_row(
         _ => false,
     };
 
-    // Mismatch (proposed reading, an owner question is open): the contract
-    // version equals no configured environment's live version and no
-    // in-progress version, because the service has one `admin_url` and it is
-    // not known which environment answers.
+    // Mismatch (the owner agreed on 2026-12-14 that the contract version is
+    // compared against any configured environment): the contract version
+    // equals no configured environment's live version and no in-progress
+    // version, because the service has one `admin_url` and it is not known
+    // which environment answers.
     let reported = view
         .as_ref()
         .filter(|v| v.contract && v.state == Liveness::Fresh)

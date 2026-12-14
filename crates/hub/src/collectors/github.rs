@@ -29,7 +29,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::db::Db;
@@ -87,7 +87,7 @@ pub struct SweepReport {
 }
 
 /// One entry of `statuses/{repo}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseStatuses {
     pub tag: String,
     pub sha: String,

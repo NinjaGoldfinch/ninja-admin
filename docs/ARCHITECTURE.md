@@ -188,6 +188,66 @@ The panel adds no second way to change a host.
    the state of CI and the version file. It refuses before a tag exists if the
    tag would not match the version file. The tag itself follows O5.
 
+### The deploy board (P1-05)
+
+The hub works out the board from snapshots it already stores and makes no
+GitHub call of its own.
+
+- **Where it is stored.** One row per configured service: source `board`, key
+  `deploys/{service name}`, topic `deploys`. The `github` keys `deployments/`
+  and `statuses/` are in the same topic.
+- **A row's fields.** `service`, `repo`, `latest_release` (`tag`,
+  `staging_smoke`), `staging` (`version`, `sha`, `smoke`), `production`
+  (`version`, `sha`), `in_progress` (`environment`, `version`, `state`),
+  `contract_version`, `behind` and `mismatch`. Every unknown field is `null` (a
+  list is empty) and both marks are `false`. A `sha` is copied as given, 40 or
+  64 characters. No URL, error text, header or token is in a row.
+- **Inputs.** `release/{repo}`, `statuses/{repo}` and
+  `deployments/{repo}/{env}` of `github`, for the service's configured
+  environments, and `service/{name}` of `contract`. A body that does not parse
+  counts as missing, and the log names its key only. Staging is the environment
+  `staging` and production is `prod`, as in `ngf-deploy` and `deploy.yml`. What
+  is live is decided by the same rule as the collector's (`live_entry`).
+- **Behind.** True only when the service deploys to `prod`, the latest release
+  has `staging/smoke` at success, production's live version is known and it is
+  not exactly the latest release's tag. Tags are compared as text, never as
+  semver, as `ngf-deploy` does.
+- **Mismatch (proposed: the owner has a question open on which environment).**
+  True only when the service has a contract, its state is `fresh` (not
+  `stale`), its status reports a version, it has at least one configured
+  environment, every configured environment has a known live version, and the
+  reported version equals none of those live versions and none of the
+  in-progress versions. A service with no contract yet is never marked. A
+  reported version is compared with a tag after removing at most one leading
+  `v` from each side, as `healthy` in `infra/deploy.sh` of `ninja-actions` does:
+  the hub reports `0.1.0` for the tag `v0.1.0`. `contract_version` is the
+  version exactly as reported.
+- **In progress.** Any deployment of a configured environment whose newest
+  status is `queued`, `waiting`, `pending` or `in_progress`, as `ngf-deploy`
+  counts a run in progress. Environments come in the order of the service's
+  `deploy.environments`, then newest first.
+- **Staleness.** A row's fetch time is the oldest fetch time among that
+  service's own GitHub inputs (the current time when it has none), so a row
+  goes stale after three GitHub intervals with its oldest input.
+- **Re-derive.** A row's body is a pure function of the registry entry and the
+  input bodies, and holds no time, so unchanged inputs give the same body. The
+  deriver runs at start, on every change to any stored snapshot and every 15
+  seconds (an internal re-derive time, not a collection interval, so a row's
+  fetch time follows quiet re-fetches). A row is written only if its body
+  changes, so the stream sends one `deploys` event per real change. Its own
+  write wakes it once more, which changes nothing. A service that leaves the
+  config gets a `removed` event.
+- **Route.** `GET /api/deploys` on the main listener returns
+  `{"rows":[...]}`: the stored bodies, sorted by service name, each equal to the
+  body of that service's stream item. It has no sign-in until P1-07.
+- **Limits.** "Behind" is judged against the latest release only: when it has
+  not passed staging there is no mark, even if an older release did, and a
+  production tag newer than `releases/latest` (a prerelease) shows as behind. A
+  deploy that starts and ends between two GitHub sweeps (60 seconds) can show a
+  mismatch until the next sweep, so anything that later alerts on mismatch must
+  wait for it to hold. A run that has not yet created its deployment is not
+  seen.
+
 ## Dependencies
 
 The owner has agreed the languages and frameworks below (D8). Anything else is

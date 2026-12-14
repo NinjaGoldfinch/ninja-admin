@@ -34,6 +34,12 @@ export function formatPush(iso: string | null): string {
 	if (iso === null) return "never";
 	const d = new Date(iso);
 	if (Number.isNaN(d.getTime())) return iso;
+	return formatUtc(d);
+}
+
+// An absolute UTC time, built by hand so it never depends on a locale or a
+// time zone.
+export function formatUtc(d: Date): string {
 	const p = (n: number, w = 2) => String(n).padStart(w, "0");
 	return `${p(d.getUTCFullYear(), 4)}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`;
 }

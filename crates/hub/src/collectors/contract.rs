@@ -21,8 +21,8 @@
 //!   a service sent.
 //! - Services do not wait for each other: [`run_loop`] runs one task for each.
 //!
-//! The intervals are proposed (see "Collection intervals (proposed)" in
-//! `docs/ARCHITECTURE.md`). The clock and the intervals are inputs, so tests
+//! The service intervals were agreed by the owner on 2026-12-14 (see
+//! "Collection intervals (proposed)" in `docs/ARCHITECTURE.md`). The clock and the intervals are inputs, so tests
 //! need no real waiting. A log line names a service by its configured name
 //! only, and no error text holds a URL or a token.
 
@@ -43,15 +43,15 @@ use crate::stream::{Clock, is_stale};
 /// The `source` column of this poller's rows.
 pub const SOURCE: &str = "contract";
 
-/// How often a service's status is read: proposed, 10 seconds. The stream's
-/// stale rule is this times three.
+/// How often a service's status is read: agreed by the owner on
+/// 2026-12-14, 10 seconds. The stream's stale rule is this times three.
 pub const INTERVAL: Duration = Duration::from_secs(10);
 
-/// After this long with no good status a service is `down`: proposed, 60
-/// seconds.
+/// After this long with no good status a service is `down`: agreed by the
+/// owner on 2026-12-14, 60 seconds.
 pub const DOWN_AFTER: Duration = Duration::from_secs(60);
 
-/// The intervals the poller works to. Both are proposed values.
+/// The intervals the poller works to. Both were agreed by the owner on 2026-12-14.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Intervals {
     pub status: Duration,

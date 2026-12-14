@@ -23,14 +23,19 @@ export function item(
 	source: string,
 	key: string,
 	body: unknown,
-	extra: { stale?: boolean; removed?: boolean } = {},
+	extra: {
+		stale?: boolean;
+		removed?: boolean;
+		topic?: string;
+		fetched_at_ms?: number;
+	} = {},
 ) {
 	return {
-		topic: "repos",
+		topic: extra.topic ?? "repos",
 		source,
 		key,
 		body,
-		fetched_at_ms: 1,
+		fetched_at_ms: extra.fetched_at_ms ?? 1,
 		stale: extra.stale ?? false,
 		removed: extra.removed ?? false,
 	};

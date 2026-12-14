@@ -246,13 +246,13 @@ Read: `web/` shell. After: P1-02. Checked by: the gate.
 Read: `config/services.example.toml`; `crates/contract`. After: P1-02. Checked
 by: the gate.
 
-- [ ] Services are read from the config file; a service with no `admin_url` is
+- [x] Services are read from the config file; a service with no `admin_url` is
       listed and shown as "no contract yet".
 - [x] The poller calls `manifest` once and on a version change, and `status` on
       its interval.
 - [x] A service that stops answering becomes stale, then `down`, and keeps its
       last known status.
-- [ ] The Services screen lists each service with state, version and when it
+- [x] The Services screen lists each service with state, version and when it
       was last seen.
 
 ## P1-05 The deploy board

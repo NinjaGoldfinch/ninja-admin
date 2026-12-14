@@ -206,15 +206,18 @@ The first unattended run. Nothing here can change anything outside the hub.
 Read: `crates/hub` fakes; `ninja-actions/tools/ngf-deploy` for which GitHub
 routes describe a deploy. After: P0-07. Checked by: the gate.
 
-- [ ] It lists the repositories the App can see, with visibility, archived
+- [x] It lists the repositories the App can see, with visibility, archived
       state, default branch and last push.
-- [ ] For each it reads default-branch CI state, open pull requests and the
+- [x] For each it reads default-branch CI state, open pull requests and the
       latest release.
-- [ ] For each configured service it reads deployments per environment and the
+- [x] For each configured service it reads deployments per environment and the
       `staging/smoke` and `prod/deployed` statuses of the latest releases.
-- [ ] It stores each answer as a snapshot with its fetch time and keeps the old
+- [x] It stores each answer as a snapshot with its fetch time and keeps the old
       one when a fetch fails.
-- [ ] It backs off when GitHub answers with a rate-limit status.
+- [x] It backs off when GitHub answers with a rate-limit status.
+- [ ] The hub runs the collector against GitHub: an HTTPS transport with GitHub
+      App sign-in behind `Transport`, started from `startup`. It needs the
+      owner's agreement on the crates.
 
 ## P1-02 The stream
 

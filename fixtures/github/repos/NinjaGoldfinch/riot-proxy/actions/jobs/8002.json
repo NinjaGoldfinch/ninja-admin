@@ -1,0 +1,21 @@
+{
+  "id": 8002,
+  "name": "Deploy v2.13.0 to staging",
+  "status": "completed",
+  "conclusion": "success",
+  "started_at": "2026-12-09T03:21:00Z",
+  "steps": [
+    {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 1
+    },
+    {
+      "name": "Run NinjaGoldfinch/ninja-actions/deploy@v1",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 2
+    }
+  ]
+}

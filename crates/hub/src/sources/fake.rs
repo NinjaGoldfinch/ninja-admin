@@ -2,8 +2,8 @@
 //!
 //! Each fake reads the file whose path mirrors the REST route and passes its
 //! bytes to the same parse function a real client will use. A missing file
-//! answers like a 404 (`Refused`), except for the latest release (no release)
-//! and a host's alerts (no events). Any fake can be told to fail with
+//! answers like a 404 (`Refused`), except for the latest release (no release),
+//! a deployment's statuses (no status) and a host's alerts (no events). Any fake can be told to fail with
 //! `set_failure`; the failure stays until it is cleared. Only this file names a
 //! fake or the fixtures directory.
 
@@ -17,9 +17,9 @@ use contract::{Manifest, Metrics, Status};
 use super::SourceError;
 use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
 use super::github::{
-    CiState, Deployment, GitHub, PullRequest, RefStatuses, Release, Repo, ci_state,
-    parse_check_runs, parse_deployments, parse_pulls, parse_ref_statuses, parse_release,
-    parse_repositories,
+    CiState, Deployment, DeploymentStatus, GitHub, Job, PullRequest, RefStatuses, Release, Repo,
+    ci_state, parse_check_runs, parse_deployment_statuses, parse_deployments, parse_job,
+    parse_pulls, parse_ref_statuses, parse_release, parse_repositories,
 };
 use super::ingest::{
     AlertEvent, Host, HostStats, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
@@ -152,6 +152,23 @@ impl GitHub for FakeGitHub {
     async fn ref_statuses(&self, repo: &str, git_ref: &str) -> Result<RefStatuses, SourceError> {
         let rel = format!("repos/{repo}/commits/{git_ref}/status.json");
         parse_ref_statuses(&self.source.required(&rel)?)
+    }
+
+    async fn deployment_status(
+        &self,
+        repo: &str,
+        deployment_id: u64,
+    ) -> Result<Option<DeploymentStatus>, SourceError> {
+        let rel = format!("repos/{repo}/deployments/{deployment_id}/statuses.json");
+        match self.source.body(&rel)? {
+            Some(body) => Ok(parse_deployment_statuses(&body)?.into_iter().next()),
+            None => Ok(None),
+        }
+    }
+
+    async fn job(&self, repo: &str, job_id: u64) -> Result<Job, SourceError> {
+        let rel = format!("repos/{repo}/actions/jobs/{job_id}.json");
+        parse_job(&self.source.required(&rel)?)
     }
 }
 

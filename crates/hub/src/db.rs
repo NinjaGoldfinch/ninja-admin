@@ -6,8 +6,30 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::Connection;
 
 /// Never edit an entry that has shipped: only append. Version N is entry N-1.
-pub const MIGRATIONS: &[&str] =
-    &["CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;"];
+pub const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;",
+    // The last value of each source, with when it was fetched. A source that
+    // has never answered has a row with an error and no body. Times are
+    // milliseconds since the epoch.
+    "CREATE TABLE snapshots (source TEXT NOT NULL, key TEXT NOT NULL, body TEXT, \
+     fetched_at_ms INTEGER, error TEXT, error_at_ms INTEGER, PRIMARY KEY (source, key), \
+     CHECK ((body IS NULL) = (fetched_at_ms IS NULL)), \
+     CHECK ((error IS NULL) = (error_at_ms IS NULL)), \
+     CHECK (body IS NOT NULL OR error IS NOT NULL)) STRICT;",
+];
+
+/// One row of the `snapshots` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub source: String,
+    pub key: String,
+    /// JSON text. `None` while the source has never answered.
+    pub body: Option<String>,
+    pub fetched_at_ms: Option<i64>,
+    /// The last failure, cleared by the next good answer.
+    pub error: Option<String>,
+    pub error_at_ms: Option<i64>,
+}
 
 /// Applies the pending migrations of `migrations`, each in its own transaction
 /// that also sets `user_version`.
@@ -83,6 +105,129 @@ impl Db {
             .query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// Stores a good answer: sets the body and fetch time and clears the error.
+    /// It returns whether the body differs from the one stored before (a first
+    /// body counts as a difference).
+    pub fn put_snapshot(
+        &self,
+        source: &str,
+        key: &str,
+        body: &str,
+        fetched_at_ms: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let before: Option<Option<String>> = tx
+            .query_row(
+                "SELECT body FROM snapshots WHERE source = ?1 AND key = ?2",
+                (source, key),
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO snapshots (source, key, body, fetched_at_ms, error, error_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL) \
+             ON CONFLICT (source, key) DO UPDATE SET body = excluded.body, \
+             fetched_at_ms = excluded.fetched_at_ms, error = NULL, error_at_ms = NULL",
+            (source, key, body, fetched_at_ms),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(before.flatten().as_deref() != Some(body))
+    }
+
+    /// Records a failed fetch. With no row it inserts one with the error and no
+    /// body; with a row it changes only the error and its time.
+    pub fn snapshot_failed(
+        &self,
+        source: &str,
+        key: &str,
+        error: &str,
+        at_ms: i64,
+    ) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "INSERT INTO snapshots (source, key, body, fetched_at_ms, error, error_at_ms) \
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4) \
+                 ON CONFLICT (source, key) DO UPDATE SET error = excluded.error, \
+                 error_at_ms = excluded.error_at_ms",
+                (source, key, error, at_ms),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// One row, if there is one.
+    pub fn snapshot(&self, source: &str, key: &str) -> Result<Option<Snapshot>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source, key, body, fetched_at_ms, error, error_at_ms \
+                 FROM snapshots WHERE source = ?1 AND key = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map((source, key), Self::snapshot_row)
+            .map_err(|e| e.to_string())?;
+        rows.next().transpose().map_err(|e| e.to_string())
+    }
+
+    fn snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
+        Ok(Snapshot {
+            source: r.get(0)?,
+            key: r.get(1)?,
+            body: r.get(2)?,
+            fetched_at_ms: r.get(3)?,
+            error: r.get(4)?,
+            error_at_ms: r.get(5)?,
+        })
+    }
+
+    /// Every row of one source, ordered by key.
+    pub fn snapshots(&self, source: &str) -> Result<Vec<Snapshot>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source, key, body, fetched_at_ms, error, error_at_ms \
+                 FROM snapshots WHERE source = ?1 ORDER BY key",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([source], Self::snapshot_row)
+            .and_then(|rows| rows.collect())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes the rows of `source` whose key is not in `keep`. It returns how
+    /// many it deleted.
+    pub fn prune_snapshots(&self, source: &str, keep: &[String]) -> Result<usize, String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let keys: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT key FROM snapshots WHERE source = ?1")
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([source], |r| r.get(0))
+                .and_then(|rows| rows.collect())
+                .map_err(|e| e.to_string())?
+        };
+        let mut gone = 0;
+        for key in keys.iter().filter(|k| !keep.contains(k)) {
+            gone += tx
+                .execute(
+                    "DELETE FROM snapshots WHERE source = ?1 AND key = ?2",
+                    (source, key),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(gone)
     }
 
     pub fn schema_version(&self) -> Result<i64, String> {

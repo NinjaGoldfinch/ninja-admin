@@ -2,7 +2,7 @@
 //! (P0-07, box 4).
 //!
 //! It is not a sandbox. It reads every Rust source, build script and test, and
-//! `Cargo.lock`. It does not see what a dependency or a spawned process does,
+//! `Cargo.lock` and the manifests. It does not see what a dependency or a spawned process does,
 //! and it does not cover the `web/` suites, which talk only to a local browser
 //! over loopback. A runtime check is not possible: the implement stage cannot
 //! unshare, and GitHub's runner has network.
@@ -13,8 +13,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Names that mean a connection, a name lookup or an HTTP client.
-fn needles() -> Vec<&'static str> {
+/// Names that mean a connection or a name lookup. They are banned in every
+/// file, including the client module.
+fn connection_needles() -> Vec<&'static str> {
     vec![
         concat!("Tcp", "Stream"),
         concat!("Udp", "Socket"),
@@ -22,17 +23,29 @@ fn needles() -> Vec<&'static str> {
         concat!("lookup", "_host"),
         concat!("to_socket", "_addrs"),
         concat!("To", "SocketAddrs"),
+        concat!("Command::new(\"", "curl\")"),
+        concat!("Command::new(\"", "wget\")"),
+        concat!("Command::new(\"", "ssh\")"),
+    ]
+}
+
+/// Names that mean an HTTP client crate. They are allowed only in
+/// [`CLIENT_MODULE`], never in a test, a fake or any other file.
+fn client_needles() -> Vec<&'static str> {
+    vec![
         concat!("req", "west::"),
         concat!("u", "req::"),
         concat!("is", "ahc::"),
         concat!("cu", "rl::"),
         concat!("hyper", "::client"),
         concat!("hyper_util", "::client"),
-        concat!("Command::new(\"", "curl\")"),
-        concat!("Command::new(\"", "wget\")"),
-        concat!("Command::new(\"", "ssh\")"),
     ]
 }
+
+/// The one file that may name a client crate: the real HTTPS transport that a
+/// later task writes once the owner has agreed the crates. It does not exist
+/// yet.
+const CLIENT_MODULE: &str = "crates/hub/src/sources/https.rs";
 
 /// Where the binary binds its own listeners.
 const BINARY: &str = "crates/hub/src/main.rs";
@@ -43,7 +56,12 @@ fn violations(path: &str, text: &str) -> Vec<String> {
     let loopback = ["127.0.0.1", "[::1]", "localhost", "LOCALHOST"];
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        for needle in needles() {
+        let clients = if path == CLIENT_MODULE {
+            Vec::new()
+        } else {
+            client_needles()
+        };
+        for needle in connection_needles().into_iter().chain(clients) {
             if line.contains(needle) {
                 out.push(format!("{path}:{}: {needle}", n + 1));
             }
@@ -151,22 +169,88 @@ fn denied_in(lock: &str) -> Vec<&'static str> {
         .collect()
 }
 
-// A later task (P1-01 or P4-01) adds the hub's real HTTP client and so puts a
-// client crate in Cargo.lock. That task narrows this rule to "the client crate
-// is named only in the real client's module, never in a test or a fake", and
-// says so in its plan.
+/// The client or TLS crates the owner has agreed for the hub's real HTTPS
+/// transport. Empty until the owner chooses. The follow-up task that adds the
+/// transport fills this with the agreed names, and no other change to this
+/// file is needed for the crates to pass the rules below.
+const AGREED_CLIENT_CRATES: &[&str] = &[];
+
+/// The only manifest that may name an agreed crate, and only under
+/// `[dependencies]`.
+const CLIENT_MANIFEST: &str = "crates/hub/Cargo.toml";
+
+/// Denied crates found in a lock file that are not agreed.
+fn unagreed_in(lock: &str, agreed: &[&str]) -> Vec<&'static str> {
+    denied_in(lock)
+        .into_iter()
+        .filter(|d| !agreed.contains(d))
+        .collect()
+}
+
 #[test]
-fn cargo_lock_holds_no_http_client() {
+fn cargo_lock_holds_no_client_or_tls_crate_the_owner_has_not_agreed() {
     let lock = fs::read_to_string(root().join("Cargo.lock")).expect("Cargo.lock");
     assert!(
         locked_names(&lock).contains(&"axum"),
         "Cargo.lock was not read"
     );
-    let denied = denied_in(&lock);
+    let denied = unagreed_in(&lock, AGREED_CLIENT_CRATES);
     assert!(
         denied.is_empty(),
-        "Cargo.lock holds an HTTP client or TLS crate: {denied:?}"
+        "Cargo.lock holds an HTTP client or TLS crate that is not agreed: {denied:?}"
     );
+}
+
+/// Where in a manifest an agreed crate is named wrongly. `path` is relative.
+fn misplaced_crates(path: &str, manifest: &str, agreed: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut table = String::new();
+    for (n, line) in manifest.lines().enumerate() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            table = header.trim_end_matches(']').trim().to_string();
+        }
+        for krate in agreed {
+            let key = line.split('=').next().unwrap_or("").trim();
+            let key_names = key == *krate || key.starts_with(&format!("{krate}."));
+            let table_names = table.rsplit('.').next() == Some(krate)
+                && table.contains("dependencies")
+                && line.starts_with('[');
+            if !key_names && !table_names {
+                continue;
+            }
+            let plain = if table_names {
+                table.strip_suffix(&format!(".{krate}")) == Some("dependencies")
+            } else {
+                table == "dependencies"
+            };
+            if path != CLIENT_MANIFEST || !plain {
+                out.push(format!("{path}:{}: {krate} under [{table}]", n + 1));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn an_agreed_crate_is_named_only_in_the_hubs_dependencies() {
+    let mut files = Vec::new();
+    walk(
+        &root(),
+        &|p| p.file_name().is_some_and(|n| n == "Cargo.toml"),
+        &mut files,
+    );
+    assert!(files.len() >= 3, "manifests were not found");
+    let mut found = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path).expect("manifest");
+        found.extend(misplaced_crates(
+            &relative(&path),
+            &text,
+            AGREED_CLIENT_CRATES,
+        ));
+    }
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// Manifest lines that give hyper or hyper-util a client feature.
@@ -204,7 +288,7 @@ fn no_manifest_enables_a_hyper_client() {
 
 #[test]
 fn flags_connections_lookups_and_clients() {
-    for needle in needles() {
+    for needle in connection_needles().into_iter().chain(client_needles()) {
         let snippet = format!("let x = {needle}(a);");
         assert!(
             !violations("crates/hub/tests/x.rs", &snippet).is_empty(),
@@ -216,6 +300,30 @@ fn flags_connections_lookups_and_clients() {
         concat!("std::net::Tcp", "Stream")
     );
     assert_eq!(violations("crates/hub/tests/zz.rs", &connect).len(), 1);
+}
+
+#[test]
+fn a_client_crate_is_allowed_in_the_client_module_only() {
+    for needle in client_needles() {
+        let snippet = format!("let x = {needle}Client::new();");
+        assert!(violations(CLIENT_MODULE, &snippet).is_empty(), "{needle}");
+        for other in [
+            "crates/hub/src/sources/fake.rs",
+            "crates/hub/src/sources/github_rest.rs",
+            "crates/hub/tests/github_rest.rs",
+            "crates/hub/src/sources/https_other.rs",
+        ] {
+            assert_eq!(violations(other, &snippet).len(), 1, "{other} {needle}");
+        }
+    }
+}
+
+#[test]
+fn connections_stay_banned_in_the_client_module() {
+    for needle in connection_needles() {
+        let snippet = format!("let x = {needle}(a);");
+        assert_eq!(violations(CLIENT_MODULE, &snippet).len(), 1, "{needle}");
+    }
 }
 
 #[test]
@@ -239,6 +347,50 @@ fn flags_a_client_crate_in_a_lock_file() {
     let lock = "[[package]]\nname = \"axum\"\n\n[[package]]\nname = \"req".to_string() + "west\"\n";
     assert_eq!(denied_in(&lock), vec!["req".to_string() + "west"]);
     assert!(denied_in("[[package]]\nname = \"hyper\"\n[[package]]\nname = \"mio\"\n").is_empty());
+}
+
+#[test]
+fn a_denied_crate_in_the_lock_passes_only_when_agreed() {
+    let client = "req".to_string() + "west";
+    let lock = format!("[[package]]\nname = \"{client}\"\n[[package]]\nname = \"rustls\"\n");
+    assert_eq!(unagreed_in(&lock, &[]), vec!["reqwest", "rustls"]);
+    assert_eq!(unagreed_in(&lock, &["rustls"]), vec!["reqwest"]);
+    assert!(unagreed_in(&lock, &["reqwest", "rustls"]).is_empty());
+}
+
+#[test]
+fn an_agreed_crate_is_misplaced_outside_the_hubs_dependencies() {
+    let agreed = ["somecrate"];
+    let ok = "[dependencies]\nsomecrate = { version = \"1\" }\nother = \"1\"\n";
+    assert!(misplaced_crates(CLIENT_MANIFEST, ok, &agreed).is_empty());
+    let table = "[dependencies.somecrate]\nversion = \"1\"\n";
+    assert!(misplaced_crates(CLIENT_MANIFEST, table, &agreed).is_empty());
+    let dotted = "[dependencies]\nsomecrate.version = \"1\"\n";
+    assert!(misplaced_crates(CLIENT_MANIFEST, dotted, &agreed).is_empty());
+    for table in [
+        "dev-dependencies",
+        "build-dependencies",
+        "workspace.dependencies",
+    ] {
+        let text = format!("[{table}]\nsomecrate = \"1\"\n");
+        assert_eq!(
+            misplaced_crates(CLIENT_MANIFEST, &text, &agreed).len(),
+            1,
+            "{table}"
+        );
+        let text = format!("[{table}.somecrate]\nversion = \"1\"\n");
+        assert_eq!(
+            misplaced_crates(CLIENT_MANIFEST, &text, &agreed).len(),
+            1,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        misplaced_crates("crates/contract/Cargo.toml", ok, &agreed).len(),
+        1
+    );
+    assert_eq!(misplaced_crates("Cargo.toml", ok, &agreed).len(), 1);
+    assert!(misplaced_crates("Cargo.toml", ok, &[]).is_empty());
 }
 
 #[test]

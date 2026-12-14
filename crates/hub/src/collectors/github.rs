@@ -1,0 +1,445 @@
+//! The GitHub collector (P1-01).
+//!
+//! One sweep reads, through the [`GitHub`] trait:
+//!
+//! - the repositories, into the key `repos`;
+//! - for each repository, the default-branch CI state, the open pull requests
+//!   and the latest release, into `ci/{repo}`, `pulls/{repo}` and
+//!   `release/{repo}`;
+//! - for each configured service and environment, the deployments with the
+//!   status and job `ngf-deploy` reads to decide what is live, into
+//!   `deployments/{repo}/{env}`;
+//! - for each service, the `staging/smoke` and `prod/deployed` statuses of the
+//!   latest release and of each environment's live version, into
+//!   `statuses/{repo}`.
+//!
+//! Every key is a row of the `snapshots` table under the source `github`. A
+//! row is written only when every call behind it succeeded. A failed fetch
+//! records the error and keeps the old body and fetch time. A rate-limit answer
+//! stops the sweep at once and pauses the collector for the time GitHub gave.
+//!
+//! When `repos()` fails, the rows per repository (`ci/`, `pulls/`, `release/`)
+//! are not tried that sweep and get no new error, so they go stale; the
+//! staleness rule of the stream shows that. The service rows are still tried.
+//!
+//! Nothing starts this collector yet: the HTTPS transport it needs for the real
+//! client is not agreed, so there is no loop here or in `startup`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::db::Db;
+use crate::sources::SourceError;
+use crate::sources::github::{
+    CommitStatus, Deployment, DeploymentState, DeploymentView, GitHub, Job, Release, job_id,
+    live_entry,
+};
+
+/// The `source` column of this collector's rows.
+pub const SOURCE: &str = "github";
+
+/// With no retry time from GitHub, the first pause and the one after a streak.
+const FIRST_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// The longest one pause may be, whatever GitHub says.
+const MAX_PAUSE: Duration = Duration::from_secs(60 * 60);
+
+/// A service the hub deploys, as far as this collector needs it. The caller
+/// gives these: the collector does not read the services file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRepo {
+    pub name: String,
+    /// `owner/name`.
+    pub repo: String,
+    pub environments: Vec<String>,
+}
+
+/// How one sweep ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepOutcome {
+    /// Every fetch was tried (some may have failed and kept their old row).
+    Complete,
+    /// The collector is paused, so the sweep made no call.
+    Paused { until_ms: u64 },
+    /// GitHub limited the rate during the sweep, which stopped there.
+    RateLimited { until_ms: u64 },
+}
+
+/// What one sweep did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepReport {
+    pub outcome: SweepOutcome,
+    /// Calls made to GitHub.
+    pub calls: usize,
+    /// Rows written with a new answer.
+    pub stored: usize,
+    /// Rows that recorded an error.
+    pub failed: usize,
+}
+
+/// One entry of `statuses/{repo}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseStatuses {
+    pub tag: String,
+    pub sha: String,
+    pub staging_smoke: Option<CommitStatus>,
+    pub prod_deployed: Option<CommitStatus>,
+}
+
+/// A rate limit, with the wait GitHub gave if it gave one.
+struct Limited(Option<Duration>);
+
+/// A cache key: repository, environment and deployment id.
+type CacheKey = (String, String, u64);
+
+pub struct GitHubCollector<G: GitHub> {
+    github: G,
+    db: Db,
+    services: Vec<ServiceRepo>,
+    paused_until_ms: u64,
+    rate_limit_streak: u32,
+    /// Entries that cannot change: an inactive, failed or errored deployment
+    /// whose job is completed or absent.
+    settled: HashMap<CacheKey, DeploymentView>,
+    /// Completed jobs by repository and job id. A job that has finished does
+    /// not change.
+    jobs: HashMap<(String, u64), Job>,
+    /// The jobs the current sweep used; the rest are dropped at its end.
+    jobs_used: HashSet<(String, u64)>,
+    calls: usize,
+}
+
+fn ms(now: u64) -> i64 {
+    i64::try_from(now).unwrap_or(i64::MAX)
+}
+
+impl<G: GitHub> GitHubCollector<G> {
+    pub fn new(github: G, db: Db, services: Vec<ServiceRepo>) -> Self {
+        Self {
+            github,
+            db,
+            services,
+            paused_until_ms: 0,
+            rate_limit_streak: 0,
+            settled: HashMap::new(),
+            jobs: HashMap::new(),
+            jobs_used: HashSet::new(),
+            calls: 0,
+        }
+    }
+
+    /// When the next sweep is due: the next interval, or the end of the pause
+    /// if that is later.
+    pub fn next_due_ms(&self, now_ms: u64, interval_ms: u64) -> u64 {
+        now_ms.saturating_add(interval_ms).max(self.paused_until_ms)
+    }
+
+    /// One pass over GitHub. `now_ms` is the time in milliseconds since the
+    /// epoch, given by the caller.
+    pub async fn sweep(&mut self, now_ms: u64) -> SweepReport {
+        let mut report = SweepReport {
+            outcome: SweepOutcome::Complete,
+            calls: 0,
+            stored: 0,
+            failed: 0,
+        };
+        if now_ms < self.paused_until_ms {
+            report.outcome = SweepOutcome::Paused {
+                until_ms: self.paused_until_ms,
+            };
+            return report;
+        }
+        self.calls = 0;
+        self.jobs_used.clear();
+        match self.run(now_ms, &mut report).await {
+            Ok(()) => self.rate_limit_streak = 0,
+            Err(Limited(wait)) => {
+                let wait = match wait {
+                    Some(w) => {
+                        self.rate_limit_streak = 0;
+                        w.min(MAX_PAUSE)
+                    }
+                    None => {
+                        let doubled = FIRST_BACKOFF
+                            .saturating_mul(2u32.saturating_pow(self.rate_limit_streak));
+                        self.rate_limit_streak = self.rate_limit_streak.saturating_add(1);
+                        doubled.min(MAX_BACKOFF)
+                    }
+                };
+                let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                self.paused_until_ms = now_ms.saturating_add(wait_ms);
+                report.outcome = SweepOutcome::RateLimited {
+                    until_ms: self.paused_until_ms,
+                };
+                tracing::warn!(wait_secs = wait.as_secs(), "GitHub rate limit: pausing");
+            }
+        }
+        report.calls = self.calls;
+        report
+    }
+
+    /// Records the end of one fetch. A good answer is stored. A failure is
+    /// recorded against the key, which keeps the old body, and a rate limit is
+    /// passed on after that.
+    fn finish<T: Serialize>(
+        &self,
+        key: &str,
+        result: Result<T, SourceError>,
+        now: u64,
+        report: &mut SweepReport,
+    ) -> Result<Result<T, SourceError>, Limited> {
+        let error = match result {
+            Ok(value) => match serde_json::to_string(&value) {
+                Ok(body) => match self.db.put_snapshot(SOURCE, key, &body, ms(now)) {
+                    Ok(_) => {
+                        report.stored += 1;
+                        return Ok(Ok(value));
+                    }
+                    Err(e) => SourceError::Unavailable(format!("cannot store: {e}")),
+                },
+                Err(_) => SourceError::Malformed("cannot write the snapshot".into()),
+            },
+            Err(e) => e,
+        };
+        self.fail(key, &error, now, report);
+        match error {
+            SourceError::RateLimited { retry_after } => Err(Limited(retry_after)),
+            other => Ok(Err(other)),
+        }
+    }
+
+    fn fail(&self, key: &str, error: &SourceError, now: u64, report: &mut SweepReport) {
+        // `SourceError`'s text never holds a token, a header or an answer body.
+        let text = error.to_string();
+        tracing::warn!(key, error = %text, "GitHub fetch failed; keeping the old snapshot");
+        if let Err(e) = self.db.snapshot_failed(SOURCE, key, &text, ms(now)) {
+            tracing::error!(key, error = %e, "cannot record a failed fetch");
+        }
+        report.failed += 1;
+    }
+
+    async fn run(&mut self, now: u64, report: &mut SweepReport) -> Result<(), Limited> {
+        let mut releases: HashMap<String, Result<Option<Release>, SourceError>> = HashMap::new();
+
+        self.calls += 1;
+        let repos = self.github.repos().await;
+        if let Ok(repos) = self.finish("repos", repos, now, report)? {
+            let mut expected: Vec<String> = vec!["repos".into()];
+            for r in &repos {
+                let name = &r.full_name;
+                expected.extend([
+                    format!("ci/{name}"),
+                    format!("pulls/{name}"),
+                    format!("release/{name}"),
+                ]);
+            }
+            for s in &self.services {
+                expected.push(format!("statuses/{}", s.repo));
+                for e in &s.environments {
+                    expected.push(format!("deployments/{}/{e}", s.repo));
+                }
+            }
+            if let Err(e) = self.db.prune_snapshots(SOURCE, &expected) {
+                tracing::error!(error = %e, "cannot prune old snapshots");
+            }
+            for r in &repos {
+                let name = &r.full_name;
+                self.calls += 1;
+                let ci = self.github.ci_state(name, &r.default_branch).await;
+                self.finish(&format!("ci/{name}"), ci, now, report)?.ok();
+                self.calls += 1;
+                let pulls = self.github.open_pulls(name).await;
+                self.finish(&format!("pulls/{name}"), pulls, now, report)?
+                    .ok();
+                self.calls += 1;
+                let release = self.github.latest_release(name).await;
+                let kept = self.finish(&format!("release/{name}"), release, now, report)?;
+                releases.insert(name.clone(), kept);
+            }
+        }
+
+        for service in self.services.clone() {
+            self.service(&service, &mut releases, now, report).await?;
+        }
+        let services = &self.services;
+        let wanted = |k: &CacheKey| {
+            services
+                .iter()
+                .any(|s| s.repo == k.0 && s.environments.contains(&k.1))
+        };
+        self.settled.retain(|k, _| wanted(k));
+        let used = &self.jobs_used;
+        self.jobs.retain(|k, _| used.contains(k));
+        Ok(())
+    }
+
+    async fn service(
+        &mut self,
+        service: &ServiceRepo,
+        releases: &mut HashMap<String, Result<Option<Release>, SourceError>>,
+        now: u64,
+        report: &mut SweepReport,
+    ) -> Result<(), Limited> {
+        let repo = &service.repo;
+        let mut live_tags: Vec<String> = Vec::new();
+        // The first failure that the statuses depend on.
+        let mut dependency: Option<SourceError> = None;
+        for env in &service.environments {
+            let walked = self.walk(repo, env).await;
+            let key = format!("deployments/{repo}/{env}");
+            match self.finish(&key, walked, now, report)? {
+                Ok(views) => {
+                    let live = live_entry(&views)
+                        .and_then(|i| views[i].job.as_ref())
+                        .and_then(|j| j.version.clone());
+                    live_tags.extend(live);
+                }
+                Err(e) => dependency = dependency.or(Some(e)),
+            }
+        }
+
+        let release = match releases.get(repo) {
+            Some(known) => known.clone(),
+            None => {
+                self.calls += 1;
+                let asked = self.github.latest_release(repo).await;
+                if let Err(SourceError::RateLimited { retry_after }) = &asked {
+                    self.fail(
+                        &format!("statuses/{repo}"),
+                        &SourceError::RateLimited {
+                            retry_after: *retry_after,
+                        },
+                        now,
+                        report,
+                    );
+                    return Err(Limited(*retry_after));
+                }
+                releases.insert(repo.clone(), asked.clone());
+                asked
+            }
+        };
+        let key = format!("statuses/{repo}");
+        let built = match (dependency, release) {
+            (Some(e), _) | (None, Err(e)) => Err(e),
+            (None, Ok(release)) => {
+                let latest: Option<String> = release.map(|r| r.tag);
+                let mut tags: Vec<(String, bool)> =
+                    latest.iter().map(|t| (t.clone(), true)).collect();
+                for t in live_tags {
+                    if !tags.iter().any(|(have, _)| *have == t) {
+                        tags.push((t, false));
+                    }
+                }
+                self.statuses(repo, &tags).await
+            }
+        };
+        self.finish(&key, built, now, report)?.ok();
+        Ok(())
+    }
+
+    async fn statuses(
+        &mut self,
+        repo: &str,
+        tags: &[(String, bool)],
+    ) -> Result<Vec<ReleaseStatuses>, SourceError> {
+        let mut out = Vec::new();
+        for (tag, strict) in tags {
+            self.calls += 1;
+            let asked = self.github.ref_statuses(repo, tag).await;
+            // A live version whose tag is gone or unreadable is skipped, so it
+            // cannot freeze the latest release's entry. The latest release's
+            // own lookup stays strict.
+            let s = match asked {
+                Err(SourceError::Refused(_)) if !strict => continue,
+                other => other?,
+            };
+            out.push(ReleaseStatuses {
+                tag: tag.clone(),
+                staging_smoke: s.get("staging/smoke").cloned(),
+                prod_deployed: s.get("prod/deployed").cloned(),
+                sha: s.sha,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The deployments of one environment, newest first, down to the live one.
+    ///
+    /// A `Refused` answer for one deployment's status or job means "none" for
+    /// that entry. Any other failure fails the whole environment.
+    async fn walk(&mut self, repo: &str, env: &str) -> Result<Vec<DeploymentView>, SourceError> {
+        self.calls += 1;
+        let page: Vec<Deployment> = self.github.deployments(repo, env).await?;
+        let ids: HashSet<u64> = page.iter().map(|d| d.id).collect();
+        let this = |k: &CacheKey| k.0 == repo && k.1 == env;
+        self.settled.retain(|k, _| !this(k) || ids.contains(&k.2));
+
+        let mut views: Vec<DeploymentView> = Vec::new();
+        for deployment in page {
+            let key: CacheKey = (repo.to_string(), env.to_string(), deployment.id);
+            if let Some(view) = self.settled.get(&key) {
+                views.push(view.clone());
+            } else {
+                self.calls += 1;
+                let status =
+                    soft(self.github.deployment_status(repo, deployment.id).await)?.flatten();
+                let job_number = status
+                    .as_ref()
+                    .and_then(|s| s.log_url.as_deref())
+                    .and_then(job_id);
+                let job = match job_number {
+                    None => None,
+                    Some(n) => match self.jobs.get(&(repo.to_string(), n)) {
+                        Some(job) => {
+                            self.jobs_used.insert((repo.to_string(), n));
+                            Some(job.clone())
+                        }
+                        None => {
+                            self.calls += 1;
+                            let job = soft(self.github.job(repo, n).await)?;
+                            if let Some(j) = job.as_ref().filter(|j| j.completed) {
+                                let id = (repo.to_string(), n);
+                                self.jobs_used.insert(id.clone());
+                                self.jobs.insert(id, j.clone());
+                            }
+                            job
+                        }
+                    },
+                };
+                let stable = status.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        DeploymentState::Inactive
+                            | DeploymentState::Failure
+                            | DeploymentState::Error
+                    )
+                }) && job.as_ref().is_none_or(|j| j.completed);
+                let view = DeploymentView {
+                    deployment,
+                    status,
+                    job,
+                };
+                if stable {
+                    self.settled.insert(key, view.clone());
+                }
+                views.push(view);
+            }
+            if live_entry(&views).is_some() {
+                break;
+            }
+        }
+        Ok(views)
+    }
+}
+
+/// A `Refused` answer is "no answer" for one deployment's lookup. Anything
+/// else that failed is passed on.
+fn soft<T>(r: Result<T, SourceError>) -> Result<Option<T>, SourceError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(SourceError::Refused(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}

@@ -19,11 +19,19 @@ include_dir = "0.7.4"
 ninja-admin-contract = { version = "0.1.0", path = "../contract", features = ["server"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "net", "signal", "sync"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
-serde_json = "1"
 tower = { version = "0.5", features = ["util"] }
+
+[features]
+# The fakes in `sources::fake`. Off by default: the release binary has none.
+fakes = []
+
+[[test]]
+name = "sources"
+required-features = ["fakes"]

@@ -1,0 +1,9 @@
+{
+  "query": "query Analytics($accountTag: string!, $zoneTag: string!, $from: Time!, $to: Time!) { viewer { accounts(filter: {accountTag: $accountTag}) { r2StorageAdaptiveGroups(limit: 100, filter: {datetime_geq: $from, datetime_lt: $to}) { dimensions { bucketName } max { objectCount payloadSize } } r2OperationsAdaptiveGroups(limit: 100, filter: {datetime_geq: $from, datetime_lt: $to}) { dimensions { bucketName actionType } sum { requests } } } zones(filter: {zoneTag: $zoneTag}) { httpRequests1hGroups(limit: 100, filter: {datetime_geq: $from, datetime_lt: $to}) { dimensions { datetime } sum { requests bytes } } } } }",
+  "variables": {
+    "accountTag": "<ACCOUNT_ID>",
+    "zoneTag": "<ZONE_ID>",
+    "from": "2026-12-13T00:00:00Z",
+    "to": "2026-12-14T00:00:00Z"
+  }
+}

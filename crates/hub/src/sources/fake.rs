@@ -1,0 +1,281 @@
+//! Fakes for the traits in [`super`], answering from files under `fixtures/`.
+//!
+//! Each fake reads the file whose path mirrors the REST route and passes its
+//! bytes to the same parse function a real client will use. A missing file
+//! answers like a 404 (`Refused`), except for the latest release (no release)
+//! and a host's alerts (no events). Any fake can be told to fail with
+//! `set_failure`; the failure stays until it is cleared. Only this file names a
+//! fake or the fixtures directory.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use contract::{Manifest, Metrics, Status};
+
+use super::SourceError;
+use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
+use super::github::{
+    CiState, Deployment, GitHub, PullRequest, RefStatuses, Release, Repo, ci_state,
+    parse_check_runs, parse_deployments, parse_pulls, parse_ref_statuses, parse_release,
+    parse_repositories,
+};
+use super::ingest::{
+    AlertEvent, Host, HostStats, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
+};
+use super::service::{ContractService, parse_manifest, parse_metrics, parse_status};
+
+/// How a fake fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Unavailable,
+    RateLimited(Option<Duration>),
+    /// The answer is a broken body, so the parse function's error path runs.
+    Malformed,
+}
+
+/// The `fixtures/` directory of the repository.
+pub fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+/// What every fake shares: a directory and a failure that can be set.
+struct Source {
+    dir: PathBuf,
+    failure: Mutex<Option<Failure>>,
+}
+
+impl Source {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            failure: Mutex::new(None),
+        }
+    }
+
+    fn set_failure(&self, failure: Option<Failure>) {
+        *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = failure;
+    }
+
+    /// The body of a fixture, `None` when the file is missing.
+    fn body(&self, rel: &str) -> Result<Option<Vec<u8>>, SourceError> {
+        let failure = *self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        match failure {
+            Some(Failure::Unavailable) => {
+                return Err(SourceError::Unavailable("fake told to fail".into()));
+            }
+            Some(Failure::RateLimited(retry_after)) => {
+                return Err(SourceError::RateLimited { retry_after });
+            }
+            Some(Failure::Malformed) => return Ok(Some(b"{ \"broken\": ".to_vec())),
+            None => {}
+        }
+        let relative = Path::new(rel);
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(SourceError::Refused(format!("bad path: {rel}")));
+        }
+        match fs::read(self.dir.join(relative)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(SourceError::Unavailable(format!("{rel}: {:?}", e.kind()))),
+        }
+    }
+
+    /// Like [`body`](Self::body), but a missing file is a 404.
+    fn required(&self, rel: &str) -> Result<Vec<u8>, SourceError> {
+        self.body(rel)?
+            .ok_or_else(|| SourceError::Refused(format!("not found: {rel}")))
+    }
+}
+
+/// A fake of [`GitHub`], reading `fixtures/github`.
+pub struct FakeGitHub {
+    source: Source,
+}
+
+impl FakeGitHub {
+    /// A fake that reads the repository's `fixtures/github` directory.
+    pub fn from_fixtures() -> Self {
+        Self::with_dir(fixtures_dir().join("github"))
+    }
+
+    /// A fake that reads another directory.
+    pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            source: Source::new(dir.into()),
+        }
+    }
+
+    /// Makes every call fail like this, or stops that with `None`.
+    pub fn set_failure(&self, failure: Option<Failure>) {
+        self.source.set_failure(failure);
+    }
+}
+
+impl GitHub for FakeGitHub {
+    async fn repos(&self) -> Result<Vec<Repo>, SourceError> {
+        parse_repositories(&self.source.required("installation/repositories.json")?)
+    }
+
+    async fn ci_state(&self, repo: &str, git_ref: &str) -> Result<CiState, SourceError> {
+        let rel = format!("repos/{repo}/commits/{git_ref}/check-runs.json");
+        Ok(ci_state(&parse_check_runs(&self.source.required(&rel)?)?))
+    }
+
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<PullRequest>, SourceError> {
+        parse_pulls(&self.source.required(&format!("repos/{repo}/pulls.json"))?)
+    }
+
+    async fn latest_release(&self, repo: &str) -> Result<Option<Release>, SourceError> {
+        match self
+            .source
+            .body(&format!("repos/{repo}/releases/latest.json"))?
+        {
+            Some(body) => parse_release(&body).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn deployments(
+        &self,
+        repo: &str,
+        environment: &str,
+    ) -> Result<Vec<Deployment>, SourceError> {
+        let rel = format!("repos/{repo}/deployments/{environment}.json");
+        parse_deployments(&self.source.required(&rel)?)
+    }
+
+    async fn ref_statuses(&self, repo: &str, git_ref: &str) -> Result<RefStatuses, SourceError> {
+        let rel = format!("repos/{repo}/commits/{git_ref}/status.json");
+        parse_ref_statuses(&self.source.required(&rel)?)
+    }
+}
+
+/// A fake of [`ContractService`]. Any admin URL gets the files in
+/// `fixtures/contract`.
+pub struct FakeContractService {
+    source: Source,
+}
+
+impl FakeContractService {
+    /// A fake that reads the repository's `fixtures/contract` directory.
+    pub fn from_fixtures() -> Self {
+        Self::with_dir(fixtures_dir().join("contract"))
+    }
+
+    /// A fake that reads another directory.
+    pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            source: Source::new(dir.into()),
+        }
+    }
+
+    /// Makes every call fail like this, or stops that with `None`.
+    pub fn set_failure(&self, failure: Option<Failure>) {
+        self.source.set_failure(failure);
+    }
+}
+
+impl ContractService for FakeContractService {
+    async fn manifest(&self, _admin_url: &str) -> Result<Manifest, SourceError> {
+        parse_manifest(&self.source.required("manifest.json")?)
+    }
+
+    async fn status(&self, _admin_url: &str) -> Result<Status, SourceError> {
+        parse_status(&self.source.required("status.json")?)
+    }
+
+    async fn metrics(&self, _admin_url: &str) -> Result<Metrics, SourceError> {
+        parse_metrics(&self.source.required("metrics.json")?)
+    }
+}
+
+/// A fake of [`Ingest`], reading `fixtures/ingest`.
+pub struct FakeIngest {
+    source: Source,
+}
+
+impl FakeIngest {
+    /// A fake that reads the repository's `fixtures/ingest` directory.
+    pub fn from_fixtures() -> Self {
+        Self::with_dir(fixtures_dir().join("ingest"))
+    }
+
+    /// A fake that reads another directory.
+    pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            source: Source::new(dir.into()),
+        }
+    }
+
+    /// Makes every call fail like this, or stops that with `None`.
+    pub fn set_failure(&self, failure: Option<Failure>) {
+        self.source.set_failure(failure);
+    }
+}
+
+impl Ingest for FakeIngest {
+    async fn hosts(&self) -> Result<Vec<Host>, SourceError> {
+        parse_hosts(&self.source.required("hosts.json")?)
+    }
+
+    async fn host_stats(&self, host: &str) -> Result<HostStats, SourceError> {
+        parse_host_stats(&self.source.required(&format!("hosts/{host}/stats.json"))?)
+    }
+
+    async fn host_alerts(&self, host: &str) -> Result<Vec<AlertEvent>, SourceError> {
+        match self.source.body(&format!("hosts/{host}/alerts.json"))? {
+            Some(body) => parse_host_alerts(&body),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// A fake of [`Cloudflare`], reading `fixtures/cloudflare/analytics.json` and
+/// recording each request.
+pub struct FakeCloudflare {
+    source: Source,
+    requests: Mutex<Vec<GraphqlRequest>>,
+}
+
+impl FakeCloudflare {
+    /// A fake that reads the repository's `fixtures/cloudflare` directory.
+    pub fn from_fixtures() -> Self {
+        Self::with_dir(fixtures_dir().join("cloudflare"))
+    }
+
+    /// A fake that reads another directory.
+    pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            source: Source::new(dir.into()),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Makes every call fail like this, or stops that with `None`.
+    pub fn set_failure(&self, failure: Option<Failure>) {
+        self.source.set_failure(failure);
+    }
+
+    /// The requests received so far, oldest first.
+    pub fn requests(&self) -> Vec<GraphqlRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Cloudflare for FakeCloudflare {
+    async fn analytics(&self, request: &GraphqlRequest) -> Result<GraphqlAnswer, SourceError> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(request.clone());
+        parse_graphql_answer(&self.source.required("analytics.json")?)
+    }
+}

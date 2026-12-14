@@ -1,0 +1,32 @@
+{
+  "total_count": 3,
+  "repositories": [
+    {
+      "full_name": "NinjaGoldfinch/riot-proxy",
+      "name": "riot-proxy",
+      "private": false,
+      "visibility": "public",
+      "archived": false,
+      "default_branch": "main",
+      "pushed_at": "2026-12-10T08:30:00Z"
+    },
+    {
+      "full_name": "NinjaGoldfinch/example-private",
+      "name": "example-private",
+      "private": true,
+      "visibility": "private",
+      "archived": false,
+      "default_branch": "main",
+      "pushed_at": "2026-12-12T21:05:00Z"
+    },
+    {
+      "full_name": "NinjaGoldfinch/example-archived",
+      "name": "example-archived",
+      "private": false,
+      "visibility": "public",
+      "archived": true,
+      "default_branch": "main",
+      "pushed_at": "2025-03-02T10:00:00Z"
+    }
+  ]
+}

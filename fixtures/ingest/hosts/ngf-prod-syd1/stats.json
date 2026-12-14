@@ -1,0 +1,40 @@
+{
+  "timestamp": 1765700000000,
+  "host": "ngf-prod-syd1",
+  "received_at": 1765700000120,
+  "cpu": {
+    "percent": 12.5,
+    "cores": 4
+  },
+  "mem": {
+    "total_bytes": 8589934592,
+    "used_bytes": 3221225472,
+    "available_bytes": 5368709120
+  },
+  "disks": [
+    {
+      "mount": "/",
+      "total_bytes": 85899345920,
+      "used_bytes": 30064771072,
+      "used_percent": 35.0
+    }
+  ],
+  "services": [
+    {
+      "name": "riot-proxy",
+      "unit": "riot-proxy.service",
+      "state": "running",
+      "cpu_percent": 3.2,
+      "mem_current_bytes": 104857600,
+      "disk_bytes": 52428800
+    },
+    {
+      "name": "ninja-ingest",
+      "unit": "ninja-ingest.service",
+      "state": "running",
+      "cpu_percent": null,
+      "mem_current_bytes": null,
+      "disk_bytes": null
+    }
+  ]
+}

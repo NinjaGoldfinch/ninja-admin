@@ -1,0 +1,32 @@
+{
+  "timestamp": 1765690000000,
+  "host": "ngf-staging-syd1",
+  "received_at": 1765690000120,
+  "cpu": {
+    "percent": 1.5,
+    "cores": 4
+  },
+  "mem": {
+    "total_bytes": 8589934592,
+    "used_bytes": 1073741824,
+    "available_bytes": 7516192768
+  },
+  "disks": [
+    {
+      "mount": "/",
+      "total_bytes": 85899345920,
+      "used_bytes": 30064771072,
+      "used_percent": 35.0
+    }
+  ],
+  "services": [
+    {
+      "name": "riot-proxy",
+      "unit": "riot-proxy.service",
+      "state": "down",
+      "cpu_percent": null,
+      "mem_current_bytes": null,
+      "disk_bytes": null
+    }
+  ]
+}

@@ -231,3 +231,21 @@ fn debug_holds_neither_token_nor_digest() {
     assert!(!text.contains(&sha256_hex(ACT)));
     assert!(text.contains("count: 2"), "{text}");
 }
+
+#[tokio::test]
+async fn with_sha256_hex_accepts_upper_case() {
+    let upper = sha256_hex(READ).to_uppercase();
+    let tokens = Tokens::new().with_sha256_hex(&upper, Scope::Read).unwrap();
+    let app = router(Arc::new(Source), tokens);
+    let bearer = format!("Bearer {READ}");
+    let res = send(app.clone(), "GET", "/admin/v1/manifest", &[&bearer]).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = send(app, "GET", "/admin/v1/manifest", &["Bearer wrong"]).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let again = Tokens::new()
+        .with_sha256_hex(&upper, Scope::Read)
+        .unwrap()
+        .with_sha256_hex(&sha256_hex(READ), Scope::Read);
+    assert!(matches!(again, Err(TokenError::Duplicate)));
+}

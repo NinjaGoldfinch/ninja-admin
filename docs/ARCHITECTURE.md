@@ -192,8 +192,8 @@ still compiles. The OpenAPI crate is not chosen.
 
 ## Service registry example
 
-The proposed shape of `config/services.example.toml`. The file now exists as
-`config/services.example.toml`; P1-04 validates it and may change its shape.
+The proposed shape of `config/services.example.toml`, which now exists;
+P1-04 validates it and may change its shape.
 
 ```toml
 [[service]]

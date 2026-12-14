@@ -17,3 +17,18 @@ pub fn config_text(db: &std::path::Path) -> String {
         db.display()
     )
 }
+
+// The keys below were made for the tests alone. They protect nothing and are
+// registered with no GitHub App. See `tests/keys/README.md`.
+
+/// A throwaway 2048-bit RSA key, PKCS#1 PEM.
+pub const KEY_PKCS1: &str = include_str!("../keys/throwaway-rsa-2048.pem");
+/// The same key, PKCS#8 PEM.
+pub const KEY_PKCS8: &str = include_str!("../keys/throwaway-rsa-2048-pkcs8.pem");
+/// The public half of the same key, PKCS#1 `RSAPublicKey` DER.
+pub const KEY_PUBLIC_DER: &[u8] = include_bytes!("../keys/throwaway-rsa-2048-public.der");
+
+/// The test key as the one base64 line the hub reads from its environment.
+pub fn key_b64() -> String {
+    hub::base64::encode_std(KEY_PKCS1.as_bytes())
+}

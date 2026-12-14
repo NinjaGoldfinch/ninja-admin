@@ -7,8 +7,8 @@
 //! `X-GitHub-Api-Version` and `User-Agent` headers and follows no redirect. A
 //! transport takes a path and query that begin with `/`, never a full URL.
 //!
-//! The concrete HTTPS transport and the GitHub App sign-in are not here: they
-//! need crates the owner has not agreed yet. A transport that cannot reach
+//! The concrete HTTPS transport and the GitHub App sign-in are in
+//! [`super::https`] and [`super::github_app`]. A transport that cannot reach
 //! GitHub answers `Unavailable` with fixed text.
 //!
 //! No error from this module holds a token, a header value, a link, a path or
@@ -127,7 +127,8 @@ fn next_path(link: &str) -> Result<Option<String>, SourceError> {
         let (url, _) = part.split_once('>').ok_or_else(malformed)?;
         let url = url.strip_prefix('<').ok_or_else(malformed)?;
         let path = url.strip_prefix(API_PREFIX).ok_or_else(malformed)?;
-        if path.chars().any(|c| !c.is_ascii_graphic()) {
+        // `https://api.github.com//other.example/x` is not a path on this host.
+        if path.starts_with('/') || path.chars().any(|c| !c.is_ascii_graphic()) {
             return Err(malformed());
         }
         return Ok(Some(format!("/{path}")));

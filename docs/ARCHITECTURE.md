@@ -53,6 +53,12 @@ still proposed:
 - An R2 or B2 key that can read or list objects.
 - A token that can write code. The GitHub App has no `Contents: write` unless O5
   is answered yes.
+- A GitHub token that can start a workflow, until P2 asks for one. The hub
+  exchanges its App's signed token for an installation token that is narrowed to
+  `read` on `metadata`, `contents`, `pull_requests`, `checks`, `statuses`,
+  `deployments` and `actions`, and refuses an answer that grants more. The
+  installation token is held in memory only, is never logged, stored or put in
+  an error, and is made again after 50 minutes.
 
 ## Collection intervals (proposed)
 
@@ -60,7 +66,7 @@ still proposed:
 |---|---|
 | Service status over the contract | 5 to 10 seconds |
 | GitHub runs in progress | 5 seconds while a run the panel started is live |
-| GitHub releases, deployments, statuses, pull requests | 60 seconds |
+| GitHub releases, deployments, statuses, pull requests | 60 seconds (agreed by the owner on 2026-12-14) |
 | `ninja-ingest` | 30 seconds |
 | Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request |
 
@@ -173,6 +179,14 @@ asked for first.
   `web/dist` in the binary.
 - For the hub, agreed by the owner for P1-02: `futures-core` 0.3 (the `Stream`
   trait for the SSE body) and tokio's `time` feature.
+- For the hub, agreed by the owner for P1-01 (2026-12-14), the GitHub transport:
+  `hyper-util` 0.1 (features `client-legacy`, `http1`, `tokio`), `hyper-rustls`
+  0.27 (features `http1`, `ring`, `webpki-roots`, `tls12`; it brings `rustls`,
+  `tokio-rustls` and the compiled-in `webpki-roots`), `http-body-util` 0.1 and
+  `ring` 0.17 (RS256 sign-in as a GitHub App). Requests are built with
+  `axum::http`. There is no JWT, base64 or date crate: the base64 functions are
+  written by hand. `aws-lc-rs`, `aws-lc-sys`, `openssl` and `native-tls` are
+  excluded, and `crates/hub/tests/no_network.rs` fails if `Cargo.lock` holds them.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
   `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
   `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
@@ -207,7 +221,24 @@ still compiles. The OpenAPI crate is not chosen.
 - **Stream.** `listen` also serves `GET /api/stream`, with no sign-in until
   P1-07. The hub starts its pump and a one-second ticker at start, and ends the
   streams when it is told to stop, so open clients do not hold shutdown. The
-  collector is not started yet.
+  GitHub collector is started too when the GitHub App is set: one sweep at once
+  and then every 60 seconds, or later when a rate-limit pause says so, stopping
+  on the shutdown signal. The list of services stays empty until the registry
+  is read (P1-04).
+- **GitHub transport.** `sources/https.rs` is the one real transport. The base
+  URL is the constant `https://api.github.com`: no config key, no environment
+  variable, HTTPS only, the compiled-in roots, no proxy and no redirect
+  followed. A path must begin with exactly one `/` and hold printable ASCII, and
+  is joined to the base as plain text. A `next` link whose path begins with `//`
+  is malformed. It sends `Authorization: Bearer <installation token>`,
+  `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10` and
+  `User-Agent: ninja-admin-hub/<version>`. A connect timeout of 10 seconds, a
+  total timeout of 30 seconds and a 4 MiB cap on the body turn a failure into
+  `Unavailable` with fixed text. Each path's `ETag` and body are remembered
+  (dropped after 75 minutes unasked, and capped), `If-None-Match` is sent, and a
+  304, which does not count against the rate limit, is handed back as the
+  remembered 200. After a sign-in fails for any reason but a rate limit, no new
+  sign-in is tried for 60 seconds.
 - **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.
@@ -230,11 +261,19 @@ still compiles. The OpenAPI crate is not chosen.
   toolchain pin, the Cargo files, `crates/` or `web/` builds and checks the
   release but publishes nothing.
 - **Secrets.** systemd reads the root-owned environment file; the hub reads its
-  own process environment and never opens that file. The one variable is
+  own process environment and never opens that file. The first variable is
   `NINJA_ADMIN_HUB_READ_TOKEN_SHA256`, the SHA-256 digest of the hub's own
   `read` token as 64 hex characters, in either case. Unset means every admin
-  request is refused. The value is never printed or logged. `--check` loads the
-  config and secrets and exits. It does not open the database, so a bad
+  request is refused. The GitHub App takes three more, all or none:
+  `NINJA_ADMIN_HUB_GITHUB_CLIENT_ID` (the App's client ID),
+  `NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID` (digits) and
+  `NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64` (the App's PEM file, PKCS#1 or PKCS#8, as
+  one base64 line, because a systemd environment file holds single lines; for
+  example `base64 -w0` of the file). All three unset: the hub starts without the
+  collector and logs one warning. Some but not all set, or a value that does not
+  parse: the hub refuses to start and names the variable, never its value. No
+  value is printed or logged. `--check` loads the config and secrets and exits,
+  and says only whether the read token and the GitHub App are set or unset. It does not open the database, so a bad
   `storage.database` path is found only when the hub starts.
 
 ## Service registry example

@@ -730,7 +730,8 @@ async fn the_hub_streams_what_its_own_database_gets_and_stops_on_close() {
     let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
     let secrets = Secrets::from_lookup(|_| None).unwrap();
     let mut hub = hub::startup(&config, &secrets).unwrap();
-    hub.start_background();
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    hub.start_background(rx);
     let mut c = connect(&hub.public).await;
     assert_eq!(c.next().await.name(), "snapshot");
     hub.db

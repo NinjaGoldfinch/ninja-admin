@@ -22,13 +22,15 @@
 //! are not tried that sweep and get no new error, so they go stale; the
 //! staleness rule of the stream shows that. The service rows are still tried.
 //!
-//! Nothing starts this collector yet: the HTTPS transport it needs for the real
-//! client is not agreed, so there is no loop here or in `startup`.
+//! [`run_loop`] sweeps once at once and then every [`INTERVAL`], or when the
+//! rate-limit pause ends if that is later, and stops on the shutdown signal.
+//! `startup` builds the collector when the GitHub App is set.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::db::Db;
 use crate::sources::SourceError;
@@ -91,6 +93,44 @@ pub struct ReleaseStatuses {
     pub sha: String,
     pub staging_smoke: Option<CommitStatus>,
     pub prod_deployed: Option<CommitStatus>,
+}
+
+/// How long to wait from `now_ms` until `next_due_ms`; zero when it has passed.
+pub fn wait_until(next_due_ms: u64, now_ms: u64) -> Duration {
+    Duration::from_millis(next_due_ms.saturating_sub(now_ms))
+}
+
+/// Runs the collector until `stop` turns true or its sender is dropped: one
+/// sweep at once, then one every [`INTERVAL`], later when a rate-limit pause
+/// says so. Stopping ends the loop whether it is sweeping or sleeping. It logs
+/// fixed text and counts only.
+pub async fn run_loop<G: GitHub>(
+    mut collector: GitHubCollector<G>,
+    clock: impl crate::stream::Clock,
+    mut stop: watch::Receiver<bool>,
+) {
+    let interval_ms = u64::try_from(INTERVAL.as_millis()).unwrap_or(u64::MAX);
+    loop {
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return;
+        }
+        let started = clock.now_ms();
+        let report = tokio::select! {
+            report = collector.sweep(started) => report,
+            _ = stop.wait_for(|s| *s) => return,
+        };
+        tracing::debug!(
+            calls = report.calls,
+            stored = report.stored,
+            failed = report.failed,
+            "GitHub sweep done"
+        );
+        let wait = wait_until(collector.next_due_ms(started, interval_ms), clock.now_ms());
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = stop.wait_for(|s| *s) => return,
+        }
+    }
 }
 
 /// A rate limit, with the wait GitHub gave if it gave one.

@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hub::collectors::github::{GitHubCollector, SOURCE, ServiceRepo, SweepOutcome};
+use hub::collectors::github::{
+    GitHubCollector, SOURCE, ServiceRepo, SweepOutcome, run_loop, wait_until,
+};
 use hub::db::{Db, Snapshot};
 use hub::sources::SourceError;
 use hub::sources::fake::{Failure, FakeGitHub, fixtures_dir};
@@ -646,4 +648,63 @@ async fn a_limit_part_way_marks_only_that_entry_and_leaves_the_rest_untouched() 
             );
         }
     }
+}
+
+// ---- the loop ----
+
+struct FixedClock(u64);
+
+impl hub::stream::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+#[test]
+fn wait_until_honours_a_later_pause_and_never_goes_below_zero() {
+    assert_eq!(wait_until(T0 + 60_000, T0), Duration::from_secs(60));
+    assert_eq!(
+        wait_until(T0 + 900_000, T0 + 1_000),
+        Duration::from_millis(899_000)
+    );
+    assert_eq!(wait_until(T0, T0 + 5), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn the_loop_sweeps_at_once_and_stops_on_the_signal() {
+    let (_gh, db, collector) = setup("collector_loop", Vec::new());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(run_loop(collector, FixedClock(T0), rx));
+    // The first sweep runs at once, not after an interval.
+    for _ in 0..200 {
+        if db.snapshot(SOURCE, "repos").unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(db.snapshot(SOURCE, "repos").unwrap().is_some());
+    // It is now asleep for an interval; the signal ends it at once.
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the loop stops")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_loop_stops_when_the_signal_is_already_set_or_its_sender_is_gone() {
+    let (_gh, db, collector) = setup("collector_loop_set", Vec::new());
+    let (tx, rx) = tokio::sync::watch::channel(true);
+    run_loop(collector, FixedClock(T0), rx).await;
+    assert!(db.snapshot(SOURCE, "repos").unwrap().is_none());
+    drop(tx);
+    let (_gh, _db, collector) = setup("collector_loop_gone", Vec::new());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    drop(tx);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_loop(collector, FixedClock(T0), rx),
+    )
+    .await
+    .expect("the loop stops");
 }

@@ -1,9 +1,9 @@
 //! The outside systems, each behind a trait.
 //!
 //! The hub depends on the traits only. Nothing outside this module names a
-//! fake. The GitHub client's logic exists ([`github_rest`], over a `Transport`
-//! seam) but its HTTPS transport does not, and the other real clients are for
-//! P1-04, P1-06 and P4-01. Each trait has only the calls those tasks' boxes
+//! fake. The GitHub client's logic is in [`github_rest`], over a `Transport`
+//! seam. Its one real transport is [`https`], with the App sign-in in
+//! [`github_app`]. The other real clients are for P1-04, P1-06 and P4-01. Each trait has only the calls those tasks' boxes
 //! need.
 //!
 //! - [`github::GitHub`], for P1-01: repositories, CI state, pull requests, the
@@ -31,7 +31,9 @@ pub mod cloudflare;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fake;
 pub mod github;
+pub mod github_app;
 pub mod github_rest;
+pub mod https;
 pub mod ingest;
 pub mod service;
 

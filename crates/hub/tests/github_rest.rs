@@ -183,6 +183,10 @@ async fn a_next_link_to_another_host_is_malformed_and_not_followed() {
         format!("<http://api.github.com/{SECRET}>; rel=\"next\""),
         format!("<https://api.github.com.evil.example/{SECRET}>; rel=\"next\""),
         format!("<{NEXT}/a b/{SECRET}>; rel=\"next\""),
+        // The rest after the host's prefix begins with `/`: another host to a
+        // URL parser, so it is not a path.
+        format!("<{NEXT}//other.example/{SECRET}>; rel=\"next\""),
+        format!("<{NEXT}//{SECRET}>; rel=\"next\""),
         format!("{SECRET}; rel=\"next\""),
     ] {
         let mem = Mem::one(reply(200, runs("success")).link(&link));

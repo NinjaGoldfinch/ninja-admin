@@ -10,6 +10,10 @@ const SECRET: &str = "config-secret-placeholder";
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ninja-admin-hub"));
     c.env_remove("NINJA_ADMIN_HUB_READ_TOKEN_SHA256");
+    // None of these may be set, so that no test starts a collector.
+    c.env_remove("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID");
+    c.env_remove("NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID");
+    c.env_remove("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64");
     c
 }
 
@@ -128,4 +132,44 @@ fn check_does_not_echo_a_string_given_where_a_table_is_expected() {
     let t = text(&o);
     assert!(!t.contains(SECRET), "{t}");
     assert!(t.contains("expected"), "{t}");
+}
+
+#[test]
+fn check_says_whether_the_github_app_is_set_and_never_shows_a_value() {
+    let dir = common::test_dir("cli_github_app");
+    let cfg = dir.join("hub.toml");
+    fs::write(&cfg, common::config_text(&dir.join("hub.sqlite3"))).unwrap();
+    let check = |envs: &[(&str, &str)]| {
+        let mut c = bin();
+        c.arg("--config").arg(&cfg).arg("--check");
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let o = check(&[]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("GitHub App unset"), "{}", text(&o));
+    // A throwaway key made for the tests: it protects nothing (see keys/README.md).
+    let key = hub::base64::encode_std(include_bytes!("keys/throwaway-rsa-2048.pem"));
+    let all = [
+        ("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID", "Iv1.cli0client0id"),
+        ("NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID", "9001"),
+        ("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64", key.as_str()),
+    ];
+    let o = check(&all);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("GitHub App set"), "{}", text(&o));
+    for (_, value) in all {
+        assert!(!text(&o).contains(value), "{}", text(&o));
+    }
+    // Two of three: the hub refuses and names the missing one.
+    let o = check(&all[..2]);
+    assert!(!o.status.success());
+    assert!(
+        text(&o).contains("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64"),
+        "{}",
+        text(&o)
+    );
+    assert!(!text(&o).contains("Iv1.cli0client0id"), "{}", text(&o));
 }

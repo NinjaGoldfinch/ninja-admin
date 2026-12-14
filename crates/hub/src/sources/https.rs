@@ -1,0 +1,598 @@
+//! The one real [`Transport`]: HTTPS to `api.github.com`, signed in as a
+//! GitHub App.
+//!
+//! The file has two layers. The pure layer checks paths, builds requests,
+//! keeps the installation token and the `ETag` store, and maps answers. It
+//! talks to the network only through the small [`Wire`] seam, so tests run it
+//! over a double with no connection. [`HyperWire`] is the thin layer that
+//! alone opens sockets. It is the only code in the hub that names a hyper
+//! client.
+//!
+//! - The base URL is the constant [`BASE`]: no config key, no environment
+//!   variable, HTTPS only, and no redirect is followed. The roots are the
+//!   compiled-in `webpki` roots. There is no proxy support.
+//! - A path is joined to the base as plain text, never with URL-join rules,
+//!   after a check that it begins with exactly one `/` and holds printable
+//!   ASCII only.
+//! - Conditional requests: each path's `ETag` and body are remembered, a 304
+//!   is handed back as the remembered 200, and an answer not asked for in 75
+//!   minutes is dropped. A 304 does not count against GitHub's rate limit.
+//! - The installation token lives in memory, is made again after 50 minutes,
+//!   and is made once more on a 401. A sign-in that fails (other than by a
+//!   rate limit) is not tried again for 60 seconds.
+//!
+//! No error or log line from here holds a token, a header value, a path, a
+//! link or text from an answer body, and the text of a hyper, rustls or ring
+//! error is never used.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, USER_AGENT};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use tokio::sync::Mutex as AsyncMutex;
+
+use super::SourceError;
+use super::github::rate_limit;
+use super::github_app::{self, GitHubApp, TokenCache};
+use super::github_rest::{HttpAnswer, Transport};
+use crate::build_info::VERSION;
+
+/// The only host the hub talks to. Not configurable.
+pub const BASE: &str = "https://api.github.com";
+const HOST: &str = "api.github.com";
+
+/// The REST API version asked for.
+pub const API_VERSION: &str = "2026-03-10";
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The pool drops an idle connection after this, so that each 60 second sweep
+/// starts on a fresh one and not on one GitHub has closed.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest answer body read.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
+
+/// A remembered answer is dropped when its path was not asked for in this
+/// time: 75 minutes, longer than the collector's longest pause.
+pub const ETAG_TTL_SECS: u64 = 75 * 60;
+pub const ETAG_MAX_ENTRIES: usize = 1024;
+pub const ETAG_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// After a failed sign-in (not a rate limit) no new one is tried for this long.
+pub const SIGN_IN_COOLDOWN_SECS: u64 = 60;
+
+/// The `User-Agent` value.
+pub fn user_agent() -> String {
+    format!("ninja-admin-hub/{VERSION}")
+}
+
+fn refused_path() -> SourceError {
+    SourceError::Refused("bad request path".into())
+}
+
+/// A path must begin with exactly one `/` and hold printable ASCII only.
+pub fn check_path(path: &str) -> Result<(), SourceError> {
+    let mut chars = path.chars();
+    let first = chars.next();
+    let second = chars.next();
+    if first != Some('/') || second == Some('/') || !path.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(refused_path());
+    }
+    Ok(())
+}
+
+/// The URL of a path: the constant base and the path joined as plain text,
+/// then checked to be `https` and to name exactly `api.github.com`.
+pub fn url(path: &str) -> Result<Uri, SourceError> {
+    check_path(path)?;
+    let uri: Uri = format!("{BASE}{path}")
+        .parse()
+        .map_err(|_| refused_path())?;
+    let host_ok = uri.scheme_str() == Some("https")
+        && uri.host() == Some(HOST)
+        && uri.port().is_none()
+        && uri.authority().is_some_and(|a| a.as_str() == HOST);
+    if host_ok {
+        Ok(uri)
+    } else {
+        Err(refused_path())
+    }
+}
+
+fn fixed(why: &str) -> SourceError {
+    SourceError::Refused(why.into())
+}
+
+fn bearer(secret: &str) -> Result<HeaderValue, SourceError> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {secret}"))
+        .map_err(|_| fixed("cannot build the request"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn common_headers(
+    builder: axum::http::request::Builder,
+    secret: &str,
+) -> Result<axum::http::request::Builder, SourceError> {
+    let agent =
+        HeaderValue::from_str(&user_agent()).map_err(|_| fixed("cannot build the request"))?;
+    Ok(builder
+        .header(AUTHORIZATION, bearer(secret)?)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header(HeaderName::from_static("x-github-api-version"), API_VERSION)
+        .header(USER_AGENT, agent))
+}
+
+/// The GET of `path`, signed with the installation token and conditional on
+/// `etag` when there is one.
+pub fn get_request(
+    path: &str,
+    token: &str,
+    etag: Option<&str>,
+) -> Result<Request<Vec<u8>>, SourceError> {
+    let mut builder = common_headers(
+        Request::builder().method(Method::GET).uri(url(path)?),
+        token,
+    )?;
+    if let Some(etag) = etag {
+        let value = HeaderValue::from_str(etag).map_err(|_| fixed("cannot build the request"))?;
+        builder = builder.header(IF_NONE_MATCH, value);
+    }
+    builder
+        .body(Vec::new())
+        .map_err(|_| fixed("cannot build the request"))
+}
+
+/// The POST that exchanges a signed JSON Web Token for an installation token.
+pub fn token_request(installation_id: u64, jwt: &str) -> Result<Request<Vec<u8>>, SourceError> {
+    let path = format!("/app/installations/{installation_id}/access_tokens");
+    common_headers(
+        Request::builder().method(Method::POST).uri(url(&path)?),
+        jwt,
+    )?
+    .header(CONTENT_TYPE, "application/json")
+    .body(github_app::token_request_body().into_bytes())
+    .map_err(|_| fixed("cannot build the request"))
+}
+
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name)?.to_str().ok().map(str::to_string)
+}
+
+/// Maps an answer to [`HttpAnswer`], keeping the headers the client reads.
+pub fn to_http_answer(status: u16, headers: &HeaderMap, body: Vec<u8>) -> HttpAnswer {
+    HttpAnswer {
+        status,
+        link: header_text(headers, "link"),
+        retry_after: header_text(headers, "retry-after"),
+        ratelimit_remaining: header_text(headers, "x-ratelimit-remaining"),
+        ratelimit_reset: header_text(headers, "x-ratelimit-reset"),
+        body,
+    }
+}
+
+/// What the wire gives back: status, headers and the capped body.
+pub struct RawAnswer {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+// Not derived: a body can hold a token.
+impl fmt::Debug for RawAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RawAnswer({}, {} bytes)", self.status, self.body.len())
+    }
+}
+
+/// Sends one request. The only place a socket is opened is [`HyperWire`].
+pub trait Wire {
+    fn send(
+        &self,
+        request: Request<Vec<u8>>,
+    ) -> impl Future<Output = Result<RawAnswer, SourceError>> + Send;
+}
+
+// ---- the ETag store ----
+
+struct Remembered {
+    etag: String,
+    link: Option<String>,
+    body: Vec<u8>,
+    last_asked: u64,
+    order: u64,
+}
+
+/// The `ETag` and body of each path, with a time to live and two caps.
+pub struct EtagStore {
+    entries: HashMap<String, Remembered>,
+    counter: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for EtagStore {
+    fn default() -> Self {
+        Self::with_caps(ETAG_MAX_ENTRIES, ETAG_MAX_BYTES)
+    }
+}
+
+// Not derived: bodies are not printed.
+impl fmt::Debug for EtagStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EtagStore({} entries)", self.entries.len())
+    }
+}
+
+impl EtagStore {
+    pub fn with_caps(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            counter: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.counter += 1;
+        self.counter
+    }
+
+    /// Drops entries not asked for within the time to live.
+    fn expire(&mut self, now: u64) {
+        self.entries
+            .retain(|_, e| now.saturating_sub(e.last_asked) < ETAG_TTL_SECS);
+    }
+
+    /// The `ETag` to send for `path`. Asking marks the path as still wanted
+    /// and drops what has not been asked for in 75 minutes.
+    pub fn etag_for(&mut self, path: &str, now: u64) -> Option<String> {
+        self.expire(now);
+        let order = self.tick();
+        let entry = self.entries.get_mut(path)?;
+        entry.last_asked = now;
+        entry.order = order;
+        Some(entry.etag.clone())
+    }
+
+    /// The remembered link and body of `path`, for a 304.
+    pub fn replay(&self, path: &str) -> Option<(Option<String>, Vec<u8>)> {
+        let e = self.entries.get(path)?;
+        Some((e.link.clone(), e.body.clone()))
+    }
+
+    pub fn forget(&mut self, path: &str) {
+        self.entries.remove(path);
+    }
+
+    /// Remembers a 200 that has an `ETag`, then enforces the caps by dropping
+    /// the entries asked for longest ago.
+    pub fn remember(
+        &mut self,
+        path: &str,
+        etag: String,
+        link: Option<String>,
+        body: Vec<u8>,
+        now: u64,
+    ) {
+        let order = self.tick();
+        self.entries.insert(
+            path.to_string(),
+            Remembered {
+                etag,
+                link,
+                body,
+                last_asked: now,
+                order,
+            },
+        );
+        loop {
+            let bytes: usize = self.entries.values().map(|e| e.body.len()).sum();
+            if self.entries.len() <= self.max_entries && bytes <= self.max_bytes {
+                break;
+            }
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| (e.last_asked, e.order))
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+// ---- the transport ----
+
+#[derive(Default)]
+struct SignIn {
+    cache: TokenCache,
+    /// When the last sign-in failed, and the error to repeat for 60 seconds.
+    failed: Option<(u64, SourceError)>,
+}
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// HTTPS to GitHub, signed in as an App. See the module doc.
+pub struct HttpsTransport<W: Wire = HyperWire> {
+    app: GitHubApp,
+    wire: W,
+    clock: Clock,
+    sign_in: AsyncMutex<SignIn>,
+    // Never held across an `.await`.
+    etags: std::sync::Mutex<EtagStore>,
+}
+
+// Not derived: the App holds the key.
+impl<W: Wire> fmt::Debug for HttpsTransport<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HttpsTransport(<GitHub>)")
+    }
+}
+
+impl HttpsTransport<HyperWire> {
+    /// A transport on the real network. It opens no connection until the first
+    /// request and needs no running runtime to be built.
+    pub fn new(app: GitHubApp) -> Self {
+        Self::with_wire(app, HyperWire::new(), Arc::new(system_secs))
+    }
+}
+
+impl<W: Wire> HttpsTransport<W> {
+    /// A transport over `wire`, with a clock in seconds since the epoch.
+    pub fn with_wire(app: GitHubApp, wire: W, clock: Clock) -> Self {
+        Self {
+            app,
+            wire,
+            clock,
+            sign_in: AsyncMutex::new(SignIn::default()),
+            etags: std::sync::Mutex::new(EtagStore::default()),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn etags(&self) -> std::sync::MutexGuard<'_, EtagStore> {
+        self.etags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Exchanges a signed JSON Web Token for an installation token.
+    async fn mint(&self, now: u64) -> Result<github_app::InstallationToken, SourceError> {
+        let jwt = github_app::jwt(&self.app, now)?;
+        let request = token_request(self.app.installation_id, &jwt)?;
+        let raw = self.wire.send(request).await?;
+        if raw.status == 201 {
+            return github_app::parse_token_answer(&raw.body);
+        }
+        let answer = to_http_answer(raw.status, &raw.headers, Vec::new());
+        if let Some(limited) = rate_limit(
+            raw.status,
+            answer.retry_after.as_deref(),
+            answer.ratelimit_remaining.as_deref(),
+            answer.ratelimit_reset.as_deref(),
+            now,
+        ) {
+            return Err(limited);
+        }
+        let why = format!("GitHub App sign-in: HTTP {}", raw.status);
+        if (500..600).contains(&raw.status) || !(100..500).contains(&raw.status) {
+            Err(SourceError::Unavailable(why))
+        } else {
+            Err(SourceError::Refused(why))
+        }
+    }
+
+    /// The installation token: the held one, or a new one. `renew` drops the
+    /// held one first. After a failed sign-in, the same error is given for 60
+    /// seconds without a request.
+    async fn token(&self, renew: bool) -> Result<String, SourceError> {
+        let mut state = self.sign_in.lock().await;
+        let now = self.now();
+        if renew {
+            state.cache.clear();
+        }
+        if let Some(token) = state.cache.current(now) {
+            return Ok(token.to_string());
+        }
+        if let Some((at, error)) = &state.failed
+            && now >= *at
+            && now < at.saturating_add(SIGN_IN_COOLDOWN_SECS)
+        {
+            return Err(error.clone());
+        }
+        match self.mint(now).await {
+            Ok(token) => {
+                tracing::debug!("minted a GitHub installation token");
+                let text = token.expose().to_string();
+                state.cache.store(token, now);
+                state.failed = None;
+                Ok(text)
+            }
+            Err(error) => {
+                tracing::warn!("GitHub App sign-in failed");
+                if !matches!(error, SourceError::RateLimited { .. }) {
+                    state.failed = Some((now, error.clone()));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Turns an answer to a GET into the answer the client sees, using and
+    /// updating the `ETag` store.
+    fn finish(&self, path: &str, raw: RawAnswer) -> Result<HttpAnswer, SourceError> {
+        let now = self.now();
+        match raw.status {
+            200 => {
+                let etag = header_text(&raw.headers, ETAG.as_str());
+                let answer = to_http_answer(200, &raw.headers, raw.body);
+                let mut store = self.etags();
+                match etag {
+                    Some(etag) => {
+                        store.remember(path, etag, answer.link.clone(), answer.body.clone(), now);
+                    }
+                    None => store.forget(path),
+                }
+                Ok(answer)
+            }
+            304 => {
+                let (link, body) = self
+                    .etags()
+                    .replay(path)
+                    .ok_or_else(|| SourceError::Malformed("unexpected 304".into()))?;
+                let mut answer = to_http_answer(200, &raw.headers, body);
+                answer.link = link;
+                Ok(answer)
+            }
+            status => Ok(to_http_answer(status, &raw.headers, raw.body)),
+        }
+    }
+}
+
+impl<W: Wire + Sync> Transport for HttpsTransport<W> {
+    async fn get(&self, path: &str) -> Result<HttpAnswer, SourceError> {
+        // Both guards come before any sign-in or request.
+        url(path)?;
+        let mut token = self.token(false).await?;
+        let mut renewed = false;
+        loop {
+            let etag = self.etags().etag_for(path, self.now());
+            let request = get_request(path, &token, etag.as_deref())?;
+            let raw = self.wire.send(request).await?;
+            if raw.status == 401 && !renewed {
+                renewed = true;
+                token = self.token(true).await?;
+                continue;
+            }
+            return self.finish(path, raw);
+        }
+    }
+}
+
+// ---- the network ----
+
+/// The error for a failure to connect, to verify TLS or to send.
+fn cannot_reach() -> SourceError {
+    SourceError::Unavailable("cannot reach GitHub".into())
+}
+
+/// Reads a body of at most `cap` bytes. A longer one, or one that fails, is
+/// `Unavailable` with fixed text.
+pub async fn read_capped<B>(body: B, cap: usize) -> Result<Vec<u8>, SourceError>
+where
+    B: axum::body::HttpBody,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match Limited::new(body, cap).collect().await {
+        Ok(collected) => Ok(collected.to_bytes().to_vec()),
+        Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => Err(
+            SourceError::Unavailable("GitHub's answer is too large".into()),
+        ),
+        Err(_) => Err(SourceError::Unavailable(
+            "cannot read GitHub's answer".into(),
+        )),
+    }
+}
+
+/// Runs `work` for at most `limit`.
+pub async fn with_timeout<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, SourceError>>,
+) -> Result<T, SourceError> {
+    tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+        Err(SourceError::Unavailable(
+            "GitHub did not answer in time".into(),
+        ))
+    })
+}
+
+type Connector = HttpsConnector<HttpConnector>;
+
+/// The real connection: rustls with the compiled-in roots, HTTPS only, HTTP/1,
+/// and no redirect (the legacy client follows none).
+pub struct HyperWire {
+    client: Client<Connector, Full<Bytes>>,
+}
+
+impl Default for HyperWire {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HyperWire {
+    pub fn new() -> Self {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        let https = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build(https);
+        Self { client }
+    }
+}
+
+impl Wire for HyperWire {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<RawAnswer, SourceError> {
+        let (parts, body) = request.into_parts();
+        let request = Request::from_parts(parts, Full::new(Bytes::from(body)));
+        with_timeout(TOTAL_TIMEOUT, async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| cannot_reach())?;
+            let (parts, body) = response.into_parts();
+            let body = read_capped(body, MAX_BODY).await?;
+            Ok(RawAnswer {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                body,
+            })
+        })
+        .await
+    }
+}

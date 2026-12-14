@@ -215,9 +215,8 @@ routes describe a deploy. After: P0-07. Checked by: the gate.
 - [x] It stores each answer as a snapshot with its fetch time and keeps the old
       one when a fetch fails.
 - [x] It backs off when GitHub answers with a rate-limit status.
-- [ ] The hub runs the collector against GitHub: an HTTPS transport with GitHub
-      App sign-in behind `Transport`, started from `startup`. It needs the
-      owner's agreement on the crates.
+- [x] The hub runs the collector against GitHub: an HTTPS transport with GitHub
+      App sign-in behind `Transport`, started from `startup`.
 
 ## P1-02 The stream
 

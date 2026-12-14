@@ -26,8 +26,8 @@
 //!   sent, and holds no time from the hub's clock. A silent host's body does not
 //!   change from pass to pass, so it sends no event.
 //!
-//! The 30 second interval, and so the stream's stale rule of 90 seconds, are
-//! **proposed**, not agreed (see "Collection intervals (proposed)" in
+//! The 30 second interval, and so the stream's stale rule of 90 seconds, were
+//! agreed by the owner on 2026-12-14 (see "Collection intervals (proposed)" in
 //! `docs/ARCHITECTURE.md`). The clock and the intervals are inputs, so tests
 //! need no real waiting.
 
@@ -51,11 +51,11 @@ use crate::stream::Clock;
 /// The `source` column of this collector's rows.
 pub const SOURCE: &str = "ingest";
 
-/// How often the hosts are read. **Proposed**, not agreed. The stream's stale
-/// rule is this times three.
+/// How often the hosts are read: agreed by the owner on 2026-12-14, 30
+/// seconds. The stream's stale rule is this times three.
 pub const INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long one host's calls may take altogether. Proposed with the interval.
+/// How long one host's calls may take altogether. **Proposed**, not agreed.
 pub const HOST_DEADLINE: Duration = Duration::from_secs(20);
 
 /// The most hosts read in one pass.

@@ -48,12 +48,12 @@ function smokeOf(v: unknown): { text: string; tone: Tone } {
 	}
 }
 
-const RUN_STATES: Record<string, string> = {
-	queued: "queued",
-	waiting: "waiting",
-	pending: "pending",
-	in_progress: "in progress",
-};
+const RUN_STATES = new Map([
+	["queued", "queued"],
+	["waiting", "waiting"],
+	["pending", "pending"],
+	["in_progress", "in progress"],
+]);
 
 function runsOf(v: unknown): string[] {
 	if (!Array.isArray(v)) return [];
@@ -62,7 +62,7 @@ function runsOf(v: unknown): string[] {
 		const o = obj(e);
 		const env = text(o?.environment);
 		const state =
-			typeof o?.state === "string" ? RUN_STATES[o.state] : undefined;
+			typeof o?.state === "string" ? RUN_STATES.get(o.state) : undefined;
 		if (!o || !env || !state) continue;
 		const version = text(o.version);
 		out.push(version ? `${env} ${version} (${state})` : `${env} (${state})`);

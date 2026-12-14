@@ -233,8 +233,8 @@ GitHub call of its own.
   input bodies, and holds no time, so unchanged inputs give the same body. The
   deriver runs at start, on every change to any stored snapshot and every 15
   seconds (an internal re-derive time, not a collection interval, so a row's
-  fetch time follows quiet re-fetches). A row is written only if its body
-  changes, so the stream sends one `deploys` event per real change. Its own
+  fetch time follows quiet re-fetches). A row counts as changed only if its
+  body changes, so the stream sends one `deploys` event per real change. Its own
   write wakes it once more, which changes nothing. A service that leaves the
   config gets a `removed` event.
 - **Route.** `GET /api/deploys` on the main listener returns

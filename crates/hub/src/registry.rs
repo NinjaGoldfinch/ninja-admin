@@ -230,10 +230,9 @@ fn is_dns_name(text: &str) -> bool {
     if text.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return false;
     }
-    // The system resolver (glibc getaddrinfo, through `ToSocketAddrs`) reads
-    // names such as `0x08080808` or `0x7f000001` as IPv4 addresses. So a name
-    // with no dot must begin with a letter, and no label may be `0x` and hex
-    // digits.
+    // The system resolver (glibc getaddrinfo) reads names such as
+    // `0x08080808` or `0x7f000001` as IPv4 addresses. So a name with no dot
+    // must begin with a letter, and no label may be `0x` and hex digits.
     if !text.contains('.') && !text.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
         return false;
     }

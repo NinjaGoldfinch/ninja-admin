@@ -71,6 +71,7 @@ pub struct Intervals(HashMap<String, u64>);
 impl Default for Intervals {
     fn default() -> Self {
         Intervals(HashMap::new())
+            .with(crate::board::SOURCE, github::INTERVAL)
             .with(github::SOURCE, github::INTERVAL)
             .with(contract::SOURCE, contract::INTERVAL)
             .with(hosts::SOURCE, hosts::INTERVAL)
@@ -110,6 +111,11 @@ impl Default for Limits {
 /// The topic of a row, or `None` when the row is not streamed. The names are
 /// fixed text, never taken from a key.
 pub fn topic(source: &str, key: &str) -> Option<&'static str> {
+    if source == crate::board::SOURCE {
+        return key
+            .starts_with(crate::board::KEY_PREFIX)
+            .then_some("deploys");
+    }
     if source == contract::SOURCE {
         return key.starts_with("service/").then_some("services");
     }

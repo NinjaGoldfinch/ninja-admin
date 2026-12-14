@@ -111,7 +111,7 @@ pub struct PullRequest {
 }
 
 /// One release.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub tag: String,
     pub name: Option<String>,
@@ -121,7 +121,7 @@ pub struct Release {
 
 /// One deployment. `sha` is a commit id of 40 or 64 hex characters; it is not
 /// checked, because the hub reads repositories of both git object formats.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deployment {
     pub id: u64,
     pub sha: String,
@@ -131,7 +131,7 @@ pub struct Deployment {
 }
 
 /// The state of a commit status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StatusState {
     Success,
@@ -143,7 +143,7 @@ pub enum StatusState {
 }
 
 /// One commit status.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitStatus {
     pub context: String,
     pub state: StatusState,
@@ -166,7 +166,7 @@ impl RefStatuses {
 
 /// The state of one deployment status. A value the hub does not know is
 /// [`Other`](Self::Other), never an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeploymentState {
     Success,
@@ -181,7 +181,7 @@ pub enum DeploymentState {
 }
 
 /// The newest status of one deployment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentStatus {
     pub state: DeploymentState,
     /// `log_url`, or `target_url` when there is none. It usually holds the
@@ -191,7 +191,7 @@ pub struct DeploymentStatus {
 }
 
 /// One Actions job, as far as a deploy needs it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
     pub name: String,
@@ -204,7 +204,7 @@ pub struct Job {
 }
 
 /// One deployment with what `ngf-deploy` reads to decide what is live.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentView {
     pub deployment: Deployment,
     pub status: Option<DeploymentStatus>,

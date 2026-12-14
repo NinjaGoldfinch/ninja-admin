@@ -1,4 +1,5 @@
 <script lang="ts">
+import Deploys from "./lib/Deploys.svelte";
 import { sectionFromHash } from "./lib/nav";
 import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
@@ -27,6 +28,8 @@ $effect(() => {
 <Shell current={section.id}>
 	{#if section.id === "repositories"}
 		<Repositories {stream} />
+	{:else if section.id === "deploys"}
+		<Deploys {stream} />
 	{:else if section.id === "services"}
 		<Services {stream} />
 	{:else}

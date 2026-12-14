@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod base64;
+pub mod board;
 pub mod build_info;
 pub mod collectors;
 pub mod config;
@@ -45,6 +46,7 @@ pub struct Hub {
     /// The handle the stream's pump listens to.
     pub db: Db,
     pub feed: stream::Feed,
+    board: Option<board::Deriver>,
     pump: Option<stream::Pump>,
     github: Option<RealCollector>,
     contract: Option<RealPoller>,
@@ -82,6 +84,9 @@ impl Hub {
     pub fn start_background(&mut self, stop: watch::Receiver<bool>) {
         if let Some(pump) = self.pump.take() {
             stream::spawn(pump);
+        }
+        if let Some(deriver) = self.board.take() {
+            tokio::spawn(board::run_loop(deriver, stream::SystemClock, stop.clone()));
         }
         if let Some(collector) = self.github.take() {
             tokio::spawn(github_collector::run_loop(
@@ -144,6 +149,7 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
         }
     };
     let now_ms = stream::Clock::now_ms(&stream::SystemClock);
+    let board = board::Deriver::started(db.clone(), config.services.clone(), now_ms)?;
     let contract = if entries.is_empty() {
         // No service: rows left from an earlier config go.
         if let Err(e) = db.prune_snapshots(contract_collector::SOURCE, &[]) {
@@ -184,10 +190,13 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
     };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     Ok(Hub {
-        public: routes::public_router(db.clone()).merge(stream::router(feed.clone())),
+        public: routes::public_router(db.clone())
+            .merge(stream::router(feed.clone()))
+            .merge(board::router(db.clone())),
         admin: routes::admin_router(db.clone(), secrets.tokens()),
         db,
         feed,
+        board: Some(board),
         pump: Some(pump),
         github,
         contract,

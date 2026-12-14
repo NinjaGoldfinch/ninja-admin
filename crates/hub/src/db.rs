@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
+use tokio::sync::watch;
 
 /// Never edit an entry that has shipped: only append. Version N is entry N-1.
 pub const MIGRATIONS: &[&str] = &[
@@ -68,7 +69,12 @@ pub fn migrate_with(conn: &mut Connection, migrations: &[&str]) -> Result<(), St
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     started_at: String,
+    /// A counter bumped after each real change to `snapshots`, for the stream.
+    changes: Arc<watch::Sender<u64>>,
 }
+
+/// The `meta` key that holds the last event id the stream handed out.
+pub const LAST_EVENT_ID_KEY: &str = "stream.last_event_id";
 
 impl Db {
     /// Opens the file (it creates the file, not its directory) and migrates.
@@ -89,11 +95,22 @@ impl Db {
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             started_at,
+            changes: Arc::new(watch::channel(0).0),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A receiver that wakes after each real change to `snapshots`: a body that
+    /// differs from the stored one, or a prune that deleted a row.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn bump(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn started_at(&self) -> &str {
@@ -117,30 +134,36 @@ impl Db {
         body: &str,
         fetched_at_ms: i64,
     ) -> Result<bool, String> {
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let before: Option<Option<String>> = tx
-            .query_row(
-                "SELECT body FROM snapshots WHERE source = ?1 AND key = ?2",
-                (source, key),
-                |r| r.get(0),
+        let changed = {
+            let mut conn = self.lock();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let before: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT body FROM snapshots WHERE source = ?1 AND key = ?2",
+                    (source, key),
+                    |r| r.get(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(e),
+                })
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO snapshots (source, key, body, fetched_at_ms, error, error_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, NULL) \
+                 ON CONFLICT (source, key) DO UPDATE SET body = excluded.body, \
+                 fetched_at_ms = excluded.fetched_at_ms, error = NULL, error_at_ms = NULL",
+                (source, key, body, fetched_at_ms),
             )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })
             .map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO snapshots (source, key, body, fetched_at_ms, error, error_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL) \
-             ON CONFLICT (source, key) DO UPDATE SET body = excluded.body, \
-             fetched_at_ms = excluded.fetched_at_ms, error = NULL, error_at_ms = NULL",
-            (source, key, body, fetched_at_ms),
-        )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(before.flatten().as_deref() != Some(body))
+            tx.commit().map_err(|e| e.to_string())?;
+            before.flatten().as_deref() != Some(body)
+        };
+        if changed {
+            self.bump();
+        }
+        Ok(changed)
     }
 
     /// Records a failed fetch. With no row it inserts one with the error and no
@@ -204,6 +227,59 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
+    /// Every row of every source, ordered by source then key.
+    pub fn all_snapshots(&self) -> Result<Vec<Snapshot>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source, key, body, fetched_at_ms, error, error_at_ms \
+                 FROM snapshots ORDER BY source, key",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], Self::snapshot_row)
+            .and_then(|rows| rows.collect())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reserves `n` stream event ids in one transaction and returns the first.
+    /// The counter lives in `meta`, so ids only grow, across restarts too.
+    pub fn take_event_ids(&self, n: u64) -> Result<u64, String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [LAST_EVENT_ID_KEY],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(|e| e.to_string())?;
+        let last = match stored {
+            None => 0,
+            Some(text) => text
+                .parse::<u64>()
+                .map_err(|_| format!("meta key {LAST_EVENT_ID_KEY} is not a number"))?,
+        };
+        let new_last = last
+            .checked_add(n)
+            .ok_or_else(|| format!("meta key {LAST_EVENT_ID_KEY} would overflow"))?;
+        let first = last
+            .checked_add(1)
+            .ok_or_else(|| format!("meta key {LAST_EVENT_ID_KEY} would overflow"))?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (LAST_EVENT_ID_KEY, new_last.to_string()),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(first)
+    }
+
     /// Deletes the rows of `source` whose key is not in `keep`. It returns how
     /// many it deleted.
     pub fn prune_snapshots(&self, source: &str, keep: &[String]) -> Result<usize, String> {
@@ -227,6 +303,10 @@ impl Db {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
+        drop(conn);
+        if gone > 0 {
+            self.bump();
+        }
         Ok(gone)
     }
 

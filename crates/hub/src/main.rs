@@ -141,12 +141,15 @@ async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener, String> {
 }
 
 async fn run(config: Config, secrets: Secrets) -> Result<(), String> {
-    let hub = hub::startup(&config, &secrets)?;
+    let mut hub = hub::startup(&config, &secrets)?;
+    hub.start_background();
+    let feed = hub.feed.clone();
     let public = bind(config.server.listen).await?;
     let admin = bind(config.server.admin_listen).await?;
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         shutdown_signal().await;
+        feed.close();
         let _ = tx.send(true);
     });
     let serve = |listener, router, mut rx: tokio::sync::watch::Receiver<bool>| async move {

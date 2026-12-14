@@ -427,6 +427,7 @@ name = "ninja-admin-hub"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-core",
  "include_dir",
  "ninja-admin-contract",
  "rusqlite",

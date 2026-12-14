@@ -224,12 +224,12 @@ routes describe a deploy. After: P0-07. Checked by: the gate.
 Read: `docs/ARCHITECTURE.md` (the hub's API). After: P1-01. Checked by: the
 gate.
 
-- [ ] `GET /api/stream` sends a full snapshot, then one event per change, each
+- [x] `GET /api/stream` sends a full snapshot, then one event per change, each
       with a topic and an id that only grows.
-- [ ] A client that reconnects with `Last-Event-ID` receives what it missed, or
+- [x] A client that reconnects with `Last-Event-ID` receives what it missed, or
       a fresh snapshot if that is too old.
-- [ ] A comment line is sent every 15 seconds.
-- [ ] A snapshot older than its source's interval times three is marked stale.
+- [x] A comment line is sent every 15 seconds.
+- [x] A snapshot older than its source's interval times three is marked stale.
 
 ## P1-03 The repositories screen
 

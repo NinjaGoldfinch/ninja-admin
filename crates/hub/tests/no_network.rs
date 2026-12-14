@@ -42,9 +42,7 @@ fn client_needles() -> Vec<&'static str> {
     ]
 }
 
-/// The one file that may name a client crate: the real HTTPS transport that a
-/// later task writes once the owner has agreed the crates. It does not exist
-/// yet.
+/// The one file that may name a client crate: the real HTTPS transport.
 const CLIENT_MODULE: &str = "crates/hub/src/sources/https.rs";
 
 /// Where the binary binds its own listeners.
@@ -126,7 +124,7 @@ fn no_rust_source_or_test_opens_a_connection() {
         "network use in the source:\n{}",
         found.join("\n")
     );
-    for must in [BINARY, "crates/contract/src/lib.rs"] {
+    for must in [BINARY, "crates/contract/src/lib.rs", CLIENT_MODULE] {
         assert!(seen.iter().any(|f| f == must), "{must} was not read");
     }
 }
@@ -142,6 +140,8 @@ const DENIED_CRATES: &[&str] = &[
     "surf",
     "hyper-tls",
     "hyper-rustls",
+    "aws-lc-rs",
+    "aws-lc-sys",
     "native-tls",
     "openssl",
     "openssl-sys",
@@ -169,11 +169,12 @@ fn denied_in(lock: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// The client or TLS crates the owner has agreed for the hub's real HTTPS
-/// transport. Empty until the owner chooses. The follow-up task that adds the
-/// transport fills this with the agreed names, and no other change to this
-/// file is needed for the crates to pass the rules below.
-const AGREED_CLIENT_CRATES: &[&str] = &[];
+/// The client and TLS crates the owner agreed on 2026-12-14 for the hub's real
+/// HTTPS transport: exactly the denied names that `Cargo.lock` holds because of
+/// `hyper-util`, `hyper-rustls` and `ring` (rustls with the `ring` provider and
+/// the compiled-in roots). `aws-lc-rs`, `aws-lc-sys`, `openssl` and `native-tls`
+/// are not agreed and stay denied.
+const AGREED_CLIENT_CRATES: &[&str] = &["hyper-rustls", "rustls", "tokio-rustls"];
 
 /// The only manifest that may name an agreed crate, and only under
 /// `[dependencies]`.
@@ -254,17 +255,57 @@ fn an_agreed_crate_is_named_only_in_the_hubs_dependencies() {
 }
 
 /// Manifest lines that give hyper or hyper-util a client feature.
-fn hyper_clients(manifest: &str) -> Vec<String> {
-    manifest
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("hyper") && l.contains("\"client"))
-        .map(str::to_string)
-        .collect()
+///
+/// One exception: `client-legacy` on `hyper-util`, under `[dependencies]` of
+/// [`CLIENT_MANIFEST`]. That is the hub's one HTTPS client. Any other client
+/// feature, or the same feature in another manifest or table, is reported. The
+/// table is tracked, and a `features` line in a `[..dependencies.hyper..]` table
+/// is read too.
+fn hyper_clients(path: &str, manifest: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut table = String::new();
+    for line in manifest.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            table = header.trim_end_matches(']').trim().to_string();
+            continue;
+        }
+        let in_hyper_table = table
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.starts_with("hyper"))
+            && table.contains("dependencies.");
+        let names_hyper =
+            line.starts_with("hyper") || (in_hyper_table && line.starts_with("features"));
+        if !names_hyper || !line.contains("\"client") {
+            continue;
+        }
+        let krate = if in_hyper_table {
+            table.rsplit('.').next().unwrap_or("")
+        } else {
+            line.split(['=', '.']).next().unwrap_or("").trim()
+        };
+        let plain_dependencies = if in_hyper_table {
+            table.strip_suffix(&format!(".{krate}")) == Some("dependencies")
+        } else {
+            table == "dependencies"
+        };
+        let mut features = line
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|f| f.starts_with("client"));
+        let only_legacy = features.all(|f| f == "client-legacy");
+        let allowed =
+            path == CLIENT_MANIFEST && plain_dependencies && krate == "hyper-util" && only_legacy;
+        if !allowed {
+            out.push(line.to_string());
+        }
+    }
+    out
 }
 
 #[test]
-fn no_manifest_enables_a_hyper_client() {
+fn no_manifest_enables_a_hyper_client_but_the_hubs_one() {
     let mut files = Vec::new();
     walk(
         &root(),
@@ -275,15 +316,17 @@ fn no_manifest_enables_a_hyper_client() {
         files.len() >= 3,
         "workspace and crate manifests were not found"
     );
+    let mut allowed = 0;
     for path in files {
         let text = fs::read_to_string(&path).expect("manifest");
-        let found = hyper_clients(&text);
-        assert!(
-            found.is_empty(),
-            "{} enables a hyper client: {found:?}",
-            path.display()
-        );
+        let rel = relative(&path);
+        let found = hyper_clients(&rel, &text);
+        assert!(found.is_empty(), "{rel} enables a hyper client: {found:?}");
+        if rel == CLIENT_MANIFEST {
+            allowed += text.matches("client-legacy").count();
+        }
     }
+    assert_eq!(allowed, 1, "the hub's manifest names client-legacy once");
 }
 
 #[test]
@@ -395,14 +438,90 @@ fn an_agreed_crate_is_misplaced_outside_the_hubs_dependencies() {
 
 #[test]
 fn flags_a_hyper_client_feature() {
-    assert_eq!(
-        hyper_clients("hyper-util = { version = \"0.1\", features = [\"client\"] }").len(),
-        1
+    let util =
+        |features: &str| format!("hyper-util = {{ version = \"0.1\", features = [{features}] }}");
+    let hub_deps = |line: &str| format!("[dependencies]\n{line}\n");
+    // Allowed: client-legacy on hyper-util in the hub's [dependencies].
+    let ok = hub_deps(&util("\"client-legacy\", \"http1\", \"tokio\""));
+    assert!(hyper_clients(CLIENT_MANIFEST, &ok).is_empty());
+    let ok_table = "[dependencies.hyper-util]\nversion = \"0.1\"\nfeatures = [\"client-legacy\"]\n";
+    assert!(hyper_clients(CLIENT_MANIFEST, ok_table).is_empty());
+    // Flagged: anywhere else.
+    for table in [
+        "dev-dependencies",
+        "build-dependencies",
+        "workspace.dependencies",
+        "target.'cfg(unix)'.dependencies",
+    ] {
+        let text = format!("[{table}]\n{}\n", util("\"client-legacy\""));
+        assert_eq!(hyper_clients(CLIENT_MANIFEST, &text).len(), 1, "{table}");
+        let text = format!("[{table}.hyper-util]\nfeatures = [\"client-legacy\"]\n");
+        assert_eq!(hyper_clients(CLIENT_MANIFEST, &text).len(), 1, "{table}");
+    }
+    for other in [
+        "Cargo.toml",
+        "crates/contract/Cargo.toml",
+        "crates/other/Cargo.toml",
+    ] {
+        assert_eq!(hyper_clients(other, &ok).len(), 1, "{other}");
+    }
+    // Flagged: any other client feature, or hyper itself, even in the hub.
+    for features in [
+        "\"client\"",
+        "\"client-legacy\", \"client\"",
+        "\"client-proxy\"",
+    ] {
+        assert_eq!(
+            hyper_clients(CLIENT_MANIFEST, &hub_deps(&util(features))).len(),
+            1,
+            "{features}"
+        );
+    }
+    let hyper = hub_deps("hyper = { version = \"1\", features = [\"http1\", \"client\"] }");
+    assert_eq!(hyper_clients(CLIENT_MANIFEST, &hyper).len(), 1);
+    let hyper = hub_deps("hyper = { version = \"1\", features = [\"client-legacy\"] }");
+    assert_eq!(hyper_clients(CLIENT_MANIFEST, &hyper).len(), 1);
+    let table = "[dependencies.hyper]\nfeatures = [\"client\"]\n";
+    assert_eq!(hyper_clients(CLIENT_MANIFEST, table).len(), 1);
+    // Not a client feature.
+    assert!(
+        hyper_clients(
+            CLIENT_MANIFEST,
+            &hub_deps("hyper = { version = \"1\", features = [\"server\"] }")
+        )
+        .is_empty()
     );
-    assert_eq!(
-        hyper_clients("hyper = { version = \"1\", features = [\"http1\", \"client\"] }").len(),
-        1
+    assert!(
+        hyper_clients(
+            CLIENT_MANIFEST,
+            &hub_deps("axum = { features = [\"client\"] }")
+        )
+        .is_empty()
     );
-    assert!(hyper_clients("hyper = { version = \"1\", features = [\"server\"] }").is_empty());
-    assert!(hyper_clients("axum = { features = [\"client\"] }").is_empty());
+}
+
+#[test]
+fn aws_lc_and_native_tls_stay_denied_even_with_the_agreed_crates() {
+    let lock = "[[package]]\nname = \"rustls\"\n[[package]]\nname = \"aws-lc-rs\"\n[[package]]\nname = \"openssl\"\n[[package]]\nname = \"native-tls\"\n";
+    assert_eq!(
+        unagreed_in(lock, AGREED_CLIENT_CRATES),
+        vec!["aws-lc-rs", "native-tls", "openssl"]
+    );
+}
+
+#[test]
+fn the_client_module_is_read_and_still_may_not_connect() {
+    let mut files = Vec::new();
+    walk(
+        &root().join("crates"),
+        &|p| p.extension().is_some_and(|e| e == "rs"),
+        &mut files,
+    );
+    let module = files
+        .iter()
+        .find(|p| relative(p) == CLIENT_MODULE)
+        .expect("the client module was not read");
+    let text = fs::read_to_string(module).expect("client module");
+    assert!(violations(CLIENT_MODULE, &text).is_empty());
+    assert!(text.contains(concat!("hyper_util", "::client")));
 }

@@ -5,13 +5,30 @@ use std::fmt;
 
 use contract::server::{Scope, TokenError, Tokens};
 
+use crate::sources::github_app::{AppKey, GitHubApp};
+
 /// The lowercase hex SHA-256 of the hub's own `read` token.
 pub const READ_TOKEN_VAR: &str = "NINJA_ADMIN_HUB_READ_TOKEN_SHA256";
+
+/// The GitHub App's client ID.
+pub const GITHUB_CLIENT_ID_VAR: &str = "NINJA_ADMIN_HUB_GITHUB_CLIENT_ID";
+/// The installation's ID, in digits.
+pub const GITHUB_INSTALLATION_ID_VAR: &str = "NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID";
+/// The App's PEM file as one base64 line (a systemd environment file holds
+/// single lines).
+pub const GITHUB_APP_KEY_VAR: &str = "NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64";
+
+const GITHUB_VARS: [&str; 3] = [
+    GITHUB_CLIENT_ID_VAR,
+    GITHUB_INSTALLATION_ID_VAR,
+    GITHUB_APP_KEY_VAR,
+];
 
 /// Holds the digest as `Tokens` and keeps no raw string.
 pub struct Secrets {
     tokens: Tokens,
     read_token_set: bool,
+    github_app: Option<GitHubApp>,
 }
 
 #[derive(Debug)]
@@ -25,6 +42,14 @@ pub enum SecretsReason {
     /// The value is not valid Unicode.
     NotUnicode,
     Token(TokenError),
+    /// One of the three GitHub App variables is set and this one is not.
+    Missing,
+    /// Not 1 to 100 characters of letters, digits, `.`, `_` and `-`.
+    BadClientId,
+    /// Not ASCII digits that make a number above zero.
+    NotDigits,
+    /// Not a base64 line holding a usable RSA key in a PEM file.
+    BadKey,
 }
 
 impl fmt::Display for SecretsReason {
@@ -32,6 +57,12 @@ impl fmt::Display for SecretsReason {
         match self {
             SecretsReason::NotUnicode => f.write_str("the value is not valid Unicode"),
             SecretsReason::Token(e) => e.fmt(f),
+            SecretsReason::Missing => {
+                f.write_str("is not set, but the other GitHub App variables are")
+            }
+            SecretsReason::BadClientId => f.write_str("is not a valid client ID"),
+            SecretsReason::NotDigits => f.write_str("is not a number above zero in digits"),
+            SecretsReason::BadKey => f.write_str("is not a base64 line of a usable RSA key"),
         }
     }
 }
@@ -47,11 +78,8 @@ impl std::error::Error for SecretsError {}
 impl Secrets {
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Secrets, SecretsError> {
         let value = lookup(READ_TOKEN_VAR).filter(|v| !v.trim().is_empty());
-        match value {
-            None => Ok(Secrets {
-                tokens: Tokens::new(),
-                read_token_set: false,
-            }),
+        let (tokens, read_token_set) = match value {
+            None => (Tokens::new(), false),
             Some(v) => {
                 let tokens = Tokens::new()
                     .with_sha256_hex(v.trim(), Scope::Read)
@@ -59,26 +87,39 @@ impl Secrets {
                         variable: READ_TOKEN_VAR,
                         reason: SecretsReason::Token(reason),
                     })?;
-                Ok(Secrets {
-                    tokens,
-                    read_token_set: true,
-                })
+                (tokens, true)
             }
-        }
+        };
+        Ok(Secrets {
+            tokens,
+            read_token_set,
+            github_app: github_app(&lookup)?,
+        })
     }
 
     pub fn from_env() -> Result<Secrets, SecretsError> {
-        if std::env::var_os(READ_TOKEN_VAR).is_some_and(|v| v.to_str().is_none()) {
-            return Err(SecretsError {
-                variable: READ_TOKEN_VAR,
-                reason: SecretsReason::NotUnicode,
-            });
+        for variable in [READ_TOKEN_VAR].into_iter().chain(GITHUB_VARS) {
+            if std::env::var_os(variable).is_some_and(|v| v.to_str().is_none()) {
+                return Err(SecretsError {
+                    variable,
+                    reason: SecretsReason::NotUnicode,
+                });
+            }
         }
         Secrets::from_lookup(|k| std::env::var(k).ok())
     }
 
     pub fn read_token_set(&self) -> bool {
         self.read_token_set
+    }
+
+    /// Whether the three GitHub App variables are set.
+    pub fn github_app_set(&self) -> bool {
+        self.github_app.is_some()
+    }
+
+    pub fn github_app(&self) -> Option<&GitHubApp> {
+        self.github_app.as_ref()
     }
 
     pub fn tokens(&self) -> Tokens {
@@ -93,8 +134,57 @@ impl fmt::Debug for Secrets {
         } else {
             "<unset>"
         };
+        let app = if self.github_app.is_some() {
+            "<set>"
+        } else {
+            "<unset>"
+        };
         f.debug_struct("Secrets")
             .field(READ_TOKEN_VAR, &format_args!("{state}"))
+            .field("github_app", &format_args!("{app}"))
             .finish()
     }
+}
+
+/// The GitHub App from its three variables. All unset (or blank) is `None`.
+/// Some but not all is an error that names the first one missing. No error
+/// holds a value.
+fn github_app(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<GitHubApp>, SecretsError> {
+    let values: Vec<Option<String>> = GITHUB_VARS
+        .iter()
+        .map(|v| lookup(v).filter(|x| !x.trim().is_empty()))
+        .collect();
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let err = |variable, reason| SecretsError { variable, reason };
+    if let Some(i) = values.iter().position(Option::is_none) {
+        return Err(err(GITHUB_VARS[i], SecretsReason::Missing));
+    }
+    let [Some(client_id), Some(installation), Some(key)] = <[Option<String>; 3]>::try_from(values)
+        .map_err(|_| err(GITHUB_CLIENT_ID_VAR, SecretsReason::Missing))?
+    else {
+        return Err(err(GITHUB_CLIENT_ID_VAR, SecretsReason::Missing));
+    };
+    let client_id = client_id.trim().to_string();
+    let id_ok = (1..=100).contains(&client_id.len())
+        && client_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !id_ok {
+        return Err(err(GITHUB_CLIENT_ID_VAR, SecretsReason::BadClientId));
+    }
+    let installation = installation.trim();
+    let installation_id = (installation.chars().all(|c| c.is_ascii_digit()))
+        .then(|| installation.parse::<u64>().ok())
+        .flatten()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| err(GITHUB_INSTALLATION_ID_VAR, SecretsReason::NotDigits))?;
+    let key =
+        AppKey::from_pem_b64(&key).map_err(|_| err(GITHUB_APP_KEY_VAR, SecretsReason::BadKey))?;
+    Ok(Some(GitHubApp {
+        client_id,
+        installation_id,
+        key,
+    }))
 }

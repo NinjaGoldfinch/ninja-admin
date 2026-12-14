@@ -57,7 +57,7 @@ const toneClass: Record<DeployRow["marksTone"], string> = {
 							<td class="px-3 py-2 {toneClass[r.smokeTone]}">{r.smoke}</td>
 							<td class="px-3 py-2">{r.production}</td>
 							<td class="px-3 py-2">
-								{#each r.inProgress as run (run)}
+								{#each r.inProgress as run, i (i)}
 									<div>{run}</div>
 								{:else}
 									—

@@ -115,6 +115,8 @@ describe("deployRows", () => {
 					{ environment: "staging", version: null, state: "queued" },
 					{ environment: "prod", version: "v1", state: "waiting" },
 					{ environment: "prod", version: "v2", state: "mystery" },
+					{ environment: "prod", version: "v4", state: "constructor" },
+					{ environment: "prod", version: "v5", state: "toString" },
 					{ version: "v3", state: "queued" },
 					"junk",
 				],

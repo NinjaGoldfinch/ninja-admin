@@ -195,6 +195,17 @@ test("a name with markup shows as literal text", async () => {
 	expect(document.querySelector("tbody b")).toBeNull();
 });
 
+test("two identical runs on one row both render", async () => {
+	const src = await setup();
+	const run = { environment: "prod", version: "v1.0.0", state: "in_progress" };
+	src.emit("deploys", bitem("twin", body("twin", { in_progress: [run, run] })));
+	await expect.poll(() => names()).toContain("twin");
+	const row = [...document.querySelectorAll("tbody tr")].find(
+		(r) => cells(r)[0] === "twin",
+	);
+	expect(row?.querySelectorAll("td")[5].querySelectorAll("div").length).toBe(2);
+});
+
 test("the screen has no button, input or form", async () => {
 	await setup();
 	expect(document.querySelector("button, input, form, select")).toBeNull();

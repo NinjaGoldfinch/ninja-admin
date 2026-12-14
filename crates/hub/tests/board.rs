@@ -875,3 +875,20 @@ async fn startup_stores_the_rows_before_the_first_snapshot() {
     let (status, _, _) = get(&hub.admin, "/api/deploys").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_database_failure_answers_503_with_fixed_text() {
+    let dir = common::test_dir("board_503");
+    let path = dir.join("hub.sqlite3");
+    let db = Db::open(&path).unwrap();
+    let router = board::router(db);
+    // Break the table from a second connection.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE snapshots;")
+        .unwrap();
+    let (status, headers, text) = get(&router, "/api/deploys").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(text, "the board is not available");
+    assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+}

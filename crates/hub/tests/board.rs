@@ -46,12 +46,14 @@ fn services(text: &str) -> Vec<Service> {
 const SVC: &str = "\n[[service]]\nname = \"svc\"\nrepo = \"O/svc\"\nadmin_url = \"http://svc:9000/admin/v1\"\ndeploy = { workflow = \"deploy.yml\", environments = [\"staging\", \"prod\"] }\n";
 const OTHER: &str = "\n[[service]]\nname = \"alpha\"\nrepo = \"O/alpha\"\n";
 
-/// A fresh database. Tests share a process and call this many times, so each
-/// call gets its own directory.
+/// A fresh database. A test may call this many times, and the runner may use
+/// one process per test (nextest) or one for all, so the directory name holds
+/// both the process id and a counter.
 fn db(name: &str) -> Db {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::SeqCst);
-    Db::open(&common::test_dir(&format!("{name}_{n}")).join("hub.sqlite3")).unwrap()
+    Db::open(&common::test_dir(&format!("{name}_{}_{n}", std::process::id())).join("hub.sqlite3"))
+        .unwrap()
 }
 
 fn put(db: &Db, source: &str, key: &str, body: &Value, at: u64) -> bool {

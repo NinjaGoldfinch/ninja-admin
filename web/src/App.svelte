@@ -1,7 +1,12 @@
 <script lang="ts">
 import { sectionFromHash } from "./lib/nav";
+import Repositories from "./lib/Repositories.svelte";
 import Shell from "./lib/Shell.svelte";
+import { connectStream } from "./lib/stream";
 import { pageTitle } from "./lib/title";
+
+const stream = connectStream();
+$effect(() => () => stream.close());
 
 let section = $state(sectionFromHash(window.location.hash));
 
@@ -18,4 +23,10 @@ $effect(() => {
 });
 </script>
 
-<Shell current={section.id} />
+<Shell current={section.id}>
+	{#if section.id === "repositories"}
+		<Repositories {stream} />
+	{:else}
+		<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
+	{/if}
+</Shell>

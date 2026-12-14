@@ -1,7 +1,9 @@
 <script lang="ts">
+import type { Snippet } from "svelte";
 import { SECTIONS, type SectionId } from "./nav";
 
-let { current }: { current: SectionId } = $props();
+let { current, children }: { current: SectionId; children?: Snippet } =
+	$props();
 const section = $derived(SECTIONS.find((s) => s.id === current) ?? SECTIONS[0]);
 </script>
 
@@ -24,6 +26,10 @@ const section = $derived(SECTIONS.find((s) => s.id === current) ?? SECTIONS[0]);
 	</nav>
 	<main class="px-6 py-6">
 		<h1 class="text-32 font-medium">{section.label}</h1>
-		<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
+		{#if children}
+			{@render children()}
+		{:else}
+			<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
+		{/if}
 	</main>
 </div>

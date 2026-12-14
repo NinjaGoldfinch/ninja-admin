@@ -1,0 +1,51 @@
+# Fixtures
+
+Recorded answers from the outside systems. The fakes in
+`crates/hub/src/sources/fake.rs` read them, so the tests need no network.
+
+## Layout
+
+A file's path mirrors the request it answers.
+
+| Directory | System | Path to request |
+| --- | --- | --- |
+| `contract/` | a service's admin API | `manifest.json`, `status.json`, `metrics.json` and the other contract bodies |
+| `github/` | GitHub REST | `installation/repositories.json`; `repos/<owner>/<repo>/commits/<ref>/check-runs.json`, `.../commits/<ref>/status.json`, `.../pulls.json`, `.../releases/latest.json`, `.../deployments/<environment>.json` |
+| `ingest/` | `ninja-ingest` | `hosts.json`; `hosts/<host>/stats.json`, `hosts/<host>/alerts.json` |
+| `cloudflare/` | GraphQL Analytics | `analytics_request.json` (the request) and `analytics.json` (the answer) |
+
+A missing file answers as a 404 would, except `releases/latest.json` (no
+release) and a host's `alerts.json` (no events). Each list file holds one page.
+A commit id is 64 lowercase hex characters here, because this repository uses
+SHA-256 git objects. The hub also reads repositories with 40 character ids, so
+no code may require one length.
+
+## Which are hand-written
+
+Every file under `github/`, `ingest/` and `cloudflare/` is hand-written. None
+was recorded from a real system.
+
+- `github/` follows GitHub's REST documentation, trimmed to the fields the hub
+  reads.
+- `ingest/` follows `ingest/src/api.rs` and `src/sample.rs` in
+  `NinjaGoldfinch/ninja-monitor`. The host metric fields (`cpu`, `mem`,
+  `disks`) are a guess until a real answer is recorded.
+- `cloudflare/` follows the GraphQL Analytics documentation. It uses the
+  placeholders `<ACCOUNT_ID>` and `<ZONE_ID>`.
+- `contract/` is written to `docs/CONTRACT.md`.
+
+## Recording a real fixture
+
+1. Make the request yourself, with the token taken from your environment and
+   never typed into a file or a shell history. Save the body.
+2. Trim it to the fields the hub reads.
+3. Replace every token, account id, zone id, email address and private or
+   tailnet address with a placeholder such as `<ACCOUNT_ID>`, `<ZONE_ID>` or
+   `<HOST>`. Private ranges are 10/8, 172.16/12, 192.168/16 and 100.64/10;
+   tailnet names are the ones under the tailnet's own domain.
+4. Check that the path mirrors the request, then run the tests.
+
+A committed fixture holds none of these: no token (including a `Bearer <TOKEN>`
+header), no account id, no zone id, no email address, no private or tailnet
+address. The `fixtures_scan` test in `crates/hub/tests` reads every file here,
+this one too, and fails on any of them.

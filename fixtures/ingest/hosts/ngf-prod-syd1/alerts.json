@@ -1,0 +1,26 @@
+{
+  "events": [
+    {
+      "timestamp": 1765699000000,
+      "rule": "disk-high",
+      "scope": "host",
+      "metric": "disk_used_percent",
+      "kind": "resolved",
+      "value": 78.0,
+      "op": ">",
+      "threshold": 85.0,
+      "held_secs": 0
+    },
+    {
+      "timestamp": 1765690000000,
+      "rule": "disk-high",
+      "scope": "host",
+      "metric": "disk_used_percent",
+      "kind": "firing",
+      "value": 91.5,
+      "op": ">",
+      "threshold": 85.0,
+      "held_secs": 300
+    }
+  ]
+}

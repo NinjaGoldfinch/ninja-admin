@@ -1,0 +1,57 @@
+{
+  "data": {
+    "viewer": {
+      "accounts": [
+        {
+          "r2StorageAdaptiveGroups": [
+            {
+              "dimensions": {
+                "bucketName": "example-bucket"
+              },
+              "max": {
+                "objectCount": 1200,
+                "payloadSize": 5368709120
+              }
+            }
+          ],
+          "r2OperationsAdaptiveGroups": [
+            {
+              "dimensions": {
+                "bucketName": "example-bucket",
+                "actionType": "GetObject"
+              },
+              "sum": {
+                "requests": 4500
+              }
+            },
+            {
+              "dimensions": {
+                "bucketName": "example-bucket",
+                "actionType": "PutObject"
+              },
+              "sum": {
+                "requests": 300
+              }
+            }
+          ]
+        }
+      ],
+      "zones": [
+        {
+          "httpRequests1hGroups": [
+            {
+              "dimensions": {
+                "datetime": "2026-12-13T00:00:00Z"
+              },
+              "sum": {
+                "requests": 820,
+                "bytes": 10485760
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "errors": null
+}

@@ -1,0 +1,605 @@
+//! The traits for the outside systems and their fakes (P0-07).
+//!
+//! The fakes are reached through the traits only, with generic helpers.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use hub::sources::SourceError;
+use hub::sources::cloudflare::{Cloudflare, GraphqlRequest, parse_graphql_answer};
+use hub::sources::fake::{
+    Failure, FakeCloudflare, FakeContractService, FakeGitHub, FakeIngest, fixtures_dir,
+};
+use hub::sources::github::{
+    CheckRun, CiState, GitHub, StatusState, Visibility, ci_state, parse_check_runs,
+    parse_deployments, parse_pulls, parse_ref_statuses, parse_release, parse_repositories,
+    rate_limit,
+};
+use hub::sources::ingest::{
+    AlertKind, HostStatus, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
+};
+use hub::sources::service::{ContractService, parse_manifest, parse_metrics, parse_status};
+
+const RIOT: &str = "NinjaGoldfinch/riot-proxy";
+const ARCHIVED: &str = "NinjaGoldfinch/example-archived";
+
+fn sha64(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn sha40(c: char) -> String {
+    c.to_string().repeat(40)
+}
+
+// ---- answers from fixtures, through the traits ----
+
+async fn read_all_github<G: GitHub>(g: &G) {
+    let repos = g.repos().await.unwrap();
+    assert_eq!(repos.len(), 3);
+    let by = |n: &str| repos.iter().find(|r| r.name == n).unwrap();
+    assert_eq!(by("riot-proxy").visibility, Visibility::Public);
+    assert_eq!(by("example-private").visibility, Visibility::Private);
+    assert!(by("example-archived").archived);
+    assert!(!by("riot-proxy").archived);
+    assert_eq!(by("riot-proxy").default_branch, "main");
+    assert_eq!(
+        by("riot-proxy").pushed_at.as_deref(),
+        Some("2026-12-10T08:30:00Z")
+    );
+
+    assert_eq!(g.ci_state(RIOT, "main").await.unwrap(), CiState::Passing);
+    assert_eq!(g.ci_state(ARCHIVED, "main").await.unwrap(), CiState::None);
+
+    let pulls = g.open_pulls(RIOT).await.unwrap();
+    assert_eq!(pulls.len(), 2);
+    assert!(pulls.iter().any(|p| p.draft));
+    assert_eq!(pulls[0].author, "example-user");
+
+    let release = g.latest_release(RIOT).await.unwrap().unwrap();
+    assert_eq!(release.tag, "v2.13.0");
+    assert!(!release.prerelease);
+    assert_eq!(g.latest_release(ARCHIVED).await.unwrap(), None);
+
+    let staging = g.deployments(RIOT, "staging").await.unwrap();
+    assert_eq!(staging.len(), 2);
+    assert!(staging.iter().all(|d| d.environment == "staging"));
+    let prod = g.deployments(RIOT, "prod").await.unwrap();
+    assert_eq!(prod.len(), 1);
+    assert_eq!(prod[0].git_ref, "v2.12.0");
+    assert_eq!(prod[0].sha.len(), 64);
+
+    let new = g.ref_statuses(RIOT, "v2.13.0").await.unwrap();
+    assert_eq!(
+        new.get("staging/smoke").unwrap().state,
+        StatusState::Success
+    );
+    assert!(new.get("prod/deployed").is_none());
+    let old = g.ref_statuses(RIOT, "v2.12.0").await.unwrap();
+    assert_eq!(
+        old.get("prod/deployed").unwrap().state,
+        StatusState::Success
+    );
+    assert_eq!(old.sha, prod[0].sha);
+
+    assert!(matches!(
+        g.ci_state(RIOT, "nope").await,
+        Err(SourceError::Refused(_))
+    ));
+}
+
+async fn read_all_service<S: ContractService>(s: &S) {
+    let url = "http://<HOST>:9000";
+    let manifest = s.manifest(url).await.unwrap();
+    let status = s.status(url).await.unwrap();
+    let metrics = s.metrics(url).await.unwrap();
+    let dir = fixtures_dir().join("contract");
+    let read = |f: &str| fs::read(dir.join(f)).unwrap();
+    assert_eq!(manifest, parse_manifest(&read("manifest.json")).unwrap());
+    assert_eq!(status, parse_status(&read("status.json")).unwrap());
+    assert_eq!(metrics, parse_metrics(&read("metrics.json")).unwrap());
+}
+
+async fn read_all_ingest<I: Ingest>(i: &I) {
+    let hosts = i.hosts().await.unwrap();
+    let status = |n: &str| hosts.iter().find(|h| h.name == n).unwrap().status;
+    assert_eq!(status("ngf-prod-syd1"), HostStatus::Reporting);
+    assert_eq!(status("ngf-staging-syd1"), HostStatus::Silent);
+    assert_eq!(status("ngf-spare-syd1"), HostStatus::Unknown);
+    let silent = hosts.iter().find(|h| h.name == "ngf-staging-syd1").unwrap();
+    assert!(silent.silent_since_ms.is_some());
+
+    let prod = i.host_stats("ngf-prod-syd1").await.unwrap();
+    assert_eq!(prod.cores, Some(4));
+    assert_eq!(prod.cpu_percent, Some(12.5));
+    let mem = prod.memory.unwrap();
+    assert_eq!(mem.total, mem.used + mem.available);
+    assert_eq!(prod.disks[0].mount, "/");
+    assert_eq!(prod.services.len(), 2);
+    assert!(prod.services[0].running);
+    assert_eq!(prod.services[0].mem_current_bytes, Some(104_857_600));
+    assert_eq!(prod.services[1].cpu_percent, None);
+    let staging = i.host_stats("ngf-staging-syd1").await.unwrap();
+    assert!(!staging.services[0].running);
+    assert!(matches!(
+        i.host_stats("nope").await,
+        Err(SourceError::Refused(_))
+    ));
+
+    let alerts = i.host_alerts("ngf-prod-syd1").await.unwrap();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[0].kind, AlertKind::Resolved);
+    assert_eq!(alerts[1].kind, AlertKind::Firing);
+    assert_eq!(alerts[1].value, Some(91.5));
+    assert_eq!(alerts[1].held_secs, 300);
+    assert!(i.host_alerts("ngf-staging-syd1").await.unwrap().is_empty());
+}
+
+fn analytics_request() -> GraphqlRequest {
+    let path = fixtures_dir().join("cloudflare/analytics_request.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+async fn read_all_cloudflare<C: Cloudflare>(c: &C) {
+    let request = analytics_request();
+    for dataset in [
+        "r2StorageAdaptiveGroups",
+        "r2OperationsAdaptiveGroups",
+        "httpRequests1hGroups",
+    ] {
+        assert!(request.query.contains(dataset), "{dataset}");
+    }
+    let answer = c.analytics(&request).await.unwrap();
+    assert_eq!(answer.rows("r2StorageAdaptiveGroups").len(), 1);
+    assert_eq!(answer.rows("r2OperationsAdaptiveGroups").len(), 2);
+    assert_eq!(answer.rows("httpRequests1hGroups").len(), 1);
+    assert!(answer.rows("nothing").is_empty());
+}
+
+#[tokio::test]
+async fn github_fake_answers_from_its_fixtures() {
+    read_all_github(&FakeGitHub::from_fixtures()).await;
+}
+
+#[tokio::test]
+async fn contract_fake_answers_what_fixtures_contract_holds() {
+    read_all_service(&FakeContractService::from_fixtures()).await;
+}
+
+#[tokio::test]
+async fn ingest_fake_answers_from_its_fixtures() {
+    read_all_ingest(&FakeIngest::from_fixtures()).await;
+}
+
+#[tokio::test]
+async fn cloudflare_fake_answers_one_request_carrying_three_datasets() {
+    let fake = FakeCloudflare::from_fixtures();
+    read_all_cloudflare(&fake).await;
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "one request carried all the datasets");
+    assert_eq!(requests[0], analytics_request());
+    assert_eq!(requests[0].variables["accountTag"], "<ACCOUNT_ID>");
+}
+
+#[tokio::test]
+async fn a_fake_over_another_directory_reads_that_directory() {
+    let empty = FakeGitHub::with_dir(std::env::temp_dir().join("no-such-fixtures-dir"));
+    assert!(matches!(empty.repos().await, Err(SourceError::Refused(_))));
+    assert_eq!(empty.latest_release(RIOT).await.unwrap(), None);
+    assert!(matches!(
+        FakeGitHub::from_fixtures().open_pulls("../etc").await,
+        Err(SourceError::Refused(_))
+    ));
+}
+
+// ---- failures ----
+
+const FAILURES: [Failure; 4] = [
+    Failure::Unavailable,
+    Failure::RateLimited(Some(Duration::from_secs(60))),
+    Failure::RateLimited(None),
+    Failure::Malformed,
+];
+
+fn expect(failure: Failure, err: SourceError) {
+    match (failure, err) {
+        (Failure::Unavailable, SourceError::Unavailable(_)) => {}
+        (Failure::RateLimited(want), SourceError::RateLimited { retry_after }) => {
+            assert_eq!(want, retry_after);
+        }
+        (Failure::Malformed, SourceError::Malformed(_)) => {}
+        (f, e) => panic!("{f:?} gave {e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_github_fake_fails_in_each_way_and_recovers() {
+    let g = FakeGitHub::from_fixtures();
+    let before = g.repos().await.unwrap();
+    for f in FAILURES {
+        g.set_failure(Some(f));
+        expect(f, g.repos().await.unwrap_err());
+        expect(f, g.ci_state(RIOT, "main").await.unwrap_err());
+        expect(f, g.open_pulls(RIOT).await.unwrap_err());
+        expect(f, g.deployments(RIOT, "prod").await.unwrap_err());
+        expect(f, g.ref_statuses(RIOT, "v2.12.0").await.unwrap_err());
+        // The failure stays until it is cleared.
+        expect(f, g.repos().await.unwrap_err());
+        if f == Failure::Malformed {
+            expect(f, g.latest_release(RIOT).await.unwrap_err());
+        }
+        g.set_failure(None);
+        assert_eq!(g.repos().await.unwrap(), before);
+    }
+    read_all_github(&g).await;
+}
+
+#[tokio::test]
+async fn the_contract_fake_fails_in_each_way_and_recovers() {
+    let s = FakeContractService::from_fixtures();
+    for f in FAILURES {
+        s.set_failure(Some(f));
+        expect(f, s.manifest("u").await.unwrap_err());
+        expect(f, s.status("u").await.unwrap_err());
+        expect(f, s.metrics("u").await.unwrap_err());
+        s.set_failure(None);
+        read_all_service(&s).await;
+    }
+}
+
+#[tokio::test]
+async fn the_ingest_fake_fails_in_each_way_and_recovers() {
+    let i = FakeIngest::from_fixtures();
+    for f in FAILURES {
+        i.set_failure(Some(f));
+        expect(f, i.hosts().await.unwrap_err());
+        expect(f, i.host_stats("ngf-prod-syd1").await.unwrap_err());
+        expect(f, i.host_alerts("ngf-prod-syd1").await.unwrap_err());
+        i.set_failure(None);
+        read_all_ingest(&i).await;
+    }
+}
+
+#[tokio::test]
+async fn the_cloudflare_fake_fails_in_each_way_and_recovers() {
+    let c = FakeCloudflare::from_fixtures();
+    let request = analytics_request();
+    for f in FAILURES {
+        c.set_failure(Some(f));
+        expect(f, c.analytics(&request).await.unwrap_err());
+        c.set_failure(None);
+        assert!(c.analytics(&request).await.is_ok());
+    }
+    assert_eq!(c.requests().len(), FAILURES.len() * 2);
+}
+
+// ---- parse functions ----
+
+const SECRET: &str = "SECRET-VALUE-1234";
+
+fn planted(shape: &str) -> Vec<u8> {
+    // Valid JSON of the wrong type for every parse function, with a value that
+    // an echoing error message would repeat.
+    format!("{{\"{shape}\": \"{SECRET}\", \"x\": \"{SECRET}\"").into_bytes()
+}
+
+fn wrong_type() -> Vec<u8> {
+    format!("\"{SECRET}\"").into_bytes()
+}
+
+#[test]
+fn every_parse_function_maps_a_broken_body_to_malformed_without_echoing_it() {
+    let results: Vec<Result<(), SourceError>> = vec![
+        parse_repositories(&planted("repositories")).map(drop),
+        parse_check_runs(&planted("check_runs")).map(drop),
+        parse_pulls(&planted("a")).map(drop),
+        parse_release(&planted("tag_name")).map(drop),
+        parse_deployments(&planted("a")).map(drop),
+        parse_ref_statuses(&planted("sha")).map(drop),
+        parse_manifest(&planted("a")).map(drop),
+        parse_status(&planted("a")).map(drop),
+        parse_metrics(&planted("a")).map(drop),
+        parse_hosts(&planted("hosts")).map(drop),
+        parse_host_stats(&planted("host")).map(drop),
+        parse_host_alerts(&planted("events")).map(drop),
+        parse_graphql_answer(&planted("data")).map(drop),
+        parse_repositories(&wrong_type()).map(drop),
+        parse_pulls(&wrong_type()).map(drop),
+        parse_release(&wrong_type()).map(drop),
+        parse_hosts(&wrong_type()).map(drop),
+        parse_host_stats(&wrong_type()).map(drop),
+        parse_manifest(&wrong_type()).map(drop),
+        parse_graphql_answer(&wrong_type()).map(drop),
+        parse_graphql_answer(b"").map(drop),
+    ];
+    for r in results {
+        let err = r.unwrap_err();
+        assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(!text.contains("tag_name"), "{text}");
+    }
+}
+
+#[test]
+fn a_missing_field_is_malformed_and_names_no_value() {
+    let err = parse_pulls(format!("[{{\"number\": \"{SECRET}\"}}]").as_bytes()).unwrap_err();
+    assert!(matches!(&err, SourceError::Malformed(m) if !m.contains(SECRET)));
+}
+
+#[test]
+fn unknown_values_from_github_do_not_make_the_answer_malformed() {
+    let repos = br#"{"repositories":[{"full_name":"o/a","name":"a","visibility":"hidden","default_branch":"main"},
+        {"full_name":"o/b","name":"b","private":true,"default_branch":"main"}]}"#;
+    let repos = parse_repositories(repos).unwrap();
+    assert_eq!(repos[0].visibility, Visibility::Other);
+    assert_eq!(repos[1].visibility, Visibility::Private);
+    assert_eq!(repos[0].pushed_at, None);
+
+    let body = format!(
+        r#"{{"sha":"{}","statuses":[{{"context":"a","state":"flaky"}},{{"context":"b","state":"pending"}}]}}"#,
+        sha40('a')
+    );
+    let s = parse_ref_statuses(body.as_bytes()).unwrap();
+    assert_eq!(s.get("a").unwrap().state, StatusState::Other);
+    assert_eq!(s.get("b").unwrap().state, StatusState::Pending);
+}
+
+#[test]
+fn commit_ids_of_40_and_64_characters_both_parse() {
+    for sha in [sha40('b'), sha64('c')] {
+        let dep = format!(
+            r#"[{{"id":1,"sha":"{sha}","ref":"main","environment":"prod","created_at":"2026-12-01T00:00:00Z"}}]"#
+        );
+        assert_eq!(parse_deployments(dep.as_bytes()).unwrap()[0].sha, sha);
+        let st = format!(r#"{{"sha":"{sha}","statuses":[]}}"#);
+        assert_eq!(parse_ref_statuses(st.as_bytes()).unwrap().sha, sha);
+    }
+}
+
+fn run(status: &str, conclusion: Option<&str>) -> CheckRun {
+    CheckRun {
+        name: "c".into(),
+        status: status.into(),
+        conclusion: conclusion.map(str::to_string),
+    }
+}
+
+#[test]
+fn ci_state_folds_runs() {
+    let done = |c| run("completed", Some(c));
+    assert_eq!(ci_state(&[]), CiState::None);
+    assert_eq!(ci_state(&[done("success")]), CiState::Passing);
+    assert_eq!(
+        ci_state(&[done("success"), done("neutral"), done("skipped")]),
+        CiState::Passing
+    );
+    for bad in [
+        "failure",
+        "timed_out",
+        "cancelled",
+        "action_required",
+        "startup_failure",
+        "stale",
+        "something_new",
+    ] {
+        assert_eq!(
+            ci_state(&[done("success"), done(bad)]),
+            CiState::Failing,
+            "{bad}"
+        );
+    }
+    assert_eq!(ci_state(&[run("completed", None)]), CiState::Failing);
+    for pending in [
+        "queued",
+        "in_progress",
+        "waiting",
+        "requested",
+        "pending",
+        "something_new",
+    ] {
+        assert_eq!(
+            ci_state(&[done("success"), run(pending, None)]),
+            CiState::Pending,
+            "{pending}"
+        );
+        assert_eq!(
+            ci_state(&[done("failure"), run(pending, None)]),
+            CiState::Pending,
+            "{pending}"
+        );
+    }
+}
+
+#[test]
+fn ci_state_joins_pages_before_it_folds() {
+    let page = |c: &str| {
+        parse_check_runs(
+            format!(r#"{{"check_runs":[{{"name":"n","status":"completed","conclusion":"{c}"}}]}}"#)
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let mut runs = page("success");
+    assert_eq!(ci_state(&runs), CiState::Passing);
+    runs.extend(page("failure"));
+    assert_eq!(ci_state(&runs), CiState::Failing);
+}
+
+#[test]
+fn graphql_errors_are_refused_with_the_codes_and_not_the_messages() {
+    let body = format!(
+        r#"{{"data":null,"errors":[{{"message":"{SECRET}","extensions":{{"code":"authz"}}}}]}}"#
+    );
+    match parse_graphql_answer(body.as_bytes()).unwrap_err() {
+        SourceError::Refused(m) => {
+            assert!(m.contains("authz") && m.contains('1'), "{m}");
+            assert!(!m.contains(SECRET));
+        }
+        e => panic!("{e:?}"),
+    }
+    assert!(matches!(
+        parse_graphql_answer(br#"{"data":null}"#),
+        Err(SourceError::Malformed(_))
+    ));
+    assert!(matches!(
+        parse_graphql_answer(b"{}"),
+        Err(SourceError::Malformed(_))
+    ));
+    assert!(parse_graphql_answer(br#"{"data":{},"errors":[]}"#).is_ok());
+}
+
+#[test]
+fn ingest_unknown_status_is_malformed() {
+    assert!(matches!(
+        parse_hosts(br#"{"hosts":[{"name":"h","status":"lost"}]}"#),
+        Err(SourceError::Malformed(_))
+    ));
+    assert!(parse_hosts(br#"{"hosts":[{"name":"h","status":"unknown"}]}"#).is_ok());
+}
+
+// ---- rate limits ----
+
+fn wait(secs: Option<u64>) -> Option<SourceError> {
+    Some(SourceError::RateLimited {
+        retry_after: secs.map(Duration::from_secs),
+    })
+}
+
+#[test]
+fn rate_limit_follows_githubs_rules() {
+    // A 429 is always a rate limit.
+    assert_eq!(rate_limit(429, None, None, None, 1000), wait(None));
+    assert_eq!(
+        rate_limit(429, Some("30"), None, None, 1000),
+        wait(Some(30))
+    );
+    // A 403 is one only with retry-after or no calls remaining.
+    assert_eq!(
+        rate_limit(403, Some("30"), None, None, 1000),
+        wait(Some(30))
+    );
+    assert_eq!(
+        rate_limit(403, None, Some("0"), Some("1090"), 1000),
+        wait(Some(90))
+    );
+    assert_eq!(rate_limit(403, None, None, None, 1000), None);
+    assert_eq!(rate_limit(403, None, Some("12"), Some("1090"), 1000), None);
+    // retry-after wins over the reset time.
+    assert_eq!(
+        rate_limit(403, Some("5"), Some("0"), Some("1090"), 1000),
+        wait(Some(5))
+    );
+    // A reset time in the past gives zero.
+    assert_eq!(
+        rate_limit(403, None, Some("0"), Some("900"), 1000),
+        wait(Some(0))
+    );
+    // A header that does not parse is absent.
+    assert_eq!(rate_limit(403, Some("soon"), None, None, 1000), None);
+    assert_eq!(
+        rate_limit(429, Some("soon"), Some("0"), Some("1090"), 1000),
+        wait(Some(90))
+    );
+    assert_eq!(
+        rate_limit(403, None, Some("0"), Some("later"), 1000),
+        wait(None)
+    );
+    assert_eq!(rate_limit(429, Some("-1"), None, None, 1000), wait(None));
+    // Other statuses are not rate limits, and nothing panics.
+    assert_eq!(rate_limit(200, Some("5"), Some("0"), None, 0), None);
+    assert_eq!(rate_limit(500, None, None, None, 0), None);
+    assert!(rate_limit(403, None, Some("0"), Some("18446744073709551615"), 0).is_some());
+}
+
+// ---- how the fakes are kept apart ----
+
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files_under(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+/// The fixtures the tests above read. Add a file here when a test reads it.
+const FIXTURES_READ: &[&str] = &[
+    "cloudflare/analytics.json",
+    "cloudflare/analytics_request.json",
+    "github/installation/repositories.json",
+    "github/repos/NinjaGoldfinch/example-archived/commits/main/check-runs.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/main/check-runs.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/v2.12.0/status.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/v2.13.0/status.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/deployments/prod.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/deployments/staging.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/pulls.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/releases/latest.json",
+    "ingest/hosts.json",
+    "ingest/hosts/ngf-prod-syd1/alerts.json",
+    "ingest/hosts/ngf-prod-syd1/stats.json",
+    "ingest/hosts/ngf-staging-syd1/stats.json",
+];
+
+#[test]
+fn every_new_fixture_is_read_by_a_test() {
+    let root = fixtures_dir();
+    let mut files = Vec::new();
+    for dir in ["github", "ingest", "cloudflare"] {
+        files_under(&root.join(dir), &mut files);
+    }
+    let mut names: Vec<String> = files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, FIXTURES_READ);
+}
+
+#[test]
+fn no_hub_code_outside_sources_names_a_fake() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    files_under(&src, &mut files);
+    assert!(files.iter().any(|p| p.ends_with("main.rs")));
+    for path in files {
+        if path.ends_with("sources/fake.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for word in ["Fake", "fixtures_dir", "fake::"] {
+            assert!(!text.contains(word), "{} names {word}", path.display());
+        }
+    }
+}
+
+#[test]
+fn release_build_does_not_switch_on_the_fakes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let builds: Vec<&str> = workflow
+        .lines()
+        .filter(|l| l.contains("cargo build --release"))
+        .collect();
+    assert!(!builds.is_empty(), "release.yml has no release build");
+    for line in builds {
+        assert!(
+            !line.contains("--all-features") && !line.contains("fakes"),
+            "{line}"
+        );
+    }
+    let manifest = fs::read_to_string(root.join("crates/hub/Cargo.toml")).unwrap();
+    let default = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("default"));
+    assert!(default.is_none_or(|l| !l.contains("fakes")), "{default:?}");
+    assert!(manifest.contains("fakes = []"));
+}

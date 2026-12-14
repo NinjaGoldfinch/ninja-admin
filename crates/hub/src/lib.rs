@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod routes;
 pub mod secrets;
+pub mod sources;
 pub mod web;
 
 use axum::Router;

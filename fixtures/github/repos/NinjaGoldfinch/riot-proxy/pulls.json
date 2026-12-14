@@ -1,0 +1,22 @@
+[
+  {
+    "number": 41,
+    "title": "Add retry to the match fetch",
+    "state": "open",
+    "draft": false,
+    "user": {
+      "login": "example-user"
+    },
+    "updated_at": "2026-12-11T09:00:00Z"
+  },
+  {
+    "number": 42,
+    "title": "Draft: new cache layout",
+    "state": "open",
+    "draft": true,
+    "user": {
+      "login": "example-user"
+    },
+    "updated_at": "2026-12-12T17:45:00Z"
+  }
+]

@@ -166,12 +166,17 @@ assets with `include_dir`. After: P0-05. Checked by: the gate.
 
 Read: `docs/ARCHITECTURE.md` ("Parts"). After: P0-05. Checked by: the gate.
 
-- [ ] A trait for each outside system: GitHub, a contract service,
+- [x] A trait for each outside system: GitHub, a contract service,
       `ninja-ingest`, Cloudflare. The hub depends on the traits only.
-- [ ] A fake for each that answers from files under `fixtures/`.
-- [ ] `fixtures/README.md` says how a fixture is recorded and that it must hold
+- [x] A fake for each that answers from files under `fixtures/`.
+- [x] `fixtures/README.md` says how a fixture is recorded and that it must hold
       no token, account id or private address.
-- [ ] A test fails if anything in the test suite opens a network connection.
+- [x] A test fails if any Rust source, build script or test in the workspace
+      opens an outgoing connection, looks up a name, names an HTTP client or
+      binds anything but loopback (the binary's own listeners excepted). It is
+      a source check, not a sandbox: it does not see what a dependency or a
+      spawned process does, and it does not cover the `web/` suites, which talk
+      only to a local browser over loopback.
 
 ## P0-08 Release and deploy workflows
 

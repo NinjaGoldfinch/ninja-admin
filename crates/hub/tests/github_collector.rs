@@ -29,6 +29,8 @@ struct Inner {
     limit_at: Mutex<Option<usize>>,
     job_error: Mutex<Option<SourceError>>,
     ci_error: Mutex<Option<SourceError>>,
+    /// A tag whose commit statuses answer `Refused`.
+    gone_tag: Mutex<Option<String>>,
 }
 
 /// Counts every call and can fail one of them.
@@ -43,6 +45,7 @@ impl Counting {
             limit_at: Mutex::new(None),
             job_error: Mutex::new(None),
             ci_error: Mutex::new(None),
+            gone_tag: Mutex::new(None),
         }))
     }
 
@@ -107,6 +110,9 @@ impl GitHub for Counting {
     }
     async fn ref_statuses(&self, repo: &str, git_ref: &str) -> Result<RefStatuses, SourceError> {
         self.tick()?;
+        if self.0.gone_tag.lock().unwrap().as_deref() == Some(git_ref) {
+            return Err(SourceError::Refused("HTTP 422 for commit statuses".into()));
+        }
         self.0.fake.ref_statuses(repo, git_ref).await
     }
     async fn deployment_status(
@@ -262,6 +268,27 @@ async fn statuses_cover_the_latest_release_and_each_live_version_once() {
     assert_eq!(statuses[0]["sha"].as_str().unwrap().len(), 64);
     assert_eq!(statuses[1]["tag"], "v2.12.0");
     assert_eq!(statuses[1]["prod_deployed"]["state"], "success");
+}
+
+#[tokio::test]
+async fn a_live_version_whose_tag_is_gone_does_not_freeze_the_latest_release() {
+    let (gh, db, mut c) = setup("gh_gone_tag", riot());
+    // v2.12.0 is live on prod only.
+    *gh.0.gone_tag.lock().unwrap() = Some("v2.12.0".into());
+    c.sweep(T0).await;
+    let row = row(&db, &format!("statuses/{RIOT}"));
+    assert!(row.error.is_none());
+    assert_eq!(row.fetched_at_ms, Some(T0 as i64));
+    let statuses = json(&db, &format!("statuses/{RIOT}"));
+    let statuses = statuses.as_array().unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0]["tag"], "v2.13.0");
+    // The latest release's own lookup stays strict.
+    *gh.0.gone_tag.lock().unwrap() = Some("v2.13.0".into());
+    c.sweep(T0 + 1000).await;
+    let row = self::row(&db, &format!("statuses/{RIOT}"));
+    assert!(row.error.is_some());
+    assert_eq!(row.fetched_at_ms, Some(T0 as i64));
 }
 
 #[tokio::test]

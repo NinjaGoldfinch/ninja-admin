@@ -166,7 +166,28 @@ impl Db {
 
     /// One row, if there is one.
     pub fn snapshot(&self, source: &str, key: &str) -> Result<Option<Snapshot>, String> {
-        Ok(self.snapshots(source)?.into_iter().find(|s| s.key == key))
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source, key, body, fetched_at_ms, error, error_at_ms \
+                 FROM snapshots WHERE source = ?1 AND key = ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map((source, key), Self::snapshot_row)
+            .map_err(|e| e.to_string())?;
+        rows.next().transpose().map_err(|e| e.to_string())
+    }
+
+    fn snapshot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Snapshot> {
+        Ok(Snapshot {
+            source: r.get(0)?,
+            key: r.get(1)?,
+            body: r.get(2)?,
+            fetched_at_ms: r.get(3)?,
+            error: r.get(4)?,
+            error_at_ms: r.get(5)?,
+        })
     }
 
     /// Every row of one source, ordered by key.
@@ -178,18 +199,9 @@ impl Db {
                  FROM snapshots WHERE source = ?1 ORDER BY key",
             )
             .map_err(|e| e.to_string())?;
-        stmt.query_map([source], |r| {
-            Ok(Snapshot {
-                source: r.get(0)?,
-                key: r.get(1)?,
-                body: r.get(2)?,
-                fetched_at_ms: r.get(3)?,
-                error: r.get(4)?,
-                error_at_ms: r.get(5)?,
-            })
-        })
-        .and_then(|rows| rows.collect())
-        .map_err(|e| e.to_string())
+        stmt.query_map([source], Self::snapshot_row)
+            .and_then(|rows| rows.collect())
+            .map_err(|e| e.to_string())
     }
 
     /// Deletes the rows of `source` whose key is not in `keep`. It returns how

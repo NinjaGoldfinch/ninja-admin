@@ -452,9 +452,6 @@ async fn deployment_status_and_job_read_their_routes() {
 async fn a_bad_name_is_refused_before_any_request_and_not_echoed() {
     let mem = Mem::one(reply(200, "{}"));
     let g = client(&mem);
-    let evil = [
-        "a/../b", "..", "a/b/c", "", "a b", "a?x=1", "a&b", "a#b", "a%2e", "/a", "a/",
-    ];
     for repo in [
         "", "o", "o/", "/r", "o/r/x", "../r", "o/..", "o/r?x", "o/r&x", "o/r#x", "o/r%2e", "o /r",
     ] {
@@ -489,7 +486,6 @@ async fn a_bad_name_is_refused_before_any_request_and_not_echoed() {
             "{env:?}"
         );
     }
-    let _ = evil;
     assert!(mem.seen().is_empty(), "{:?}", mem.seen());
     // Names with slashes in a ref are allowed (a branch such as `release/1`).
     let ok = Mem::one(reply(200, runs("success")));

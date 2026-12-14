@@ -18,6 +18,10 @@
 //! records the error and keeps the old body and fetch time. A rate-limit answer
 //! stops the sweep at once and pauses the collector for the time GitHub gave.
 //!
+//! When `repos()` fails, the rows per repository (`ci/`, `pulls/`, `release/`)
+//! are not tried that sweep and get no new error, so they go stale; the
+//! staleness rule of the stream shows that. The service rows are still tried.
+//!
 //! Nothing starts this collector yet: the HTTPS transport it needs for the real
 //! client is not agreed, so there is no loop here or in `startup`.
 
@@ -99,8 +103,11 @@ pub struct GitHubCollector<G: GitHub> {
     /// Entries that cannot change: an inactive, failed or errored deployment
     /// whose job is completed or absent.
     settled: HashMap<CacheKey, DeploymentView>,
-    /// Completed jobs. A job that has finished does not change.
-    jobs: HashMap<CacheKey, Job>,
+    /// Completed jobs by repository and job id. A job that has finished does
+    /// not change.
+    jobs: HashMap<(String, u64), Job>,
+    /// The jobs the current sweep used; the rest are dropped at its end.
+    jobs_used: HashSet<(String, u64)>,
     calls: usize,
 }
 
@@ -118,6 +125,7 @@ impl<G: GitHub> GitHubCollector<G> {
             rate_limit_streak: 0,
             settled: HashMap::new(),
             jobs: HashMap::new(),
+            jobs_used: HashSet::new(),
             calls: 0,
         }
     }
@@ -144,6 +152,7 @@ impl<G: GitHub> GitHubCollector<G> {
             return report;
         }
         self.calls = 0;
+        self.jobs_used.clear();
         match self.run(now_ms, &mut report).await {
             Ok(()) => self.rate_limit_streak = 0,
             Err(Limited(wait)) => {
@@ -261,7 +270,8 @@ impl<G: GitHub> GitHubCollector<G> {
                 .any(|s| s.repo == k.0 && s.environments.contains(&k.1))
         };
         self.settled.retain(|k, _| wanted(k));
-        self.jobs.retain(|k, _| wanted(k));
+        let used = &self.jobs_used;
+        self.jobs.retain(|k, _| used.contains(k));
         Ok(())
     }
 
@@ -314,10 +324,12 @@ impl<G: GitHub> GitHubCollector<G> {
         let built = match (dependency, release) {
             (Some(e), _) | (None, Err(e)) => Err(e),
             (None, Ok(release)) => {
-                let mut tags: Vec<String> = release.into_iter().map(|r| r.tag).collect();
+                let latest: Option<String> = release.map(|r| r.tag);
+                let mut tags: Vec<(String, bool)> =
+                    latest.iter().map(|t| (t.clone(), true)).collect();
                 for t in live_tags {
-                    if !tags.contains(&t) {
-                        tags.push(t);
+                    if !tags.iter().any(|(have, _)| *have == t) {
+                        tags.push((t, false));
                     }
                 }
                 self.statuses(repo, &tags).await
@@ -330,12 +342,19 @@ impl<G: GitHub> GitHubCollector<G> {
     async fn statuses(
         &mut self,
         repo: &str,
-        tags: &[String],
+        tags: &[(String, bool)],
     ) -> Result<Vec<ReleaseStatuses>, SourceError> {
         let mut out = Vec::new();
-        for tag in tags {
+        for (tag, strict) in tags {
             self.calls += 1;
-            let s = self.github.ref_statuses(repo, tag).await?;
+            let asked = self.github.ref_statuses(repo, tag).await;
+            // A live version whose tag is gone or unreadable is skipped, so it
+            // cannot freeze the latest release's entry. The latest release's
+            // own lookup stays strict.
+            let s = match asked {
+                Err(SourceError::Refused(_)) if !strict => continue,
+                other => other?,
+            };
             out.push(ReleaseStatuses {
                 tag: tag.clone(),
                 staging_smoke: s.get("staging/smoke").cloned(),
@@ -356,7 +375,6 @@ impl<G: GitHub> GitHubCollector<G> {
         let ids: HashSet<u64> = page.iter().map(|d| d.id).collect();
         let this = |k: &CacheKey| k.0 == repo && k.1 == env;
         self.settled.retain(|k, _| !this(k) || ids.contains(&k.2));
-        self.jobs.retain(|k, _| !this(k) || ids.contains(&k.2));
 
         let mut views: Vec<DeploymentView> = Vec::new();
         for deployment in page {
@@ -373,13 +391,18 @@ impl<G: GitHub> GitHubCollector<G> {
                     .and_then(job_id);
                 let job = match job_number {
                     None => None,
-                    Some(n) => match self.jobs.get(&key) {
-                        Some(job) => Some(job.clone()),
+                    Some(n) => match self.jobs.get(&(repo.to_string(), n)) {
+                        Some(job) => {
+                            self.jobs_used.insert((repo.to_string(), n));
+                            Some(job.clone())
+                        }
                         None => {
                             self.calls += 1;
                             let job = soft(self.github.job(repo, n).await)?;
                             if let Some(j) = job.as_ref().filter(|j| j.completed) {
-                                self.jobs.insert(key.clone(), j.clone());
+                                let id = (repo.to_string(), n);
+                                self.jobs_used.insert(id.clone());
+                                self.jobs.insert(id, j.clone());
                             }
                             job
                         }

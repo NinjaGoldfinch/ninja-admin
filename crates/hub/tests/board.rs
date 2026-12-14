@@ -8,7 +8,7 @@ use std::future::poll_fn;
 use std::io::Write;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ const OTHER: &str = "\n[[service]]\nname = \"alpha\"\nrepo = \"O/alpha\"\n";
 /// one process per test (nextest) or one for all, so the directory name holds
 /// both the process id and a counter.
 fn db(name: &str) -> Db {
+    log_buffer();
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::SeqCst);
     Db::open(&common::test_dir(&format!("{name}_{}_{n}", std::process::id())).join("hub.sqlite3"))
@@ -622,6 +623,25 @@ fn no_mark_when_an_environment_is_missing_unparseable_or_there_is_none() {
 
 // ---- payload and logs ----
 
+/// Everything logged by any test of this file, at TRACE. One global subscriber
+/// is installed before the first test logs, so that a test running on a thread
+/// with no subscriber cannot cache the callsite of the `Deriver::refresh`
+/// warning as off and hide it from the leak test.
+fn log_buffer() -> &'static Arc<Mutex<Vec<u8>>> {
+    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Buf(writer.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        log
+    })
+}
+
 #[derive(Clone)]
 struct Buf(Arc<Mutex<Vec<u8>>>);
 
@@ -637,14 +657,6 @@ impl Write for Buf {
 
 #[tokio::test]
 async fn no_url_error_text_or_body_text_reaches_a_payload_or_a_log() {
-    let buf = Buf(Arc::new(Mutex::new(Vec::new())));
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
     let mut r = rig("board_leaks", SVC);
     seed_full(&r.db);
     // The error column of an input, and a body that does not parse.
@@ -665,7 +677,7 @@ async fn no_url_error_text_or_body_text_reaches_a_payload_or_a_log() {
         .map(|i| i.to_string())
         .collect();
     assert_eq!(board_items.len(), 1);
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let logs = String::from_utf8(log_buffer().lock().unwrap().clone()).unwrap();
     for text in [route, board_items.concat(), logs.clone()] {
         assert!(!text.contains(LOG_MARK), "{text}");
         assert!(!text.contains(ERR_MARK), "{text}");
@@ -674,13 +686,13 @@ async fn no_url_error_text_or_body_text_reaches_a_payload_or_a_log() {
     // The unparseable body is logged by key, once.
     assert_eq!(logged(&logs), 1, "{logs}");
     r.deriver.refresh(T0).unwrap();
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let logs = String::from_utf8(log_buffer().lock().unwrap().clone()).unwrap();
     assert_eq!(logged(&logs), 1, "{logs}");
     // Once it changed (and is still bad), it is logged again.
     r.db.put_snapshot("github", "statuses/O/svc", "{other", ms(T0))
         .unwrap();
     r.deriver.refresh(T0).unwrap();
-    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    let logs = String::from_utf8(log_buffer().lock().unwrap().clone()).unwrap();
     assert_eq!(logged(&logs), 2, "{logs}");
     assert!(!logs.contains(ERR_MARK) && !logs.contains("{other"));
 }

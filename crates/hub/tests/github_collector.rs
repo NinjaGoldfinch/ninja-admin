@@ -708,3 +708,43 @@ async fn the_loop_stops_when_the_signal_is_already_set_or_its_sender_is_gone() {
     .await
     .expect("the loop stops");
 }
+
+// ---- the deploy board (P1-05), over what the collector stored ----
+
+#[tokio::test]
+async fn the_board_row_for_the_fixture_service_matches_what_was_collected() {
+    let (_, db, mut c) = setup("gh_board", riot());
+    c.sweep(T0).await;
+    let services = hub::config::Config::parse(
+        "[server]\nlisten = \"127.0.0.1:1\"\nadmin_listen = \"127.0.0.1:2\"\n[storage]\ndatabase = \"x.db\"\n\n[[service]]\nname = \"riot-proxy\"\nrepo = \"NinjaGoldfinch/riot-proxy\"\ndeploy = { workflow = \"deploy.yml\", environments = [\"staging\", \"prod\"] }\n",
+        "t.toml",
+    )
+    .unwrap()
+    .services;
+    hub::board::Deriver::new(db.clone(), services)
+        .refresh(T0)
+        .unwrap();
+    let board = db
+        .snapshot("board", "deploys/riot-proxy")
+        .unwrap()
+        .expect("a board row");
+    let row: Value = serde_json::from_str(&board.body.unwrap()).unwrap();
+    let staging = json(&db, &format!("deployments/{RIOT}/staging"));
+    let prod = json(&db, &format!("deployments/{RIOT}/prod"));
+    assert_eq!(row["service"], "riot-proxy");
+    assert_eq!(row["latest_release"]["tag"], "v2.13.0");
+    assert_eq!(row["latest_release"]["staging_smoke"], "success");
+    assert_eq!(row["staging"]["version"], "v2.13.0");
+    assert_eq!(row["staging"]["smoke"], "success");
+    assert_eq!(row["staging"]["sha"], staging[0]["deployment"]["sha"]);
+    assert_eq!(row["production"]["version"], "v2.12.0");
+    assert_eq!(row["production"]["sha"], prod[0]["deployment"]["sha"]);
+    assert_eq!(row["in_progress"], serde_json::json!([]));
+    // Production runs v2.12.0 and the latest release passed staging.
+    assert_eq!(row["behind"], true);
+    // No contract poller ran: nothing to compare.
+    assert_eq!(row["contract_version"], Value::Null);
+    assert_eq!(row["mismatch"], false);
+    // The row's time is the oldest of its GitHub inputs.
+    assert_eq!(board.fetched_at_ms, Some(i64::try_from(T0).unwrap()));
+}

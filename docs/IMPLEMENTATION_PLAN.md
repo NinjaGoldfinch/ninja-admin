@@ -260,14 +260,14 @@ by: the gate.
 Read: `ninja-actions/tools/ngf-deploy`. After: P1-01, P1-04. Checked by: the
 gate.
 
-- [ ] `GET /api/deploys` gives one row per service: latest release, staging
+- [x] `GET /api/deploys` gives one row per service: latest release, staging
       version and smoke result, production version, any run in progress.
-- [ ] A service whose production version is older than its latest release that
+- [x] A service whose production version is older than its latest release that
       passed staging is marked "behind".
-- [ ] A service whose contract `status` reports a version that differs from
+- [x] A service whose contract `status` reports a version that differs from
       GitHub's deployment history is marked "mismatch". A service with no
       contract yet is never marked.
-- [ ] The Deploys screen shows the board and has no buttons yet.
+- [x] The Deploys screen shows the board and has no buttons yet.
 
 ## P1-06 Hosts
 

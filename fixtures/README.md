@@ -28,8 +28,8 @@ was recorded from a real system.
 - `github/` follows GitHub's REST documentation, trimmed to the fields the hub
   reads.
 - `ingest/` follows `ingest/src/api.rs` and `src/sample.rs` in
-  `NinjaGoldfinch/ninja-monitor`. The host metric fields (`cpu`, `mem`,
-  `disks`) are a guess until a real answer is recorded.
+  `NinjaGoldfinch/ninja-monitor`. The stats fixtures follow `Sample` in
+  `src/sample.rs`, plus `received_at`, with every field present.
 - `cloudflare/` follows the GraphQL Analytics documentation. It uses the
   placeholders `<ACCOUNT_ID>` and `<ZONE_ID>`.
 - `contract/` is written to `docs/CONTRACT.md`.

@@ -110,16 +110,24 @@ async fn read_all_ingest<I: Ingest>(i: &I) {
     assert!(silent.silent_since_ms.is_some());
 
     let prod = i.host_stats("ngf-prod-syd1").await.unwrap();
+    assert_eq!(prod.host, "ngf-prod-syd1");
     assert_eq!(prod.cores, Some(4));
     assert_eq!(prod.cpu_percent, Some(12.5));
-    let mem = prod.memory.unwrap();
-    assert_eq!(mem.total, mem.used + mem.available);
+    let mem = &prod.memory;
+    assert_eq!(mem.total, Some(8_589_934_592));
+    assert_eq!(
+        mem.total.unwrap(),
+        mem.used.unwrap() + mem.available.unwrap()
+    );
     assert_eq!(prod.disks[0].mount, "/");
+    assert_eq!(prod.disks[0].available, Some(55_834_574_848));
+    assert_eq!(prod.disks[0].used_percent, Some(35.0));
     assert_eq!(prod.services.len(), 2);
     assert!(prod.services[0].running);
     assert_eq!(prod.services[0].mem_current_bytes, Some(104_857_600));
     assert_eq!(prod.services[1].cpu_percent, None);
     let staging = i.host_stats("ngf-staging-syd1").await.unwrap();
+    assert_eq!(staging.host, "ngf-staging-syd1");
     assert!(!staging.services[0].running);
     assert!(matches!(
         i.host_stats("nope").await,
@@ -456,6 +464,34 @@ fn ingest_unknown_status_is_malformed() {
         Err(SourceError::Malformed(_))
     ));
     assert!(parse_hosts(br#"{"hosts":[{"name":"h","status":"unknown"}]}"#).is_ok());
+}
+
+fn stats_body(host: &str) -> Vec<u8> {
+    format!(r#"{{"timestamp":1,"host":{host},"services":[],"received_at":2}}"#).into_bytes()
+}
+
+#[test]
+fn ingest_host_as_a_plain_string_is_malformed() {
+    assert!(matches!(
+        parse_host_stats(&stats_body(r#""ngf-prod-syd1""#)),
+        Err(SourceError::Malformed(_))
+    ));
+}
+
+#[test]
+fn ingest_disk_with_null_numbers_parses() {
+    let host = r#"{"name":"h","cpu_percent":null,"cores":null,"mem_total_bytes":null,
+        "mem_used_bytes":null,"mem_available_bytes":null,
+        "disks":[{"mount":"/data","total_bytes":null,"used_bytes":null,
+        "avail_bytes":null,"used_percent":null}]}"#;
+    let stats = parse_host_stats(&stats_body(host)).unwrap();
+    let d = &stats.disks[0];
+    assert_eq!(d.mount, "/data");
+    assert_eq!(
+        (d.total, d.used, d.available, d.used_percent),
+        (None, None, None, None)
+    );
+    assert_eq!(stats.memory.total, None);
 }
 
 // ---- rate limits ----

@@ -1,24 +1,29 @@
 {
   "timestamp": 1765690000000,
-  "host": "ngf-staging-syd1",
-  "received_at": 1765690000120,
-  "cpu": {
-    "percent": 1.5,
-    "cores": 4
+  "host": {
+    "name": "ngf-staging-syd1",
+    "cpu_percent": 1.5,
+    "cores": 4,
+    "load1": 0.05,
+    "load5": 0.04,
+    "load15": null,
+    "mem_total_bytes": 8589934592,
+    "mem_available_bytes": 7516192768,
+    "mem_used_bytes": 1073741824,
+    "mem_cache_bytes": 536870912,
+    "swap_total_bytes": null,
+    "swap_used_bytes": null,
+    "uptime_secs": null,
+    "disks": [
+      {
+        "mount": "/",
+        "total_bytes": 85899345920,
+        "used_bytes": 30064771072,
+        "avail_bytes": 55834574848,
+        "used_percent": 35.0
+      }
+    ]
   },
-  "mem": {
-    "total_bytes": 8589934592,
-    "used_bytes": 1073741824,
-    "available_bytes": 7516192768
-  },
-  "disks": [
-    {
-      "mount": "/",
-      "total_bytes": 85899345920,
-      "used_bytes": 30064771072,
-      "used_percent": 35.0
-    }
-  ],
   "services": [
     {
       "name": "riot-proxy",
@@ -26,7 +31,15 @@
       "state": "down",
       "cpu_percent": null,
       "mem_current_bytes": null,
-      "disk_bytes": null
+      "mem_anon_bytes": null,
+      "mem_file_bytes": null,
+      "mem_peak_bytes": null,
+      "oom_kills": null,
+      "pids": null,
+      "restarts_seen": 3,
+      "disk_bytes": null,
+      "disk_measured_at": null
     }
-  ]
+  ],
+  "received_at": 1765690000120
 }

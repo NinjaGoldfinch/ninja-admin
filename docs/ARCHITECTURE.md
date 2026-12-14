@@ -92,7 +92,7 @@ The other tables are still proposed:
 
 | Source | Interval |
 |---|---|
-| Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. All three are proposed, not agreed. |
+| Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. The owner agreed all three on 2026-12-14. |
 | GitHub runs in progress | 5 seconds while a run the panel started is live |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds (agreed by the owner on 2026-12-14) |
 | `ninja-ingest` | 30 seconds |
@@ -138,7 +138,7 @@ it and a gate step fails when they are out of date.
     pass checks staleness, so the flag can lag by up to 15 seconds.
   - **Stale.** An item is stale when its snapshot is older than its source's
     interval times three. GitHub is 60 seconds, so 180 seconds. A service's status
-    is 10 seconds, so 30 seconds. Both are from the proposed table above.
+    is 10 seconds, so 30 seconds. The owner agreed both on 2026-12-14.
   - **Limits.** At most 64 streams at once; one more gets `503`, as does any
     request after the hub began to stop. A client that falls 1024 frames behind
     gets a snapshot and holds nobody else back. The response is

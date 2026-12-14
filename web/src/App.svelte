@@ -1,6 +1,7 @@
 <script lang="ts">
 import { sectionFromHash } from "./lib/nav";
 import Repositories from "./lib/Repositories.svelte";
+import Services from "./lib/Services.svelte";
 import Shell from "./lib/Shell.svelte";
 import { connectStream } from "./lib/stream";
 import { pageTitle } from "./lib/title";
@@ -26,6 +27,8 @@ $effect(() => {
 <Shell current={section.id}>
 	{#if section.id === "repositories"}
 		<Repositories {stream} />
+	{:else if section.id === "services"}
+		<Services {stream} />
 	{:else}
 		<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
 	{/if}

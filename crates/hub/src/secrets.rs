@@ -1,10 +1,12 @@
 //! Secrets come from the process environment only. systemd reads the
 //! root-owned environment file; the hub never opens it.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use contract::server::{Scope, TokenError, Tokens};
 
+use crate::registry::{Service, service_token_var};
 use crate::sources::github_app::{AppKey, GitHubApp};
 
 /// The lowercase hex SHA-256 of the hub's own `read` token.
@@ -29,7 +31,76 @@ pub struct Secrets {
     tokens: Tokens,
     read_token_set: bool,
     github_app: Option<GitHubApp>,
+    /// One `read` token for each service that has an `admin_url`, by name.
+    service_tokens: HashMap<String, ServiceToken>,
 }
+
+/// A service's `read` token. It has no `Debug` that prints it and no
+/// `Display`.
+#[derive(Clone)]
+pub struct ServiceToken(String);
+
+impl ServiceToken {
+    /// Trims the ends, then requires 1 to 4096 visible ASCII characters.
+    pub fn new(value: &str) -> Result<ServiceToken, ServiceTokenReason> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(ServiceTokenReason::Empty);
+        }
+        if value.len() > 4096 || !value.chars().all(|c| c.is_ascii_graphic()) {
+            return Err(ServiceTokenReason::BadCharacters);
+        }
+        Ok(ServiceToken(value.to_string()))
+    }
+
+    /// The token text, for the one `Authorization` header of its service.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ServiceToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ServiceToken(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceTokenReason {
+    /// A service has an `admin_url` and its variable is not set.
+    Missing,
+    NotUnicode,
+    Empty,
+    /// Not 1 to 4096 visible ASCII characters.
+    BadCharacters,
+}
+
+impl fmt::Display for ServiceTokenReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "is not set, but the service has an admin_url",
+            Self::NotUnicode => "the value is not valid Unicode",
+            Self::Empty => "is empty",
+            Self::BadCharacters => "is not 1 to 4096 visible ASCII characters",
+        })
+    }
+}
+
+/// A service token variable that is missing or bad. It names the variable and
+/// never holds a value.
+#[derive(Debug)]
+pub struct ServiceTokenError {
+    pub variable: String,
+    pub reason: ServiceTokenReason,
+}
+
+impl fmt::Display for ServiceTokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.variable, self.reason)
+    }
+}
+
+impl std::error::Error for ServiceTokenError {}
 
 #[derive(Debug)]
 pub struct SecretsError {
@@ -94,6 +165,7 @@ impl Secrets {
             tokens,
             read_token_set,
             github_app: github_app(&lookup)?,
+            service_tokens: HashMap::new(),
         })
     }
 
@@ -107,6 +179,57 @@ impl Secrets {
             }
         }
         Secrets::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Reads each service's `read` token from `NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_<NAME>`.
+    /// A service with an `admin_url` and no variable is an error. A variable of
+    /// a service with no `admin_url` is ignored.
+    pub fn read_service_tokens(
+        &mut self,
+        services: &[Service],
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), ServiceTokenError> {
+        let mut tokens = HashMap::new();
+        for s in services.iter().filter(|s| s.admin_url.is_some()) {
+            let variable = service_token_var(&s.name);
+            let err = |reason| ServiceTokenError {
+                variable: variable.clone(),
+                reason,
+            };
+            let value = lookup(&variable).ok_or_else(|| err(ServiceTokenReason::Missing))?;
+            let token = ServiceToken::new(&value).map_err(err)?;
+            tokens.insert(s.name.clone(), token);
+        }
+        self.service_tokens = tokens;
+        Ok(())
+    }
+
+    /// [`read_service_tokens`](Self::read_service_tokens) over the process
+    /// environment, with the check that each value is valid Unicode.
+    pub fn read_service_tokens_from_env(
+        &mut self,
+        services: &[Service],
+    ) -> Result<(), ServiceTokenError> {
+        for s in services.iter().filter(|s| s.admin_url.is_some()) {
+            let variable = service_token_var(&s.name);
+            if std::env::var_os(&variable).is_some_and(|v| v.to_str().is_none()) {
+                return Err(ServiceTokenError {
+                    variable,
+                    reason: ServiceTokenReason::NotUnicode,
+                });
+            }
+        }
+        self.read_service_tokens(services, |k| std::env::var(k).ok())
+    }
+
+    /// The token of the service called `name`, if it has one.
+    pub fn service_token(&self, name: &str) -> Option<&ServiceToken> {
+        self.service_tokens.get(name)
+    }
+
+    /// How many service tokens are set.
+    pub fn service_tokens_set(&self) -> usize {
+        self.service_tokens.len()
     }
 
     pub fn read_token_set(&self) -> bool {
@@ -142,6 +265,10 @@ impl fmt::Debug for Secrets {
         f.debug_struct("Secrets")
             .field(READ_TOKEN_VAR, &format_args!("{state}"))
             .field("github_app", &format_args!("{app}"))
+            .field(
+                "service_tokens",
+                &format_args!("{} set", self.service_tokens.len()),
+            )
             .finish()
     }
 }

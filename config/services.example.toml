@@ -1,5 +1,21 @@
-# The shape of the service registry is proposed until P1-04, which validates
-# it and may change it. Nothing reads this file yet.
+# The service registry. These `[[service]]` tables go in the hub's config file
+# (/etc/ninja-admin/hub.toml), after `[server]` and `[storage]`. Unknown keys
+# are errors, and no secret belongs here.
+#
+# - name: 1 to 63 characters, a lower-case letter first, then lower-case
+#   letters, digits and `-`. It also names the token variable.
+# - repo: `owner/name` on GitHub.
+# - ingest_host: the host's name in the ingest service (letters, digits, `.`
+#   and `-`).
+# - admin_url: the service's admin base URL, ending in `/admin/v1`. Plain
+#   `http` is accepted only for a tailnet address, a `.ts.net` name, a
+#   one-word machine name or this machine; use `https` for anything else.
+#   Leave it out until the service implements the contract: the Services
+#   screen then says "no contract yet". With it, set the service's `read`
+#   token in the hub's environment file as
+#   NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_<NAME> (the name in upper case, `-` as
+#   `_`), for example NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_RIOT_PROXY.
+# - deploy: the workflow file and the GitHub environments.
 [[service]]
 name = "riot-proxy"
 repo = "NinjaGoldfinch/riot-proxy"

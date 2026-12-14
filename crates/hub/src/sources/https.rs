@@ -1,16 +1,22 @@
-//! The one real [`Transport`]: HTTPS to `api.github.com`, signed in as a
-//! GitHub App.
+//! The real [`Transport`]: HTTPS to `api.github.com`, signed in as a GitHub
+//! App. The same file holds a second wire, [`ServiceWire`], for the contract
+//! client.
 //!
 //! The file has two layers. The pure layer checks paths, builds requests,
 //! keeps the installation token and the `ETag` store, and maps answers. It
 //! talks to the network only through the small [`Wire`] seam, so tests run it
 //! over a double with no connection. [`HyperWire`] is the thin layer that
-//! alone opens sockets. It is the only code in the hub that names a hyper
-//! client.
+//! alone opens sockets, with [`ServiceWire`]. They are the only code in the
+//! hub that names a hyper client.
 //!
-//! - The base URL is the constant [`BASE`]: no config key, no environment
+//! - GitHub's base URL is the constant [`BASE`]: no config key, no environment
 //!   variable, HTTPS only, and no redirect is followed. The roots are the
-//!   compiled-in `webpki` roots. There is no proxy support.
+//!   compiled-in `webpki` roots. There is no proxy support. [`HyperWire`] is
+//!   `https_only()` and the contract client does not change it.
+//! - [`ServiceWire`] is a second client with its own pool for the services on
+//!   the tailnet. It accepts `http` and `https`; the URL comes from
+//!   `contract_http`, built from the configured admin URL. It has its own
+//!   timeouts and a smaller body cap, follows no redirect and has no proxy.
 //! - A path is joined to the base as plain text, never with URL-join rules,
 //!   after a check that it begins with exactly one `/` and holds printable
 //!   ASCII only.
@@ -47,7 +53,8 @@ use super::github_app::{self, GitHubApp, TokenCache};
 use super::github_rest::{HttpAnswer, Transport};
 use crate::build_info::VERSION;
 
-/// The only host the hub talks to. Not configurable.
+/// GitHub's base URL: not configurable. (The services are the other peers,
+/// reached through [`ServiceWire`].)
 pub const BASE: &str = "https://api.github.com";
 const HOST: &str = "api.github.com";
 
@@ -508,9 +515,28 @@ impl<W: Wire + Sync> Transport for HttpsTransport<W> {
 
 // ---- the network ----
 
+/// Who is at the other end, for the fixed error text.
+#[derive(Debug, Clone, Copy)]
+pub struct Peer {
+    name: &'static str,
+    possessive: &'static str,
+}
+
+/// GitHub.
+pub const GITHUB: Peer = Peer {
+    name: "GitHub",
+    possessive: "GitHub's",
+};
+
+/// A service that serves the admin contract.
+pub const SERVICE: Peer = Peer {
+    name: "the service",
+    possessive: "the service's",
+};
+
 /// The error for a failure to connect, to verify TLS or to send.
-fn cannot_reach() -> SourceError {
-    SourceError::Unavailable("cannot reach GitHub".into())
+fn cannot_reach(peer: Peer) -> SourceError {
+    SourceError::Unavailable(format!("cannot reach {}", peer.name))
 }
 
 /// Reads a body of at most `cap` bytes. A longer one, or one that fails, is
@@ -520,14 +546,24 @@ where
     B: axum::body::HttpBody,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    read_capped_from(GITHUB, body, cap).await
+}
+
+/// [`read_capped`], with the error text naming `peer`.
+pub async fn read_capped_from<B>(peer: Peer, body: B, cap: usize) -> Result<Vec<u8>, SourceError>
+where
+    B: axum::body::HttpBody,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     match Limited::new(body, cap).collect().await {
         Ok(collected) => Ok(collected.to_bytes().to_vec()),
         Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => Err(
-            SourceError::Unavailable("GitHub's answer is too large".into()),
+            SourceError::Unavailable(format!("{} answer is too large", peer.possessive)),
         ),
-        Err(_) => Err(SourceError::Unavailable(
-            "cannot read GitHub's answer".into(),
-        )),
+        Err(_) => Err(SourceError::Unavailable(format!(
+            "cannot read {} answer",
+            peer.possessive
+        ))),
     }
 }
 
@@ -536,10 +572,20 @@ pub async fn with_timeout<T>(
     limit: Duration,
     work: impl Future<Output = Result<T, SourceError>>,
 ) -> Result<T, SourceError> {
+    with_timeout_from(GITHUB, limit, work).await
+}
+
+/// [`with_timeout`], with the error text naming `peer`.
+pub async fn with_timeout_from<T>(
+    peer: Peer,
+    limit: Duration,
+    work: impl Future<Output = Result<T, SourceError>>,
+) -> Result<T, SourceError> {
     tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
-        Err(SourceError::Unavailable(
-            "GitHub did not answer in time".into(),
-        ))
+        Err(SourceError::Unavailable(format!(
+            "{} did not answer in time",
+            peer.name
+        )))
     })
 }
 
@@ -584,9 +630,72 @@ impl Wire for HyperWire {
                 .client
                 .request(request)
                 .await
-                .map_err(|_| cannot_reach())?;
+                .map_err(|_| cannot_reach(GITHUB))?;
             let (parts, body) = response.into_parts();
             let body = read_capped(body, MAX_BODY).await?;
+            Ok(RawAnswer {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                body,
+            })
+        })
+        .await
+    }
+}
+
+/// The service wire's connect timeout.
+pub const SERVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The service wire's total timeout, below the poll interval of 10 seconds.
+pub const SERVICE_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
+/// The largest service answer read. A service's body is stored and sent to
+/// every browser.
+pub const SERVICE_MAX_BODY: usize = 128 * 1024;
+
+/// The connection to the services: `http` or `https`, HTTP/1, its own pool,
+/// no proxy and no redirect (the legacy client follows none). The caller gives
+/// it a URL built from the configured admin URL only.
+pub struct ServiceWire {
+    client: Client<Connector, Full<Bytes>>,
+}
+
+impl Default for ServiceWire {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServiceWire {
+    /// Opens no connection until the first request and needs no running
+    /// runtime to be built.
+    pub fn new() -> Self {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(SERVICE_CONNECT_TIMEOUT));
+        let connector = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build(connector);
+        Self { client }
+    }
+}
+
+impl Wire for ServiceWire {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<RawAnswer, SourceError> {
+        let (parts, body) = request.into_parts();
+        let request = Request::from_parts(parts, Full::new(Bytes::from(body)));
+        with_timeout_from(SERVICE, SERVICE_TOTAL_TIMEOUT, async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| cannot_reach(SERVICE))?;
+            let (parts, body) = response.into_parts();
+            let body = read_capped_from(SERVICE, body, SERVICE_MAX_BODY).await?;
             Ok(RawAnswer {
                 status: parts.status.as_u16(),
                 headers: parts.headers,

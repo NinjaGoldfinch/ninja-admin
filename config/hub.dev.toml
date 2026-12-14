@@ -6,3 +6,8 @@ admin_listen = "127.0.0.1:8481"
 
 [storage]
 database = "target/hub-dev.sqlite3"
+
+# A service with no admin_url, so the hub shows a "no contract yet" row.
+[[service]]
+name = "riot-proxy"
+repo = "NinjaGoldfinch/riot-proxy"

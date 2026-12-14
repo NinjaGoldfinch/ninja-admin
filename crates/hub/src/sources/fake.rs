@@ -10,6 +10,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use contract::{Manifest, Metrics, Status};
@@ -24,7 +25,9 @@ use super::github::{
 use super::ingest::{
     AlertEvent, Host, HostStats, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
 };
-use super::service::{ContractService, parse_manifest, parse_metrics, parse_status};
+use super::service::{
+    ContractService, ContractTarget, parse_manifest, parse_metrics, parse_status,
+};
 
 /// How a fake fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,10 +175,14 @@ impl GitHub for FakeGitHub {
     }
 }
 
-/// A fake of [`ContractService`]. Any admin URL gets the files in
-/// `fixtures/contract`.
+/// A fake of [`ContractService`]. Any target gets the files in
+/// `fixtures/contract`, and the target is ignored. It counts the calls of each
+/// route.
 pub struct FakeContractService {
     source: Source,
+    manifests: AtomicUsize,
+    statuses: AtomicUsize,
+    metrics: AtomicUsize,
 }
 
 impl FakeContractService {
@@ -188,6 +195,9 @@ impl FakeContractService {
     pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
         Self {
             source: Source::new(dir.into()),
+            manifests: AtomicUsize::new(0),
+            statuses: AtomicUsize::new(0),
+            metrics: AtomicUsize::new(0),
         }
     }
 
@@ -195,18 +205,30 @@ impl FakeContractService {
     pub fn set_failure(&self, failure: Option<Failure>) {
         self.source.set_failure(failure);
     }
+
+    /// The calls made so far: manifest, status and metrics.
+    pub fn calls(&self) -> (usize, usize, usize) {
+        (
+            self.manifests.load(Ordering::SeqCst),
+            self.statuses.load(Ordering::SeqCst),
+            self.metrics.load(Ordering::SeqCst),
+        )
+    }
 }
 
 impl ContractService for FakeContractService {
-    async fn manifest(&self, _admin_url: &str) -> Result<Manifest, SourceError> {
+    async fn manifest(&self, _target: &ContractTarget) -> Result<Manifest, SourceError> {
+        self.manifests.fetch_add(1, Ordering::SeqCst);
         parse_manifest(&self.source.required("manifest.json")?)
     }
 
-    async fn status(&self, _admin_url: &str) -> Result<Status, SourceError> {
+    async fn status(&self, _target: &ContractTarget) -> Result<Status, SourceError> {
+        self.statuses.fetch_add(1, Ordering::SeqCst);
         parse_status(&self.source.required("status.json")?)
     }
 
-    async fn metrics(&self, _admin_url: &str) -> Result<Metrics, SourceError> {
+    async fn metrics(&self, _target: &ContractTarget) -> Result<Metrics, SourceError> {
+        self.metrics.fetch_add(1, Ordering::SeqCst);
         parse_metrics(&self.source.required("metrics.json")?)
     }
 }

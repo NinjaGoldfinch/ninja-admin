@@ -2,14 +2,15 @@
 //!
 //! The hub depends on the traits only. Nothing outside this module names a
 //! fake. The GitHub client's logic is in [`github_rest`], over a `Transport`
-//! seam. Its one real transport is [`https`], with the App sign-in in
-//! [`github_app`]. The other real clients are for P1-04, P1-06 and P4-01. Each trait has only the calls those tasks' boxes
-//! need.
+//! seam. Its real transport is [`https`], with the App sign-in in
+//! [`github_app`]. The contract client is [`contract_http`], over a second
+//! wire in [`https`]. The other real clients are for P1-06 and P4-01. Each
+//! trait has only the calls those tasks' boxes need.
 //!
 //! - [`github::GitHub`], for P1-01: repositories, CI state, pull requests, the
 //!   latest release, deployments, their statuses and jobs, and commit statuses.
 //! - [`service::ContractService`], for P1-04: manifest, status and metrics of
-//!   one service's admin URL, as the types in the `contract` crate.
+//!   one service, as the types in the `contract` crate.
 //! - [`ingest::Ingest`], for P1-06: the host list, one host's stats and alerts.
 //! - [`cloudflare::Cloudflare`], for P4-01: one GraphQL analytics request.
 //!
@@ -28,6 +29,7 @@
 //! switch the feature on, so the release binary holds no fake.
 
 pub mod cloudflare;
+pub mod contract_http;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fake;
 pub mod github;

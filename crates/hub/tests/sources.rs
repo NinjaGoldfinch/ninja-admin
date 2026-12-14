@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hub::registry::AdminUrl;
 use hub::sources::SourceError;
 use hub::sources::cloudflare::{Cloudflare, GraphqlRequest, parse_graphql_answer};
 use hub::sources::fake::{
@@ -20,7 +21,9 @@ use hub::sources::github::{
 use hub::sources::ingest::{
     AlertKind, HostStatus, Ingest, parse_host_alerts, parse_host_stats, parse_hosts,
 };
-use hub::sources::service::{ContractService, parse_manifest, parse_metrics, parse_status};
+use hub::sources::service::{
+    ContractService, ContractTarget, parse_manifest, parse_metrics, parse_status,
+};
 
 const RIOT: &str = "NinjaGoldfinch/riot-proxy";
 const ARCHIVED: &str = "NinjaGoldfinch/example-archived";
@@ -125,8 +128,16 @@ async fn read_all_github<G: GitHub>(g: &G) {
     );
 }
 
+fn target() -> ContractTarget {
+    ContractTarget::new(
+        "riot-proxy".into(),
+        AdminUrl::parse("http://riot-proxy:9000/admin/v1").unwrap(),
+        None,
+    )
+}
+
 async fn read_all_service<S: ContractService>(s: &S) {
-    let url = "http://<HOST>:9000";
+    let url = &target();
     let manifest = s.manifest(url).await.unwrap();
     let status = s.status(url).await.unwrap();
     let metrics = s.metrics(url).await.unwrap();
@@ -285,9 +296,9 @@ async fn the_contract_fake_fails_in_each_way_and_recovers() {
     let s = FakeContractService::from_fixtures();
     for f in FAILURES {
         s.set_failure(Some(f));
-        expect(f, s.manifest("u").await.unwrap_err());
-        expect(f, s.status("u").await.unwrap_err());
-        expect(f, s.metrics("u").await.unwrap_err());
+        expect(f, s.manifest(&target()).await.unwrap_err());
+        expect(f, s.status(&target()).await.unwrap_err());
+        expect(f, s.metrics(&target()).await.unwrap_err());
         s.set_failure(None);
         read_all_service(&s).await;
     }

@@ -87,10 +87,13 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    let secrets = match Secrets::from_env() {
+    let mut secrets = match Secrets::from_env() {
         Ok(s) => s,
         Err(e) => return fail(&e.to_string()),
     };
+    if let Err(e) = secrets.read_service_tokens_from_env(&config.services) {
+        return fail(&e.to_string());
+    }
     if args.check {
         let token = if secrets.read_token_set() {
             "set"
@@ -102,7 +105,15 @@ fn main() -> ExitCode {
         } else {
             "unset"
         };
-        println!("config ok; admin read token {token}; GitHub App {app}");
+        let with_contract = config
+            .services
+            .iter()
+            .filter(|s| s.admin_url.is_some())
+            .count();
+        println!(
+            "config ok; admin read token {token}; GitHub App {app}; {} services, {with_contract} with a contract",
+            config.services.len()
+        );
         return ExitCode::SUCCESS;
     }
     init_logging();

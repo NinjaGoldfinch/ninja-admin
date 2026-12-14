@@ -1,0 +1,4 @@
+//! Collectors: each reads one source through its trait and stores what it
+//! reads as snapshots in the database.
+
+pub mod github;

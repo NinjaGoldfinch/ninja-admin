@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{SourceError, from_body};
 
@@ -46,10 +46,21 @@ pub trait GitHub {
         repo: &str,
         git_ref: &str,
     ) -> impl Future<Output = Result<RefStatuses, SourceError>> + Send;
+    /// The newest status of one deployment, or `None` if it has none
+    /// (`GET /repos/{o}/{r}/deployments/{id}/statuses?per_page=1`).
+    fn deployment_status(
+        &self,
+        repo: &str,
+        deployment_id: u64,
+    ) -> impl Future<Output = Result<Option<DeploymentStatus>, SourceError>> + Send;
+    /// One Actions job (`GET /repos/{o}/{r}/actions/jobs/{id}`).
+    fn job(&self, repo: &str, job_id: u64)
+    -> impl Future<Output = Result<Job, SourceError>> + Send;
 }
 
 /// Who can see a repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Visibility {
     Public,
     Private,
@@ -59,7 +70,7 @@ pub enum Visibility {
 }
 
 /// One repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Repo {
     pub full_name: String,
     pub name: String,
@@ -79,7 +90,8 @@ pub struct CheckRun {
 }
 
 /// CI state of a ref.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CiState {
     Passing,
     Failing,
@@ -89,7 +101,7 @@ pub enum CiState {
 }
 
 /// One open pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
@@ -99,7 +111,7 @@ pub struct PullRequest {
 }
 
 /// One release.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Release {
     pub tag: String,
     pub name: Option<String>,
@@ -109,7 +121,7 @@ pub struct Release {
 
 /// One deployment. `sha` is a commit id of 40 or 64 hex characters; it is not
 /// checked, because the hub reads repositories of both git object formats.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Deployment {
     pub id: u64,
     pub sha: String,
@@ -119,7 +131,8 @@ pub struct Deployment {
 }
 
 /// The state of a commit status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StatusState {
     Success,
     Failure,
@@ -130,7 +143,7 @@ pub enum StatusState {
 }
 
 /// One commit status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitStatus {
     pub context: String,
     pub state: StatusState,
@@ -138,7 +151,7 @@ pub struct CommitStatus {
 }
 
 /// The latest status of each context of one ref.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RefStatuses {
     pub sha: String,
     pub statuses: Vec<CommitStatus>,
@@ -149,6 +162,98 @@ impl RefStatuses {
     pub fn get(&self, context: &str) -> Option<&CommitStatus> {
         self.statuses.iter().find(|s| s.context == context)
     }
+}
+
+/// The state of one deployment status. A value the hub does not know is
+/// [`Other`](Self::Other), never an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentState {
+    Success,
+    Inactive,
+    Failure,
+    Error,
+    Queued,
+    Pending,
+    InProgress,
+    Waiting,
+    Other,
+}
+
+/// The newest status of one deployment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentStatus {
+    pub state: DeploymentState,
+    /// `log_url`, or `target_url` when there is none. It usually holds the
+    /// Actions run and job (`.../actions/runs/<run>/job/<job>`).
+    pub log_url: Option<String>,
+    pub created_at: String,
+}
+
+/// One Actions job, as far as a deploy needs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Job {
+    pub id: u64,
+    pub name: String,
+    /// The version in a job named `Deploy v… to …`, found anywhere in the name.
+    pub version: Option<String>,
+    /// A step named for `ninja-actions/deploy` finished with `success`.
+    pub deploy_step_ok: bool,
+    /// The job has finished, so it will not change again.
+    pub completed: bool,
+}
+
+/// One deployment with what `ngf-deploy` reads to decide what is live.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentView {
+    pub deployment: Deployment,
+    pub status: Option<DeploymentStatus>,
+    pub job: Option<Job>,
+}
+
+/// The version in a job name: `Deploy (v[^ ]+) to`, found anywhere in it.
+pub fn job_version(name: &str) -> Option<String> {
+    for (at, _) in name.match_indices("Deploy v") {
+        let rest = &name[at + "Deploy ".len()..];
+        let token = rest.split(' ').next().unwrap_or("");
+        if token.len() > 1 && rest[token.len()..].starts_with(" to") {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+/// The job number in a URL that holds `/job/<digits>`. Digits only.
+pub fn job_id(url: &str) -> Option<u64> {
+    let at = url.rfind("/job/")? + "/job/".len();
+    let rest = &url[at..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || !matches!(rest[digits..].chars().next(), None | Some('?' | '#' | '/')) {
+        return None;
+    }
+    rest[..digits].parse().ok()
+}
+
+/// Which entry of `views` (newest first) is live, as `ngf-deploy` decides.
+///
+/// The newest entry that has a version in its job name and a newest status of
+/// `success` or `inactive` is live. `failure` and `error` count only when the
+/// job's `ninja-actions/deploy` step succeeded. An entry with no version, no
+/// status or any other state is skipped.
+pub fn live_entry(views: &[DeploymentView]) -> Option<usize> {
+    views.iter().position(|v| {
+        let (Some(status), Some(job)) = (&v.status, &v.job) else {
+            return false;
+        };
+        if job.version.is_none() {
+            return false;
+        }
+        match status.state {
+            DeploymentState::Success | DeploymentState::Inactive => true,
+            DeploymentState::Failure | DeploymentState::Error => job.deploy_step_ok,
+            _ => false,
+        }
+    })
 }
 
 // The wire shapes below mirror GitHub's JSON. Unknown fields are ignored.
@@ -234,6 +339,72 @@ struct WireStatus {
     state: String,
     #[serde(default)]
     updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct WireDeploymentStatus {
+    state: String,
+    #[serde(default)]
+    log_url: Option<String>,
+    #[serde(default)]
+    target_url: Option<String>,
+    #[serde(default)]
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+struct WireJob {
+    id: u64,
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    steps: Vec<WireStep>,
+}
+
+#[derive(Deserialize)]
+struct WireStep {
+    name: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+/// Parses one page of `GET /repos/{o}/{r}/deployments/{id}/statuses`.
+pub fn parse_deployment_statuses(body: &[u8]) -> Result<Vec<DeploymentStatus>, SourceError> {
+    let wire: Vec<WireDeploymentStatus> = from_body("deployment statuses", body)?;
+    Ok(wire
+        .into_iter()
+        .map(|s| DeploymentStatus {
+            state: match s.state.as_str() {
+                "success" => DeploymentState::Success,
+                "inactive" => DeploymentState::Inactive,
+                "failure" => DeploymentState::Failure,
+                "error" => DeploymentState::Error,
+                "queued" => DeploymentState::Queued,
+                "pending" => DeploymentState::Pending,
+                "in_progress" => DeploymentState::InProgress,
+                "waiting" => DeploymentState::Waiting,
+                _ => DeploymentState::Other,
+            },
+            log_url: s.log_url.filter(|u| !u.is_empty()).or(s.target_url),
+            created_at: s.created_at,
+        })
+        .collect())
+}
+
+/// Parses `GET /repos/{o}/{r}/actions/jobs/{id}`.
+pub fn parse_job(body: &[u8]) -> Result<Job, SourceError> {
+    let wire: WireJob = from_body("job", body)?;
+    let deploy_step_ok = wire.steps.iter().any(|s| {
+        s.name.contains("ninja-actions/deploy") && s.conclusion.as_deref() == Some("success")
+    });
+    Ok(Job {
+        id: wire.id,
+        version: job_version(&wire.name),
+        name: wire.name,
+        deploy_step_ok,
+        completed: wire.status == "completed",
+    })
 }
 
 /// Parses one page of `GET /installation/repositories`.

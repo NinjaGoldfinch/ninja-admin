@@ -1,0 +1,497 @@
+//! The real GitHub client's logic (P1-01), over an in-memory transport.
+//!
+//! The transport answers fixture bodies and planted answers and records every
+//! path it is asked for. Nothing here opens a connection.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use hub::sources::SourceError;
+use hub::sources::github::{CiState, DeploymentState, GitHub, StatusState};
+use hub::sources::github_rest::{HttpAnswer, MAX_PAGES, RestGitHub, Transport};
+
+const SECRET: &str = "SECRET-VALUE-1234";
+const NEXT: &str = "https://api.github.com";
+
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    link: Option<String>,
+    retry_after: Option<String>,
+    remaining: Option<String>,
+    reset: Option<String>,
+    body: Vec<u8>,
+}
+
+fn reply(status: u16, body: impl AsRef<[u8]>) -> Reply {
+    Reply {
+        status,
+        link: None,
+        retry_after: None,
+        remaining: None,
+        reset: None,
+        body: body.as_ref().to_vec(),
+    }
+}
+
+impl Reply {
+    fn link(mut self, link: &str) -> Self {
+        self.link = Some(link.into());
+        self
+    }
+}
+
+fn fixture(rel: &str) -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/github")
+            .join(rel),
+    )
+    .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+type Handler = Box<dyn Fn(&str) -> Result<Reply, SourceError> + Send + Sync>;
+
+/// Answers by path, and records the paths.
+struct Mem {
+    handler: Handler,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Mem {
+    fn routes(routes: Vec<(&str, Reply)>) -> Self {
+        let map: HashMap<String, Reply> = routes
+            .into_iter()
+            .map(|(p, r)| (p.to_string(), r))
+            .collect();
+        Self::with(move |path| {
+            map.get(path)
+                .cloned()
+                .ok_or_else(|| SourceError::Unavailable(format!("no route {path}")))
+        })
+    }
+
+    fn with(f: impl Fn(&str) -> Result<Reply, SourceError> + Send + Sync + 'static) -> Self {
+        Self {
+            handler: Box::new(f),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn one(r: Reply) -> Self {
+        Self::with(move |_| Ok(r.clone()))
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Transport for &Mem {
+    async fn get(&self, path: &str) -> Result<HttpAnswer, SourceError> {
+        assert!(path.starts_with('/'), "the transport gets a path: {path}");
+        self.seen.lock().unwrap().push(path.to_string());
+        let r = (self.handler)(path)?;
+        Ok(HttpAnswer {
+            status: r.status,
+            link: r.link,
+            retry_after: r.retry_after,
+            ratelimit_remaining: r.remaining,
+            ratelimit_reset: r.reset,
+            body: r.body,
+        })
+    }
+}
+
+fn now() -> u64 {
+    1_000
+}
+
+fn client(mem: &Mem) -> RestGitHub<&Mem> {
+    RestGitHub::with_clock(mem, now)
+}
+
+fn runs(conclusion: &str) -> String {
+    format!(
+        r#"{{"total_count":1,"check_runs":[{{"name":"x","status":"completed","conclusion":"{conclusion}"}}]}}"#
+    )
+}
+
+const RUNS_PATH: &str = "/repos/o/r/commits/main/check-runs?per_page=100";
+
+fn no_secret(err: &SourceError) {
+    let text = format!("{err} {err:?}");
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!text.contains("api.github.com"), "{text}");
+    assert!(!text.contains("/repos/"), "{text}");
+}
+
+#[tokio::test]
+async fn check_run_pages_are_joined_before_the_state_is_folded() {
+    let page2 = "/repos/o/r/commits/main/check-runs?per_page=100&page=2";
+    let mem = Mem::routes(vec![
+        (
+            RUNS_PATH,
+            reply(200, runs("success")).link(&format!(
+                "<{NEXT}{page2}>; rel=\"next\", <{NEXT}{page2}>; rel=\"last\""
+            )),
+        ),
+        (page2, reply(200, runs("failure"))),
+    ]);
+    assert_eq!(
+        client(&mem).ci_state("o/r", "main").await.unwrap(),
+        CiState::Failing
+    );
+    assert_eq!(mem.seen(), [RUNS_PATH, page2]);
+
+    let mem = Mem::one(reply(200, runs("success")));
+    assert_eq!(
+        client(&mem).ci_state("o/r", "main").await.unwrap(),
+        CiState::Passing
+    );
+}
+
+#[tokio::test]
+async fn repositories_follow_the_link_header() {
+    let first = fixture("installation/repositories.json");
+    let page2 = "/installation/repositories?per_page=100&page=2";
+    let mem = Mem::routes(vec![
+        (
+            "/installation/repositories?per_page=100",
+            reply(200, first).link(&format!("<{NEXT}{page2}>; rel=\"next\"")),
+        ),
+        (
+            page2,
+            reply(
+                200,
+                r#"{"repositories":[{"full_name":"o/z","name":"z","default_branch":"main"}]}"#,
+            ),
+        ),
+    ]);
+    let repos = client(&mem).repos().await.unwrap();
+    assert_eq!(repos.len(), 4);
+    assert_eq!(repos[3].full_name, "o/z");
+}
+
+#[tokio::test]
+async fn a_next_link_to_another_host_is_malformed_and_not_followed() {
+    for link in [
+        format!("<https://evil.example/{SECRET}>; rel=\"next\""),
+        format!("<http://api.github.com/{SECRET}>; rel=\"next\""),
+        format!("<https://api.github.com.evil.example/{SECRET}>; rel=\"next\""),
+        format!("<{NEXT}/a b/{SECRET}>; rel=\"next\""),
+        format!("{SECRET}; rel=\"next\""),
+    ] {
+        let mem = Mem::one(reply(200, runs("success")).link(&link));
+        let err = client(&mem).ci_state("o/r", "main").await.unwrap_err();
+        assert!(
+            matches!(err, SourceError::Malformed(_)),
+            "{err:?} for {link}"
+        );
+        no_secret(&err);
+        assert!(!format!("{err}").contains("evil"), "{err}");
+        assert_eq!(mem.seen().len(), 1);
+    }
+    // A link with no next is the end of the list.
+    let mem = Mem::one(reply(200, runs("success")).link("<https://evil.example/x>; rel=\"last\""));
+    assert!(client(&mem).ci_state("o/r", "main").await.is_ok());
+}
+
+#[tokio::test]
+async fn reaching_the_page_cap_is_an_error_and_not_a_short_list() {
+    let mem = Mem::with(|path| {
+        let n: usize = path
+            .split("&page=")
+            .nth(1)
+            .map_or(1, |p| p.parse().unwrap())
+            + 1;
+        Ok(reply(200, runs("success")).link(&format!(
+            "<{NEXT}/repos/o/r/commits/main/check-runs?per_page=100&page={n}>; rel=\"next\""
+        )))
+    });
+    let err = client(&mem).ci_state("o/r", "main").await.unwrap_err();
+    assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+    assert_eq!(mem.seen().len(), MAX_PAGES);
+
+    // A list of exactly the cap, whose last page has no next link, is fine.
+    let mem = Mem::with(|path| {
+        let n: usize = path
+            .split("&page=")
+            .nth(1)
+            .map_or(1, |p| p.parse().unwrap());
+        let r = reply(200, runs("success"));
+        Ok(if n < MAX_PAGES {
+            r.link(&format!(
+                "<{NEXT}/repos/o/r/commits/main/check-runs?per_page=100&page={}>; rel=\"next\"",
+                n + 1
+            ))
+        } else {
+            r
+        })
+    });
+    assert_eq!(
+        client(&mem).ci_state("o/r", "main").await.unwrap(),
+        CiState::Passing
+    );
+}
+
+#[tokio::test]
+async fn a_next_link_that_points_back_is_malformed() {
+    let mem =
+        Mem::one(reply(200, runs("success")).link(&format!("<{NEXT}{RUNS_PATH}>; rel=\"next\"")));
+    let err = client(&mem).ci_state("o/r", "main").await.unwrap_err();
+    assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+    assert_eq!(mem.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn commit_statuses_are_paged_and_the_sha_comes_from_the_first_page() {
+    let first = "/repos/o/r/commits/v1/status?per_page=100";
+    let second = "/repos/o/r/commits/v1/status?per_page=100&page=2";
+    let page = |sha: char, ctx: &str| {
+        format!(
+            r#"{{"sha":"{}","statuses":[{{"context":"{ctx}","state":"success","updated_at":"2026-12-01T00:00:00Z"}}]}}"#,
+            sha.to_string().repeat(64)
+        )
+    };
+    let mem = Mem::routes(vec![
+        (
+            first,
+            reply(200, page('a', "staging/smoke")).link(&format!("<{NEXT}{second}>; rel=\"next\"")),
+        ),
+        (second, reply(200, page('b', "prod/deployed"))),
+    ]);
+    let s = client(&mem).ref_statuses("o/r", "v1").await.unwrap();
+    assert_eq!(s.sha, "a".repeat(64));
+    assert_eq!(s.get("staging/smoke").unwrap().state, StatusState::Success);
+    assert!(s.get("prod/deployed").is_some());
+}
+
+#[tokio::test]
+async fn a_missing_latest_release_is_none() {
+    let mem = Mem::one(reply(404, format!("{{\"message\":\"{SECRET}\"}}")));
+    assert_eq!(client(&mem).latest_release("o/r").await.unwrap(), None);
+    assert_eq!(mem.seen(), ["/repos/o/r/releases/latest"]);
+    let mem = Mem::one(reply(
+        200,
+        fixture("repos/NinjaGoldfinch/riot-proxy/releases/latest.json"),
+    ));
+    assert_eq!(
+        client(&mem)
+            .latest_release("o/r")
+            .await
+            .unwrap()
+            .unwrap()
+            .tag,
+        "v2.13.0"
+    );
+    // A 404 is a refusal everywhere else.
+    let mem = Mem::one(reply(404, "{}"));
+    assert!(matches!(
+        client(&mem).open_pulls("o/r").await,
+        Err(SourceError::Refused(_))
+    ));
+}
+
+#[tokio::test]
+async fn rate_limit_answers_carry_the_wait() {
+    let mut r = reply(429, "{}");
+    r.retry_after = Some("30".into());
+    let err = client(&Mem::one(r)).repos().await.unwrap_err();
+    assert_eq!(
+        err,
+        SourceError::RateLimited {
+            retry_after: Some(Duration::from_secs(30))
+        }
+    );
+
+    let mut r = reply(403, "{}");
+    r.remaining = Some("0".into());
+    r.reset = Some("1120".into());
+    let err = client(&Mem::one(r)).repos().await.unwrap_err();
+    assert_eq!(
+        err,
+        SourceError::RateLimited {
+            retry_after: Some(Duration::from_secs(120))
+        }
+    );
+
+    let err = client(&Mem::one(reply(429, "{}")))
+        .repos()
+        .await
+        .unwrap_err();
+    assert_eq!(err, SourceError::RateLimited { retry_after: None });
+}
+
+#[tokio::test]
+async fn statuses_map_to_refused_and_unavailable_with_the_code_only() {
+    for (code, refused) in [
+        (403, true),
+        (404, true),
+        (401, true),
+        (422, true),
+        (301, true),
+        (302, true),
+        (500, false),
+        (502, false),
+        (503, false),
+        (600, false),
+        (99, false),
+    ] {
+        let mem = Mem::one(reply(code, format!("{{\"message\":\"{SECRET}\"}}")));
+        let err = client(&mem).open_pulls("o/r").await.unwrap_err();
+        match (&err, refused) {
+            (SourceError::Refused(m), true) | (SourceError::Unavailable(m), false) => {
+                assert_eq!(m, &format!("HTTP {code} for pull requests"));
+            }
+            _ => panic!("{code}: {err:?}"),
+        }
+        no_secret(&err);
+    }
+}
+
+#[tokio::test]
+async fn no_error_holds_a_planted_secret() {
+    let mut cases: Vec<Reply> = Vec::new();
+    for code in [200, 403, 404, 429, 500] {
+        let mut r = reply(code, format!("{{\"x\":\"{SECRET}\""));
+        r.retry_after = Some(SECRET.into());
+        r.remaining = Some(SECRET.into());
+        r.reset = Some(SECRET.into());
+        cases.push(r.link(&format!("<https://evil.example/{SECRET}>; rel=\"next\"")));
+    }
+    for r in cases {
+        let mem = Mem::one(r);
+        let g = client(&mem);
+        for err in [
+            g.repos().await.err(),
+            g.ci_state("o/r", "main").await.err(),
+            g.open_pulls("o/r").await.err(),
+            g.latest_release("o/r").await.err(),
+            g.deployments("o/r", "prod").await.err(),
+            g.ref_statuses("o/r", "v1").await.err(),
+            g.deployment_status("o/r", 1).await.err(),
+            g.job("o/r", 1).await.err(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            no_secret(&err);
+        }
+    }
+    // The answer prints its status and length only.
+    let mut r = reply(200, SECRET);
+    r.link = Some(SECRET.into());
+    let a = HttpAnswer {
+        status: r.status,
+        link: r.link,
+        retry_after: Some(SECRET.into()),
+        ratelimit_remaining: None,
+        ratelimit_reset: None,
+        body: r.body,
+    };
+    let text = format!("{a:?}");
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(text.contains("200"));
+}
+
+#[tokio::test]
+async fn a_transport_failure_passes_through() {
+    let mem = Mem::with(|_| Err(SourceError::Unavailable("connection failed".into())));
+    assert_eq!(
+        client(&mem).repos().await.unwrap_err(),
+        SourceError::Unavailable("connection failed".into())
+    );
+}
+
+#[tokio::test]
+async fn deployments_ask_for_one_environment_and_fifteen() {
+    let mem = Mem::one(reply(
+        200,
+        fixture("repos/NinjaGoldfinch/riot-proxy/deployments/staging.json"),
+    ));
+    let d = client(&mem).deployments("o/r", "staging").await.unwrap();
+    assert_eq!(d.len(), 2);
+    assert_eq!(
+        mem.seen(),
+        ["/repos/o/r/deployments?environment=staging&per_page=15"]
+    );
+}
+
+#[tokio::test]
+async fn deployment_status_and_job_read_their_routes() {
+    let statuses = fixture("repos/NinjaGoldfinch/riot-proxy/deployments/9002/statuses.json");
+    let mem = Mem::one(reply(200, statuses));
+    let s = client(&mem)
+        .deployment_status("o/r", 9002)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.state, DeploymentState::Success);
+    assert_eq!(
+        mem.seen(),
+        ["/repos/o/r/deployments/9002/statuses?per_page=1"]
+    );
+    let none = Mem::one(reply(200, "[]"));
+    assert_eq!(
+        client(&none).deployment_status("o/r", 1).await.unwrap(),
+        None
+    );
+
+    let job = fixture("repos/NinjaGoldfinch/riot-proxy/actions/jobs/8002.json");
+    let mem = Mem::one(reply(200, job));
+    let j = client(&mem).job("o/r", 8002).await.unwrap();
+    assert_eq!(j.version.as_deref(), Some("v2.13.0"));
+    assert_eq!(mem.seen(), ["/repos/o/r/actions/jobs/8002"]);
+}
+
+#[tokio::test]
+async fn a_bad_name_is_refused_before_any_request_and_not_echoed() {
+    let mem = Mem::one(reply(200, "{}"));
+    let g = client(&mem);
+    let evil = [
+        "a/../b", "..", "a/b/c", "", "a b", "a?x=1", "a&b", "a#b", "a%2e", "/a", "a/",
+    ];
+    for repo in [
+        "", "o", "o/", "/r", "o/r/x", "../r", "o/..", "o/r?x", "o/r&x", "o/r#x", "o/r%2e", "o /r",
+    ] {
+        for r in [
+            g.open_pulls(repo).await.map(drop),
+            g.latest_release(repo).await.map(drop),
+            g.deployments(repo, "prod").await.map(drop),
+            g.deployment_status(repo, 1).await.map(drop),
+            g.job(repo, 1).await.map(drop),
+        ] {
+            assert_eq!(
+                r.unwrap_err(),
+                SourceError::Refused("bad name".into()),
+                "{repo:?}"
+            );
+        }
+    }
+    for git_ref in [
+        "", "a/../b", "..", ".", "a//b", "/a", "a/", "a?b", "a&b", "a#b", "a%2e", "a b",
+    ] {
+        assert_eq!(
+            g.ci_state("o/r", git_ref).await.unwrap_err(),
+            SourceError::Refused("bad name".into()),
+            "{git_ref:?}"
+        );
+        assert!(g.ref_statuses("o/r", git_ref).await.is_err());
+    }
+    for env in ["", "a/b", "..x?", "a?b", "a&b", "a#b", "a%2e", "a b"] {
+        assert_eq!(
+            g.deployments("o/r", env).await.unwrap_err(),
+            SourceError::Refused("bad name".into()),
+            "{env:?}"
+        );
+    }
+    let _ = evil;
+    assert!(mem.seen().is_empty(), "{:?}", mem.seen());
+    // Names with slashes in a ref are allowed (a branch such as `release/1`).
+    let ok = Mem::one(reply(200, runs("success")));
+    assert!(client(&ok).ci_state("o/r", "release/1.2_x-y").await.is_ok());
+}

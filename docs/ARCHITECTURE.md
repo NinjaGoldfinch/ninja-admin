@@ -30,10 +30,14 @@ flowchart TD
 
 ## What the hub stores
 
-One SQLite file. Only `meta` exists so far (a key and value table, migration
-1). The other tables are still proposed:
+One SQLite file. `meta` (a key and value table, migration 1) and `snapshots`
+(migration 2) exist so far. `snapshots` holds the last value from each source:
+`source`, `key` (together the primary key), `body` (JSON text), `fetched_at_ms`
+(milliseconds since the epoch), `error` and `error_at_ms`. A source that has
+never answered has a row with an error and no body, and a failed fetch changes
+only the error, so the old body and its fetch time stay. The other tables are
+still proposed:
 
-- `snapshots`: the last value from each source, with when it was fetched.
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
   for a limited time.
 - `audit`: one row for every action, refused or allowed.
@@ -127,7 +131,9 @@ asked for first.
   `tracing` and `tracing-subscriber` (logging). rusqlite is used with its
   `bundled` feature, so SQLite is compiled into the one static binary. The
   hub uses the contract crate's `server` feature.
-- Development only, for the hub's tests: `tower` and `serde_json`.
+- For the hub, `serde_json` is a normal dependency since P0-07: it parses the
+  answers of outside systems. `tower` stays development only, for the hub's
+  tests.
 - For the hub, agreed by the owner for P0-06: `include_dir` 0.7.4, which embeds
   `web/dist` in the binary.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,

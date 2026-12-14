@@ -35,3 +35,7 @@ fakes = []
 [[test]]
 name = "sources"
 required-features = ["fakes"]
+
+[[test]]
+name = "github_collector"
+required-features = ["fakes"]

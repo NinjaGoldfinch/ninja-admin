@@ -1,11 +1,13 @@
 //! The outside systems, each behind a trait.
 //!
 //! The hub depends on the traits only. Nothing outside this module names a
-//! fake, and no real client exists yet: P1-01, P1-04, P1-06 and P4-01 write
-//! them. Each trait has only the calls those tasks' boxes need.
+//! fake. The GitHub client's logic exists ([`github_rest`], over a `Transport`
+//! seam) but its HTTPS transport does not, and the other real clients are for
+//! P1-04, P1-06 and P4-01. Each trait has only the calls those tasks' boxes
+//! need.
 //!
 //! - [`github::GitHub`], for P1-01: repositories, CI state, pull requests, the
-//!   latest release, deployments and commit statuses.
+//!   latest release, deployments, their statuses and jobs, and commit statuses.
 //! - [`service::ContractService`], for P1-04: manifest, status and metrics of
 //!   one service's admin URL, as the types in the `contract` crate.
 //! - [`ingest::Ingest`], for P1-06: the host list, one host's stats and alerts.
@@ -29,6 +31,7 @@ pub mod cloudflare;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fake;
 pub mod github;
+pub mod github_rest;
 pub mod ingest;
 pub mod service;
 

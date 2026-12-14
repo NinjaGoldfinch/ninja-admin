@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod build_info;
+pub mod collectors;
 pub mod config;
 pub mod db;
 pub mod routes;

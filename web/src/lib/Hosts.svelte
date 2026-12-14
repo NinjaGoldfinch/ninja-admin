@@ -57,7 +57,7 @@ const toneClass: Record<HostRow["tone"], string> = {
 							<td class="px-3 py-2">{r.cpu}</td>
 							<td class="px-3 py-2">{r.ram}</td>
 							<td class="px-3 py-2">
-								{#each r.disks as d (d)}
+								{#each r.disks as d, i (i)}
 									<div>{d}</div>
 								{:else}
 									—
@@ -65,7 +65,7 @@ const toneClass: Record<HostRow["tone"], string> = {
 							</td>
 							<td class="px-3 py-2">{r.alerts}</td>
 						</tr>
-						{#each r.services as s (s.name)}
+						{#each r.services as s, i (i)}
 							<tr class="text-xs" data-service>
 								<td class="py-1 pl-8 pr-3 text-muted">{s.name}</td>
 								<td class="px-3 py-1 {toneClass[s.tone]}">{s.stateText}</td>

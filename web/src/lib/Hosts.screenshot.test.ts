@@ -166,6 +166,32 @@ test("an event updates a row without a remount, and removed drops it", async () 
 	await expect.poll(() => hostNames()).not.toContain("ngf-prod-syd1");
 });
 
+test("a repeated mount and a repeated service name render without error", async () => {
+	const src = await setup();
+	const disk = { mount: "/", total_bytes: 80 * GIB, used_percent: 35 };
+	src.emit(
+		"hosts",
+		hitem(
+			"dup",
+			body("dup", {
+				sample: {
+					...sample(1),
+					disks: [disk, disk],
+					services: [svc("twin", true), svc("twin", false)],
+				},
+			}),
+		),
+	);
+	await expect.poll(() => hostNames()).toContain("dup");
+	const rows = [...document.querySelectorAll("tbody tr")].map(cells);
+	const at = rows.findIndex((r) => r[0] === "dup");
+	expect(rows[at][5]).toBe("/ 35% of 80.0 GiB/ 35% of 80.0 GiB");
+	expect(rows[at + 1][0]).toBe("twin");
+	expect(rows[at + 2][0]).toBe("twin");
+	expect(rows[at + 1][1]).toBe("running");
+	expect(rows[at + 2][1]).toBe("down");
+});
+
 test("a name with markup shows as literal text", async () => {
 	const src = await setup();
 	src.emit("hosts", hitem("<b>x</b>", body("<b>x</b>")));

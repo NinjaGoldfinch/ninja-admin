@@ -335,6 +335,36 @@ fn db_named(name: &str) -> Db {
 }
 
 #[tokio::test]
+async fn a_newer_sample_changes_a_reporting_hosts_body() {
+    let dir = ingest_dir("hosts_newer");
+    let db = db("hosts_newer_db");
+    let (mut c, _) = collector_over(&dir, &db, PROD_SERVICE);
+    let mut rx = db.subscribe_changes();
+    c.pass(T0, &intervals()).await;
+    let before = db.snapshot(SOURCE, PROD).unwrap().unwrap().body;
+    let counter = *rx.borrow_and_update();
+    let path = dir.join("hosts/ngf-prod-syd1/stats.json");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"timestamp\": 1765700000000"));
+    fs::write(
+        &path,
+        text.replace(
+            "\"timestamp\": 1765700000000",
+            "\"timestamp\": 1765700030000",
+        ),
+    )
+    .unwrap();
+    c.pass(T0 + 30_000, &intervals()).await;
+    let after = db.snapshot(SOURCE, PROD).unwrap().unwrap().body;
+    assert_ne!(before, after);
+    assert!(*rx.borrow() > counter, "the change counter moved");
+    assert_eq!(
+        view(&db, PROD).sample.unwrap().timestamp_ms,
+        1_765_700_030_000
+    );
+}
+
+#[tokio::test]
 async fn a_second_identical_pass_leaves_the_body_unchanged() {
     let db = db("hosts_same");
     let (mut c, _) = collector_over(&fixtures_dir().join("ingest"), &db, PROD_SERVICE);

@@ -129,7 +129,7 @@ The other tables are still proposed:
 | Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. The owner agreed all three on 2026-12-14. |
 | GitHub runs in progress | 5 seconds while a run the panel started is live |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds (agreed by the owner on 2026-12-14) |
-| `ninja-ingest` | 30 seconds. The hosts collector uses it, one pass after the last ended, with 20 seconds for each host's calls. **Proposed**, not agreed: so is the stale line of 90 seconds. |
+| `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The 20 seconds for each host's calls is **proposed**, not agreed. |
 | Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request |
 
 ## The hub's API for the UI
@@ -174,7 +174,7 @@ it and a gate step fails when they are out of date.
   - **Stale.** An item is stale when its snapshot is older than its source's
     interval times three. GitHub is 60 seconds, so 180 seconds. A service's status
     is 10 seconds, so 30 seconds. The owner agreed both on 2026-12-14. A host's
-    figures are 30 seconds, so 90 seconds: **proposed**, not agreed.
+    figures are 30 seconds, so 90 seconds, agreed by the owner on 2026-12-14.
   - **Limits.** At most 64 streams at once; one more gets `503`, as does any
     request after the hub began to stop. A client that falls 1024 frames behind
     gets a snapshot and holds nobody else back. The response is
@@ -206,7 +206,8 @@ it and a gate step fails when they are out of date.
   was refused.
 - **ninja-ingest.** Its read routes take no token (only `POST /v1/ingest`
   does). The hub sends it no credential, so who may read ingest rests on the
-  tailnet and on where ingest listens.
+  tailnet and on where ingest listens. The owner agreed on 2026-12-14 that the
+  hub reads ingest over the tailnet with no token.
 
 ## Deploys and releases through the existing pipeline
 

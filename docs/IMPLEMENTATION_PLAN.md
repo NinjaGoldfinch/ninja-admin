@@ -234,11 +234,11 @@ gate.
 
 Read: `web/` shell. After: P1-02. Checked by: the gate.
 
-- [ ] One row per repository: name, visibility, archived, CI on the default
+- [x] One row per repository: name, visibility, archived, CI on the default
       branch, open pull requests, latest release, last push.
-- [ ] Archived repositories are hidden until a filter shows them.
-- [ ] The screen fills from the stream and updates without a reload.
-- [ ] A screenshot test covers a mix of public, private and archived
+- [x] Archived repositories are hidden until a filter shows them.
+- [x] The screen fills from the stream and updates without a reload.
+- [x] A screenshot test covers a mix of public, private and archived
       repositories.
 
 ## P1-04 The service registry and the contract poller

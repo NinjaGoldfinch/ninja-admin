@@ -372,6 +372,8 @@ deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
   ends in `.ts.net`, or a name with no dot (a tailnet machine name or
   `localhost`). This guards against a mistake in the file, because the token
   would cross the internet in clear text. It is not a check of where the name
-  resolves. `https` may name any host.
+  resolves. A name with no dot must begin with a letter, and no label may be
+  `0x` and hex digits, because the system resolver reads some numeric-looking
+  names, such as `0x08080808`, as IP addresses. `https` may name any host.
 - A service with no `admin_url` is listed as `no_contract` and shown as "no
   contract yet".

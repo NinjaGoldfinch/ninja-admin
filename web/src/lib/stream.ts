@@ -1,7 +1,13 @@
 // The client for GET /api/stream. Framework-free, so any screen can reuse it.
 // The hub sends named events: `snapshot`, then one event per topic. The
 // browser's EventSource reconnects with Last-Event-ID by itself, so this
-// module never opens a second connection of its own.
+// module never opens a second connection of its own. The one exception to
+// "keeps going" is a session that ended: the browser's EventSource does not
+// retry after a 401, so on an error an optional session check runs, and if it
+// says "signed_out" the source is closed and the status becomes "signed_out".
+// There is no timer and no loop here.
+
+import type { SessionResult } from "./auth";
 
 export type StreamItem = {
 	topic: string;
@@ -21,7 +27,7 @@ export type EventSourceLike = {
 
 export const TOPICS = ["repos", "services", "deploys", "hosts", "storage"];
 
-export type StreamStatus = "connecting" | "live" | "closed";
+export type StreamStatus = "connecting" | "live" | "closed" | "signed_out";
 
 export type StreamState = {
 	status: StreamStatus;
@@ -73,10 +79,35 @@ function parse(data: string): unknown {
 export function connectStream(
 	url = "/api/stream",
 	open: (u: string) => EventSourceLike = (u) => new EventSource(u),
+	check?: () => Promise<SessionResult>,
 ): Stream {
 	const source = open(url);
 	let state: StreamState = { status: "connecting", items: new Map() };
 	const subscribers = new Set<(s: StreamState) => void>();
+	let done = false;
+	let inFlight = false;
+	// An error that arrived while a check was running. If the check then does
+	// not end the session and the source is closed, that error was the last
+	// one the browser will send, so one more check runs. Bounded by events.
+	let dropped = false;
+
+	const runCheck = (fn: () => Promise<SessionResult>) => {
+		inFlight = true;
+		dropped = false;
+		fn()
+			.catch((): SessionResult => "unknown")
+			.then((result) => {
+				inFlight = false;
+				if (done) return;
+				if (result === "signed_out") {
+					done = true;
+					source.close();
+					set({ ...state, status: "signed_out" });
+				} else if (dropped && source.readyState === 2) {
+					runCheck(fn);
+				}
+			});
+	};
 
 	const set = (next: StreamState) => {
 		state = next;
@@ -91,6 +122,12 @@ export function connectStream(
 			...state,
 			status: source.readyState === 2 ? "closed" : "connecting",
 		});
+		if (!check || done) return;
+		if (inFlight) {
+			dropped = true;
+			return;
+		}
+		runCheck(check);
 	});
 	source.addEventListener("snapshot", (e) => {
 		const body = parse(e.data);
@@ -126,6 +163,7 @@ export function connectStream(
 		current: () => state,
 		item: (s, k) => state.items.get(itemId(s, k)),
 		close() {
+			done = true;
 			source.close();
 		},
 	};

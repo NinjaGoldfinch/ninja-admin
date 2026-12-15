@@ -1,15 +1,73 @@
 <script lang="ts">
+import { untrack } from "svelte";
+import { checkSession, type FetchLike, realFetch } from "./lib/auth";
 import Deploys from "./lib/Deploys.svelte";
 import Hosts from "./lib/Hosts.svelte";
 import { sectionFromHash } from "./lib/nav";
 import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
 import Shell from "./lib/Shell.svelte";
-import { connectStream } from "./lib/stream";
+import SignIn from "./lib/SignIn.svelte";
+import type { CredentialsLike } from "./lib/signin";
+import { connectStream, type EventSourceLike, type Stream } from "./lib/stream";
 import { pageTitle } from "./lib/title";
 
-const stream = connectStream();
-$effect(() => () => stream.close());
+let {
+	fetcher = realFetch,
+	credentials = navigator.credentials,
+	open = (u: string) => new EventSource(u),
+}: {
+	fetcher?: FetchLike;
+	credentials?: CredentialsLike;
+	open?: (u: string) => EventSourceLike;
+} = $props();
+
+let phase = $state<"checking" | "ok" | "signed_out" | "unknown">("checking");
+let stream = $state.raw<Stream | null>(null);
+let unsubscribe: (() => void) | null = null;
+let starting = false;
+let disposed = false;
+
+function drop() {
+	unsubscribe?.();
+	unsubscribe = null;
+	stream?.close();
+	stream = null;
+}
+
+// Checks the session first and opens no EventSource before it says "ok".
+async function start() {
+	if (starting) return;
+	starting = true;
+	drop();
+	phase = "checking";
+	const result = await checkSession(fetcher);
+	if (disposed) {
+		starting = false;
+		return;
+	}
+	if (result === "ok") {
+		const s = connectStream("/api/stream", open, () => checkSession(fetcher));
+		stream = s;
+		unsubscribe = s.subscribe((state) => {
+			if (state.status === "signed_out") {
+				drop();
+				phase = "signed_out";
+			}
+		});
+	}
+	phase = result;
+	starting = false;
+}
+
+$effect(() => {
+	disposed = false;
+	untrack(() => void start());
+	return () => {
+		disposed = true;
+		untrack(drop);
+	};
+});
 
 let section = $state(sectionFromHash(window.location.hash));
 
@@ -26,16 +84,33 @@ $effect(() => {
 });
 </script>
 
-<Shell current={section.id}>
-	{#if section.id === "repositories"}
-		<Repositories {stream} />
-	{:else if section.id === "deploys"}
-		<Deploys {stream} />
-	{:else if section.id === "services"}
-		<Services {stream} />
-	{:else if section.id === "hosts"}
-		<Hosts {stream} />
-	{:else}
-		<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
-	{/if}
-</Shell>
+{#if phase === "signed_out"}
+	<SignIn {credentials} {fetcher} onsignedin={start} />
+{:else if phase === "unknown"}
+	<div class="min-h-screen bg-bg text-text">
+		<main class="px-6 py-6">
+			<p class="text-13 text-muted">Cannot reach the hub.</p>
+			<button
+				type="button"
+				class="mt-4 flex h-8 items-center rounded-md border border-border-strong bg-raised px-3 text-13 text-text"
+				onclick={start}
+			>
+				Try again
+			</button>
+		</main>
+	</div>
+{:else if phase === "ok" && stream}
+	<Shell current={section.id}>
+		{#if section.id === "repositories"}
+			<Repositories {stream} />
+		{:else if section.id === "deploys"}
+			<Deploys {stream} />
+		{:else if section.id === "services"}
+			<Services {stream} />
+		{:else if section.id === "hosts"}
+			<Hosts {stream} />
+		{:else}
+			<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
+		{/if}
+	</Shell>
+{/if}

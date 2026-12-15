@@ -345,6 +345,55 @@ describe("reopening a closed source", () => {
 		expect(sources).toHaveLength(1);
 	});
 
+	test("a closed source never shows closed while it retries", async () => {
+		const { sources, stream, fail } = reopening();
+		const seen: string[] = [];
+		stream.subscribe((st) => seen.push(st.status));
+		await fail();
+		await vi.advanceTimersByTimeAsync(2000);
+		await fail();
+		await vi.advanceTimersByTimeAsync(4000);
+		sources[2].emit("open", "");
+		expect(sources).toHaveLength(3);
+		expect(seen).not.toContain("closed");
+		expect(seen[seen.length - 1]).toBe("live");
+	});
+
+	test("the old source is closed before the new one opens", async () => {
+		vi.useFakeTimers();
+		const sources: FakeSource[] = [];
+		let oldClosedAtOpen: boolean | undefined;
+		connectStream(
+			"/api/stream",
+			() => {
+				if (sources.length === 1) oldClosedAtOpen = sources[0].closed;
+				const s = new FakeSource();
+				sources.push(s);
+				return s;
+			},
+			async () => "unknown",
+		);
+		sources[0].readyState = 2;
+		sources[0].emit("error", "");
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(sources).toHaveLength(2);
+		expect(oldClosedAtOpen).toBe(true);
+		expect(sources[0].closed).toBe(true);
+		expect(sources[1].closed).toBe(false);
+	});
+
+	test("two errors on a closed source in one tick leave one timer", async () => {
+		const { sources } = reopening();
+		sources[0].readyState = 2;
+		sources[0].emit("error", "");
+		sources[0].emit("error", "");
+		await vi.advanceTimersByTimeAsync(0);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(vi.getTimerCount()).toBe(1);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(sources).toHaveLength(2);
+	});
+
 	test("a source the browser is still retrying is left alone", async () => {
 		const { sources, stream, checks } = reopening();
 		sources[0].emit("error", "");

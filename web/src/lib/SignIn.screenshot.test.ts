@@ -1,4 +1,4 @@
-import { mount, unmount } from "svelte";
+import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import "../styles";
@@ -290,6 +290,43 @@ test("app: sign out closes the stream and shows sign-in", async () => {
 	expect(sources[0].closed).toBe(true);
 	expect(sources).toHaveLength(1);
 	expect(h.calls).toContain("/api/sign-out");
+});
+
+test("app: two clicks on Sign out send one sign-out", async () => {
+	const h = newHub({ session: 200 });
+	mountApp(h);
+	await expect.poll(() => button("Sign out")).toBeDefined();
+	const b = button("Sign out") as HTMLButtonElement;
+	b.click();
+	b.click();
+	await expect.poll(() => button("Sign in with passkey")).toBeDefined();
+	expect(h.calls.filter((c) => c === "/api/sign-out")).toHaveLength(1);
+});
+
+test("app: a failed reconnect keeps the screen", async () => {
+	const h = newHub({ session: 200 });
+	const sources = mountApp(h);
+	await expect
+		.poll(() => sources.length === 1 && document.querySelector("nav") !== null)
+		.toBe(true);
+	h.session = 502;
+	sources[0].readyState = 2;
+	sources[0].emit("error", "");
+	flushSync();
+	expect(text()).not.toContain("The stream has closed");
+	await expect
+		.poll(() => h.calls.filter((c) => c === "/api/session").length)
+		.toBe(2);
+	await new Promise((r) => setTimeout(r, 0));
+	expect(document.querySelector("nav")).not.toBeNull();
+	for (const gone of [
+		"Sign in with passkey",
+		"Cannot reach the hub.",
+		"The stream has closed",
+	]) {
+		expect(text()).not.toContain(gone);
+	}
+	expect(sources).toHaveLength(1);
 });
 
 test("app: a failed sign out shows fixed text and checks the session again", async () => {

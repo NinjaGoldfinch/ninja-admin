@@ -22,9 +22,13 @@ async function signOutClick() {
 	if (busy || !onsignout) return;
 	busy = true;
 	failed = false;
-	const ok = await onsignout();
-	failed = !ok;
-	busy = false;
+	try {
+		failed = !(await onsignout());
+	} catch {
+		failed = true;
+	} finally {
+		busy = false;
+	}
 }
 </script>
 

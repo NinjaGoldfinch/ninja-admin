@@ -92,3 +92,86 @@ describe("connectStream", () => {
 		expect(src.closed).toBe(true);
 	});
 });
+
+describe("connectStream with a session check", () => {
+	function withCheck(result: () => Promise<"ok" | "signed_out" | "unknown">) {
+		const src = new FakeSource();
+		let opened = 0;
+		let checks = 0;
+		const stream = connectStream(
+			"/api/stream",
+			() => {
+				opened += 1;
+				return src;
+			},
+			() => {
+				checks += 1;
+				return result();
+			},
+		);
+		return { src, stream, opened: () => opened, checks: () => checks };
+	}
+	const settle = () => new Promise((r) => setTimeout(r, 0));
+
+	test("signed_out closes the source, sets the status and opens nothing more", async () => {
+		const { src, stream, opened, checks } = withCheck(async () => "signed_out");
+		src.emit("error", "");
+		await settle();
+		expect(src.closed).toBe(true);
+		expect(stream.current().status).toBe("signed_out");
+		expect(opened()).toBe(1);
+		src.emit("error", "");
+		await settle();
+		expect(checks()).toBe(1);
+		expect(opened()).toBe(1);
+	});
+
+	test("a burst of errors runs one check", async () => {
+		let release: (v: "ok") => void = () => {};
+		const { src, checks } = withCheck(
+			() => new Promise((r) => (release = r as (v: "ok") => void)),
+		);
+		src.emit("error", "");
+		src.emit("error", "");
+		src.emit("error", "");
+		expect(checks()).toBe(1);
+		release("ok");
+		await settle();
+		src.emit("error", "");
+		expect(checks()).toBe(2);
+	});
+
+	test.each(["ok", "unknown"] as const)("%s changes nothing", async (r) => {
+		const { src, stream } = withCheck(async () => r);
+		src.emit("error", "");
+		await settle();
+		expect(src.closed).toBe(false);
+		expect(stream.current().status).toBe("connecting");
+	});
+
+	test("a rejected check counts as unknown", async () => {
+		const { src, stream } = withCheck(() => Promise.reject(new Error("x")));
+		src.emit("error", "");
+		await settle();
+		expect(src.closed).toBe(false);
+		expect(stream.current().status).toBe("connecting");
+	});
+
+	test("close before the check settles leaves the status alone", async () => {
+		let release: (v: "signed_out") => void = () => {};
+		const { src, stream } = withCheck(
+			() => new Promise((r) => (release = r as (v: "signed_out") => void)),
+		);
+		src.emit("error", "");
+		stream.close();
+		release("signed_out");
+		await settle();
+		expect(stream.current().status).not.toBe("signed_out");
+	});
+
+	test("with no check an error does nothing more", () => {
+		const { src, stream } = setup();
+		src.emit("error", "");
+		expect(stream.current().status).toBe("connecting");
+	});
+});

@@ -291,10 +291,11 @@ the gate, then the owner with a real passkey.
 - [x] Sessions are server-side, slide for 30 days, have an absolute cap and can
       be revoked.
 - [x] The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`.
-- [ ] When a session ends the stream answers `401` and the UI goes to sign-in.
-      (The hub's half is done and tested in P1-07: the stream ends and the
-      reconnect gets `401`. The UI's half is the follow-up task, written from
-      "Sign-in (P1-07)" in `docs/ARCHITECTURE.md`.)
+- [x] When a session ends the stream answers `401` and the UI goes to sign-in.
+      (Both halves are done and tested: the hub ends the stream and the
+      reconnect gets `401`; the UI checks the session on a stream error and
+      shows sign-in. The owner's check with a real passkey on the tailnet comes
+      after P1-08, and the gate cannot prove it.)
 
 ## P1-08 First deploy of the hub
 

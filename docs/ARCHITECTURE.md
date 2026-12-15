@@ -299,6 +299,15 @@ once any passkey exists. The passkey is stored with `INSERT … WHERE (SELECT
 count(*) …) < max` in one statement, so two racing first-run finishes make one
 passkey.
 
+**The UI.** It calls `GET /api/session` before it opens the stream: `401` shows
+the sign-in screen, and any other failure shows "Cannot reach the hub." with a
+retry button. On a stream error it runs one session check at a time; `401`
+closes the stream and shows sign-in, with no timer and no loop of its own. Any
+other result (including `unknown`) leaves the stream to the browser's own retry.
+A sign-in opens a new stream. A first-run registration is followed at once by a
+sign-in, because registering does not sign in. The setup code goes only in POST
+bodies.
+
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed whether the check passes or fails), valid for 5
 minutes, at most 16 at a time (a new one drops the oldest). `clientDataJSON` is

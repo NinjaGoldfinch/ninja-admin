@@ -33,6 +33,8 @@
 # root check, apt, useradd and userdel, owners, sshd, the download and
 # ninja-actions' scripts) are skipped.
 set -eu
+# Modes below do not depend on the caller's umask, nor do those of ninja-actions' scripts.
+umask 022
 
 name=ninja-admin
 unit_name=ninja-admin-hub.service

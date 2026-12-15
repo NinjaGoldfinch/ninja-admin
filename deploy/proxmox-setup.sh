@@ -30,6 +30,8 @@
 
 # shellcheck disable=SC2016
 set -eu
+# pct create (rootfs unpack) and the scripts run through pct exec need the normal umask.
+umask 022
 
 # The signing key of Tailscale's package repository. The download is refused
 # unless it has exactly this fingerprint.
@@ -163,9 +165,9 @@ case $secret in
     tskey-*) ;;
     *) usage_err "that does not look like a Tailscale auth key" ;;
 esac
-umask 077
 keyfile=$(mktemp /root/.ninja-admin-ts-key.XXXXXX)
 printf '%s' "$secret" > "$keyfile"
+[ "$(stat -c %a "$keyfile")" = 600 ] || die "$keyfile is not mode 0600"
 secret=''
 
 # in_ct runs a fixed script inside the container with stdin closed. No value

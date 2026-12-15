@@ -119,6 +119,53 @@ fn scripts_are_strict_and_quiet() {
     }
 }
 
+/// The index of the first line equal to `want`.
+fn line_at(text: &str, want: &str) -> usize {
+    text.lines()
+        .position(|l| l == want)
+        .unwrap_or_else(|| panic!("no line {want:?}"))
+}
+
+#[test]
+fn no_script_narrows_the_umask_and_both_set_022_first() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    for e in fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_file() {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            assert!(!text.contains("umask 077"), "{}", path.display());
+        }
+    }
+    let px = repo_file(PROXMOX);
+    let lines: Vec<&str> = px.lines().collect();
+    let strict = line_at(&px, "set -eu");
+    let mask = line_at(&px, "umask 022");
+    let first_pct = lines
+        .iter()
+        .position(|l| !l.trim().starts_with('#') && l.contains("pct "))
+        .expect("a pct call");
+    assert!(strict < mask && mask < first_pct, "{PROXMOX}: umask 022");
+    assert!(mask < line_at(&px, "trap cleanup EXIT"));
+    let write = lines
+        .iter()
+        .position(|l| l.contains("> \"$keyfile\""))
+        .expect("key file write");
+    let check = lines
+        .iter()
+        .position(|l| l.contains("stat -c %a \"$keyfile\""))
+        .expect("key mode check");
+    let push = lines
+        .iter()
+        .position(|l| l.starts_with("pct push"))
+        .expect("pct push");
+    assert!(write < check && check < push, "{PROXMOX}: key mode check");
+
+    let ins = repo_file(INSTALL);
+    let mask = line_at(&ins, "umask 022");
+    assert!(line_at(&ins, "set -eu") < mask, "{INSTALL}");
+    assert!(mask < line_at(&ins, "trap cleanup EXIT"), "{INSTALL}");
+}
+
 /// The option names in the `case` arms of an argument loop.
 fn option_arms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -504,6 +551,51 @@ mod scripts {
 
     fn is_empty(dir: &Path) -> bool {
         fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn install_from_a_umask_077_shell_gives_the_same_modes() {
+        let sb = Sandbox::install_fakes("deploy_umask_077");
+        write_exec(
+            &sb.bin.join("systemctl"),
+            "#!/bin/sh\necho \"systemctl $*\" >> \"$FAKE_LOG\"\numask >> \"$FAKE_LOG.umask\"\n",
+        );
+        let check = |o: &Output| {
+            assert_eq!(o.status.code(), Some(0), "{}", text(o));
+            assert_eq!(mode(&sb.etc()), 0o750);
+            assert_eq!(mode(&sb.etc().join("hub.toml")), 0o640);
+            assert_eq!(mode(&sb.etc().join("env")), 0o600);
+            let unit = sb.root.join("etc/systemd/system/ninja-admin-hub.service");
+            assert_eq!(mode(&unit), 0o644);
+        };
+        let o = {
+            let mut w = Command::new("sh");
+            w.args(["-c", "umask 077 && exec sh \"$@\""])
+                .arg("sh")
+                .arg(root().join(INSTALL))
+                .args(["--deploy-key", KEY])
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", sb.bin.display()))
+                .env("TMPDIR", sb.dir.join("tmp"))
+                .env("FAKE_LOG", &sb.log)
+                .env("FAKE_STATUS", &sb.status)
+                .env("NINJA_ADMIN_INSTALL_ROOT", &sb.root)
+                .current_dir(&sb.dir);
+            w.run()
+        };
+        check(&o);
+        let rec = fs::read_to_string(sb.dir.join("fake.log.umask")).expect("umask record");
+        let masks: Vec<&str> = rec.lines().collect();
+        assert!(masks.len() >= 2, "{masks:?}");
+        assert!(masks.iter().all(|m| *m == "0022"), "{masks:?}");
+
+        // Control: the same modes without the wrapper.
+        let sb2 = Sandbox::install_fakes("deploy_umask_control");
+        let o = sb2.install(&["--deploy-key", KEY]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        assert_eq!(mode(&sb2.etc()), 0o750);
+        assert_eq!(mode(&sb2.etc().join("hub.toml")), 0o640);
+        assert_eq!(mode(&sb2.etc().join("env")), 0o600);
     }
 
     #[test]

@@ -119,7 +119,7 @@ Recommendation: A Proxmox container at home, as the factory has. `ngf-mon-syd1` 
 
 Blocks: P1-08.
 
-Status: Answered. The hub runs in its own container on the owner's Proxmox box at home, reachable over the tailnet only, and not on `ngf-mon-syd1` or any other shared or production host. It is deployed there at P1-08.
+Status: Answered. The hub runs in its own container on the owner's Proxmox box at home, reachable over the tailnet only, and not on `ngf-mon-syd1` or any other shared or production host. It is deployed there at P1-08. One container, prod only, no staging host; tags deploy to prod after the environment's approval (owner, 2026-12-15).
 
 ### O3
 

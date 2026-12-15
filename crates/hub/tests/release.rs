@@ -194,10 +194,10 @@ fn deploy_asset_matches_the_package() {
 }
 
 #[test]
-fn staging_calls_deploy_with_inherited_secrets() {
-    let s = job(&release(), "staging");
+fn prod_calls_deploy_with_inherited_secrets() {
+    let s = job(&release(), "prod");
     assert!(s.contains("uses: ./.github/workflows/deploy.yml"));
-    assert!(s.contains("env: staging"));
+    assert!(s.contains("env: prod"));
     assert!(s.contains("version: ${{ github.ref_name }}"));
     assert!(s.contains("secrets: inherit"));
     assert!(s.contains("needs: release"));
@@ -208,15 +208,10 @@ fn staging_calls_deploy_with_inherited_secrets() {
 #[test]
 fn deploy_statuses_follow_the_environment() {
     let d = job(&deploy(), "deploy");
-    assert!(
-        d.contains("set-status: ${{ inputs.env == 'prod' && 'prod/deployed' || 'staging/smoke' }}")
-    );
-    assert!(d.contains(
-        "require-status: ${{ inputs.env == 'prod' && 'staging/smoke prod/deployed' || '' }}"
-    ));
-    assert!(
-        d.contains("unverified-reason: ${{ inputs.env == 'prod' && inputs.break_glass || '' }}")
-    );
+    assert!(d.contains("set-status: prod/deployed\n"));
+    assert!(d.contains("require-status: ''\n"));
+    assert!(d.contains("unverified-reason: ''"));
+    assert!(!d.contains("break_glass"));
     assert!(d.contains("statuses: write"));
 }
 
@@ -224,12 +219,30 @@ fn deploy_statuses_follow_the_environment() {
 fn check_job_refuses_other_environments_and_versions() {
     let wf = deploy();
     let c = job(&wf, "check");
-    assert!(c.contains("staging|prod) ;;"));
+    assert!(c.contains("prod) ;;"));
+    assert!(!c.contains("staging|prod"));
     assert!(c.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"));
     assert!(c.contains("ENV_NAME: ${{ inputs.env }}"));
     assert!(c.contains("VERSION: ${{ inputs.version }}"));
     assert!(c.contains("timeout-minutes: 5"));
     assert!(job(&wf, "deploy").contains("needs: check"));
+}
+
+#[test]
+fn tags_deploy_to_prod_only() {
+    let wf = deploy();
+    assert!(wf.contains("options: [prod]"));
+    assert!(wf.contains("default: prod"));
+    for (name, text) in [("release", release()), ("deploy", wf)] {
+        for bad in [
+            "staging",
+            "break_glass",
+            "inputs.env == 'prod'",
+            "env: staging",
+        ] {
+            assert!(!text.contains(bad), "{name}: {bad}");
+        }
+    }
 }
 
 #[test]
@@ -262,9 +275,9 @@ fn pull_request_trigger_covers_the_release_files() {
 }
 
 #[test]
-fn only_pushes_run_ci_release_staging_and_upload() {
+fn only_pushes_run_ci_release_prod_and_upload() {
     let wf = release();
-    for id in ["ci", "release", "staging"] {
+    for id in ["ci", "release", "prod"] {
         assert!(
             job(&wf, id).contains("if: github.event_name == 'push'"),
             "{id}"
@@ -351,7 +364,7 @@ fn permissions_are_the_narrowest() {
             assert_eq!(writes, usize::from(name == "release" && id == "release"));
             let statuses = text.matches("statuses: write").count();
             let expect =
-                (name == "deploy" && id == "deploy") || (name == "release" && id == "staging");
+                (name == "deploy" && id == "deploy") || (name == "release" && id == "prod");
             assert_eq!(statuses, usize::from(expect), "{name}/{id}");
         }
     }

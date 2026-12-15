@@ -1,6 +1,8 @@
 # A `v*` tag runs the gate, builds a static musl binary, checks and packages it,
-# publishes it with SHA256SUMS, and deploys it to staging. A pull request that
-# touches the release files runs the build job only and publishes nothing.
+# publishes it with SHA256SUMS, and deploys it to prod, where the prod
+# environment's required approval is the gate: the hub has one host (O2).
+# A pull request that touches the release files runs the build job only and
+# publishes nothing.
 # Outside actions are pinned by full commit SHA with a version comment;
 # NinjaGoldfinch/ninja-actions is pinned by its `v1` tag.
 name: release
@@ -164,7 +166,7 @@ jobs:
           gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
             --generate-notes ninja-admin-hub-x86_64-linux.tar.gz SHA256SUMS
 
-  staging:
+  prod:
     needs: release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -172,6 +174,6 @@ jobs:
       statuses: write
     uses: ./.github/workflows/deploy.yml
     with:
-      env: staging
+      env: prod
       version: ${{ github.ref_name }}
     secrets: inherit

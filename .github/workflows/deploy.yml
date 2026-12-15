@@ -1,10 +1,11 @@
 # Deploys one release through ninja-actions, as the other repositories do.
-# It differs from them in one way: the hub has no public staging URL, so there
-# is no smoke script run from the runner. The host's own checks stand in for it:
-# ninja-deploy waits for /readyz to report the new version, then fetches the
-# smoke URL set when the host was added. A healthy staging deploy sets
-# `staging/smoke`, which `prod` requires. No host is named here; it comes from
-# the environment's variables.
+# The hub has one host (O2), so the environment is prod only and
+# the prod environment's required reviewer is the gate. There is no public URL
+# for a smoke script run from the runner: the host's own checks stand in for
+# it. ninja-deploy waits for /readyz to report the new version, then fetches
+# the smoke URL set when the host was added. A healthy deploy sets
+# `prod/deployed`. No host is named here; it comes from the environment's
+# variables.
 name: deploy
 
 on:
@@ -13,15 +14,11 @@ on:
       env:
         description: Environment to deploy to
         type: choice
-        options: [staging, prod]
-        default: staging
+        options: [prod]
+        default: prod
       version:
         description: Release tag, for example v0.1.0
         required: true
-        type: string
-      break_glass:
-        description: Reason for deploying to prod without the staging status
-        required: false
         type: string
   workflow_call:
     inputs:
@@ -50,8 +47,8 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           case "$ENV_NAME" in
-            staging|prod) ;;
-            *) echo "::error::env must be staging or prod"; exit 1 ;;
+            prod) ;;
+            *) echo "::error::env must be prod"; exit 1 ;;
           esac
           if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::version is not a release tag"
@@ -79,6 +76,6 @@ jobs:
           host: ${{ vars.DEPLOY_HOST }}
           known-hosts: ${{ vars.DEPLOY_KNOWN_HOSTS }}
           ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}
-          set-status: ${{ inputs.env == 'prod' && 'prod/deployed' || 'staging/smoke' }}
-          require-status: ${{ inputs.env == 'prod' && 'staging/smoke prod/deployed' || '' }}
-          unverified-reason: ${{ inputs.env == 'prod' && inputs.break_glass || '' }}
+          set-status: prod/deployed
+          require-status: ''
+          unverified-reason: ''

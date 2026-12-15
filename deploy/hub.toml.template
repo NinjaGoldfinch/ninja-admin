@@ -1,0 +1,34 @@
+# The hub's config file, written by install-hub.sh from deploy/hub.toml.template.
+# Unknown keys are errors. No secret belongs here: tokens and keys come from
+# /etc/ninja-admin/env. install-hub.sh never overwrites this file once it
+# exists, so edit it by hand from here on.
+
+[server]
+# The main listener, behind Tailscale Serve: /healthz, /readyz and the UI.
+listen = "127.0.0.1:8480"
+# The admin listener binds the container's own tailnet address.
+admin_listen = "@TAILNET_IPV4@:8481"
+
+[storage]
+database = "/var/lib/ninja-admin/hub.sqlite3"
+
+# Passkey sign-in. rp_id is the full MagicDNS name that the browser uses.
+[auth]
+rp_id = "@TAILNET_NAME@"
+origin = "https://@TAILNET_NAME@"
+hosts = ["@TAILNET_NAME@"]
+
+# ninja-ingest, read for the Hosts screen. Scheme, host and optional port, with
+# no path. Without this table the hosts collector does not run.
+# [ingest]
+# url = "http://<INGEST_TAILNET_NAME>:9091"
+
+# The services the hub watches are `[[service]]` tables here. See
+# config/services.example.toml in the repository for every key. The hub's own
+# entry would be:
+# [[service]]
+# name = "ninja-admin"
+# repo = "NinjaGoldfinch/ninja-admin"
+# ingest_host = "<INGEST_HOST_NAME>"
+# admin_url = "http://<tailnet-name>:<port>/admin/v1"   # omit until the service implements the contract
+# deploy = { workflow = "deploy.yml", environments = ["prod"] }

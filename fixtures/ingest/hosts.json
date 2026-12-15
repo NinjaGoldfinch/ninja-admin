@@ -6,7 +6,7 @@
       "first_seen": 1764547200000,
       "last_seen": 1765700000000,
       "silent_since": null,
-      "agent": "ninja-agent 0.4.0"
+      "agent": "ninja-monitor/0.4.0"
     },
     {
       "name": "ngf-staging-syd1",
@@ -14,7 +14,7 @@
       "first_seen": 1764547200000,
       "last_seen": 1765690000000,
       "silent_since": 1765690300000,
-      "agent": "ninja-agent 0.4.0"
+      "agent": "ninja-monitor/0.4.0"
     },
     {
       "name": "ngf-spare-syd1",

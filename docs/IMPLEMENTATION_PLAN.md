@@ -33,9 +33,11 @@ These need the owner, an account, a host or a decision.
 
 - Creating the repository and choosing its name and visibility (O1).
 - Answering O2 to O6 and moving a Proposed decision to Agreed.
-- Creating the hub's GitHub App and installing it. Proposed permissions:
-  Metadata, Contents, Pull requests, Checks, Commit statuses and Deployments
-  read; Actions read and write.
+- Creating the hub's GitHub App and installing it. The hub asks for exactly
+  seven permissions, all read-only: Metadata, Contents, Pull requests, Checks,
+  Commit statuses, Deployments and Actions
+  (`crates/hub/src/sources/github_app.rs`), and it refuses a token that grants
+  more. Write access for starting a workflow is decided when P2-03 is planned.
 - Creating the Cloudflare API token with analytics read only.
 - Joining hosts to the tailnet and writing the ACLs.
 - Registering the hub on its host with `infra/deploy-host-setup.sh` and
@@ -266,8 +268,8 @@ gate.
 - [x] A service whose production version is older than its latest release that
       passed staging is marked "behind".
 - [x] A service whose contract `status` reports a version that differs from
-      GitHub's deployment history is marked "mismatch". A service with no
-      contract yet is never marked.
+      GitHub's deployment history against any configured environment is marked
+      "mismatch". A service with no contract yet is never marked.
 - [x] The Deploys screen shows the board and has no buttons yet.
 
 ## P1-06 Hosts
@@ -303,8 +305,10 @@ the gate, then the owner with a real passkey.
 Read: `ninja-actions/README.md` ("Setting up a host"). After: P1-07, O2.
 Checked by: the owner.
 
-- [ ] The hub runs on its host from a release, deployed by `deploy.yml`.
-- [ ] It is reachable over the tailnet only.
+- [x] The hub runs on its host from a release, deployed by `deploy.yml`.
+      (2026-12-15: the owner deployed v0.1.0 to the hub's container.)
+- [x] It is reachable over the tailnet only. (2026-12-15: checked by the
+      owner; it is now under the owner's own domain and still tailnet only.)
 - [ ] The repositories, services, deploys and hosts screens show real data.
 
 ---

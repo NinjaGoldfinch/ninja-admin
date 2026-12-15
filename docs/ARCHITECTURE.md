@@ -217,7 +217,7 @@ it and a gate step fails when they are out of date.
 ### Sign-in (P1-07)
 
 The hub speaks plain HTTP and needs a proxy that ends TLS in front of it (for
-example `tailscale serve`), because WebAuthn works only in a secure context. The
+example `tailscale serve`, or nginx on the tailnet address with the owner's own name), because WebAuthn works only in a secure context. The
 hub never reads `X-Forwarded-*`, `Forwarded` or `Tailscale-*` headers, for any
 purpose. No real authenticator has been tried: the owner's check with a real
 passkey on the tailnet comes after P1-08.

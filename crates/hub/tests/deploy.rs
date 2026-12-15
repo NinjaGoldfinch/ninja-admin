@@ -19,12 +19,13 @@ fn repo_file(name: &str) -> String {
 const INSTALL: &str = "deploy/install-hub.sh";
 const PROXMOX: &str = "deploy/proxmox-setup.sh";
 const SCRIPTS: [&str; 2] = [INSTALL, PROXMOX];
-const FILES: [&str; 6] = [
+const FILES: [&str; 7] = [
     INSTALL,
     PROXMOX,
     "deploy/hub.toml.template",
     "deploy/env.example",
     "deploy/ninja-admin-hub.service",
+    "deploy/nginx-ninja-admin.conf.template",
     "docs/DEPLOY.md",
 ];
 const FPR: &str = "2596A99EAAB33821893C0A79458CA832957F5868";
@@ -387,6 +388,147 @@ fn the_runbook_keeps_to_one_container_and_prod_only() {
     ));
 }
 
+// ---- your own domain, as text ----
+
+#[test]
+fn the_nginx_template_serves_the_tailnet_address_only() {
+    let t = repo_file("deploy/nginx-ninja-admin.conf.template");
+    let lines = lines_of(&t);
+    let listens: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| l.starts_with("listen"))
+        .collect();
+    assert_eq!(
+        listens,
+        [
+            "listen @TAILNET_IPV4@:443 ssl http2 default_server;",
+            "listen @TAILNET_IPV4@:443 ssl http2;"
+        ]
+    );
+    for bad in [
+        "X-Forwarded",
+        "X-Real-IP",
+        "Forwarded",
+        ":80",
+        "[::]",
+        "0.0.0.0",
+    ] {
+        assert!(!t.contains(bad), "{bad}");
+    }
+    let protocols: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim() == "ssl_protocols TLSv1.2 TLSv1.3;")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(protocols.len(), 2);
+    let first_name = lines
+        .iter()
+        .position(|l| l.trim().starts_with("server_name"))
+        .expect("server_name");
+    assert!(protocols[0] < first_name && first_name < protocols[1]);
+    assert_eq!(t.matches("ssl_reject_handshake on;").count(), 1);
+    assert_eq!(t.matches("location ").count(), 1);
+    for want in [
+        "proxy_pass http://127.0.0.1:8480;",
+        "proxy_http_version 1.1;",
+        "proxy_set_header Host $host;",
+        "proxy_set_header Connection \"\";",
+        "proxy_buffering off;",
+        "proxy_read_timeout 1h;",
+        "ssl_certificate /etc/letsencrypt/live/@DOMAIN@/fullchain.pem;",
+        "ssl_certificate_key /etc/letsencrypt/live/@DOMAIN@/privkey.pem;",
+    ] {
+        assert!(lines.iter().any(|l| l.trim() == want), "{want}");
+    }
+    assert_eq!(t.matches("proxy_set_header").count(), 2);
+}
+
+#[test]
+fn proxmox_setup_leaves_serve_alone_with_a_domain() {
+    let t = repo_file(PROXMOX);
+    let lines = lines_of(&t);
+    let branch = "if [ -z \"$domain\" ]";
+    let mut serve = 0;
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim_start().starts_with('#') || !l.contains("tailscale serve") {
+            continue;
+        }
+        serve += 1;
+        let opener = lines[..i]
+            .iter()
+            .rposition(|g| g.starts_with(branch))
+            .unwrap_or_else(|| panic!("line {i} is outside the no-domain branch"));
+        // The branch is closed by the first `fi` at its own indentation after it.
+        let close = lines[opener..]
+            .iter()
+            .position(|g| *g == "fi")
+            .map(|n| n + opener)
+            .expect("closing fi");
+        assert!(i < close, "line {i} is outside the no-domain branch");
+    }
+    assert!(serve >= 4, "{serve}");
+    assert!(t.contains("--domain \"$domain\""));
+    assert!(t.contains("--email \"$email\""));
+    assert!(t.contains(
+        "sh /root/ninja-admin-deploy/install-hub.sh --hostname \"$hostname\" --deploy-key \"$deploy_key\" \"$@\" < /dev/null"
+    ));
+    // The Cloudflare file: mode checked before the push, pushed 0600 as root.
+    let check = lines
+        .iter()
+        .position(|l| l.contains("stat -c %a \"$cffile\""))
+        .expect("cf mode check");
+    let push = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("pct push") && l.contains("cloudflare.ini"))
+        .expect("cf push");
+    assert!(check < push);
+    assert!(lines[push].contains("--perms 0600 --user 0 --group 0"));
+    assert!(t.contains("in_ct 'install -d -m 0700 /root/.secrets'"));
+    assert!(t.contains("mktemp /root/.ninja-admin-cf.XXXXXX"));
+    // Status 3 from install-hub.sh is the unfinished domain setup.
+    let rc3 = lines
+        .iter()
+        .position(|l| l.contains("\"$install_rc\" -eq 3"))
+        .expect("status 3");
+    let finished = lines[rc3..]
+        .iter()
+        .position(|l| l.contains("domain_unfinished=yes"))
+        .expect("flag");
+    assert!(finished < 3);
+    assert!(t.contains("The certificate and nginx are NOT set up"));
+    assert!(t.contains("finished=yes"));
+    // The template is checked and pushed always.
+    assert_eq!(t.matches("nginx-ninja-admin.conf.template").count(), 2);
+}
+
+#[test]
+fn the_runbook_and_decisions_describe_the_own_domain() {
+    let d = repo_file("docs/DEPLOY.md");
+    for want in [
+        "## Your own domain",
+        "--forget-passkeys",
+        "runuser -u ninja-admin",
+        "Edit zone DNS",
+        "DNS only",
+        "rebinding",
+        "DNSSEC",
+        "certbot renew --dry-run",
+        "<DOMAIN> A <TAILNET_IP>",
+        "tailscale serve --bg --https=443 http://127.0.0.1:8480",
+    ] {
+        assert!(d.contains(want), "{want}");
+    }
+    assert!(d.find("## Your own domain") < d.find("## Known limits"));
+    let o2 = repo_file("docs/DECISIONS.md");
+    assert!(o2.contains(
+        "the hub may use the owner's own name on its tailnet address (nginx and Let's Encrypt via Cloudflare DNS) instead of Tailscale Serve; it stays tailnet only."
+    ));
+    let a = repo_file("docs/ARCHITECTURE.md");
+    assert!(a.contains("or nginx on the tailnet address with the owner's own name"));
+}
+
 // ---- the scripts, run ----
 
 #[cfg(target_os = "linux")]
@@ -434,6 +576,24 @@ mod scripts {
             };
             child.wait_with_output().expect("wait")
         }
+    }
+
+    /// Like `run`, with `input` piped to standard input. Spawns under the same lock.
+    fn run_with_input(c: &mut Command, input: &str) -> Output {
+        use std::io::Write;
+        let mut child = {
+            let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+            c.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn")
+        };
+        let mut stdin = child.stdin.take().expect("stdin");
+        // The script may exit without reading it all.
+        let _ = stdin.write_all(input.as_bytes());
+        drop(stdin);
+        child.wait_with_output().expect("wait")
     }
 
     fn write_exec(path: &Path, body: &str) {
@@ -508,6 +668,34 @@ mod scripts {
                     "systemctl",
                 ],
             )
+        }
+
+        /// The install fakes, and fakes for what only a real run may call, so a
+        /// call that should have been skipped is logged and runs nothing.
+        fn domain_fakes(name: &str) -> Sandbox {
+            Sandbox::new(
+                name,
+                &[
+                    "apt-get",
+                    "useradd",
+                    "userdel",
+                    "curl",
+                    "sshd",
+                    "visudo",
+                    "tailscale",
+                    "systemctl",
+                    "certbot",
+                    "nginx",
+                    "sysctl",
+                ],
+            )
+        }
+
+        /// Runs install-hub.sh under the test root with `input` on stdin.
+        fn install_with(&self, args: &[&str], input: &str) -> Output {
+            let mut c = self.command(INSTALL);
+            c.env("NINJA_ADMIN_INSTALL_ROOT", &self.root).args(args);
+            run_with_input(&mut c, input)
         }
 
         fn command(&self, script: &str) -> Command {
@@ -699,6 +887,37 @@ mod scripts {
             vec!["--deploy-key", KEY, "--bridge", "a b"],
             vec!["--deploy-key", KEY, "--bogus"],
             vec!["--deploy-key"],
+            vec!["--deploy-key", KEY, "--domain", ""],
+            vec!["--deploy-key", KEY, "--domain", "Admin.example.com"],
+            vec!["--deploy-key", KEY, "--domain", "localhost"],
+            vec!["--deploy-key", KEY, "--domain", "a.example-tailnet.ts.net"],
+            vec!["--deploy-key", KEY, "--domain", "100.64.0.10"],
+            vec!["--deploy-key", KEY, "--email", "me@example.com"],
+            vec![
+                "--deploy-key",
+                KEY,
+                "--domain",
+                "admin.example.com",
+                "--email",
+                "x y@example.com",
+            ],
+            vec![
+                "--deploy-key",
+                KEY,
+                "--domain",
+                "admin.example.com",
+                "--email",
+                "-x@example.com",
+            ],
+            vec![
+                "--deploy-key",
+                KEY,
+                "--domain",
+                "admin.example.com",
+                "--email",
+                "nobody",
+            ],
+            vec!["--deploy-key", KEY, "--domain"],
         ];
         for args in cases {
             let o = sb.command(PROXMOX).args(&args).run();
@@ -930,6 +1149,403 @@ mod scripts {
         );
         assert_eq!(out.matches("GITHUB_CLIENT_ID=").count(), 1);
         assert!(out.contains("CLIENT_ID=other\n"));
+    }
+
+    const DOMAIN: &str = "admin.example.com";
+    const CF_TOKEN: &str = "made-up-cloudflare-token-0000000000";
+
+    /// Every regular file under `dir`, with its path.
+    fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                files_under(&path, out);
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+    }
+
+    fn assert_token_only_in_the_ini(sb: &Sandbox, token: &str) {
+        let mut all = Vec::new();
+        files_under(&sb.dir, &mut all);
+        assert!(!all.is_empty());
+        for f in all {
+            let body = fs::read(&f).unwrap();
+            let found = body.windows(token.len()).any(|w| w == token.as_bytes());
+            if f.ends_with("root/root/.secrets/cloudflare.ini") {
+                assert!(found, "{}", f.display());
+            } else {
+                assert!(!found, "{} holds the token", f.display());
+            }
+        }
+    }
+
+    #[test]
+    fn install_with_a_domain_renders_nginx_and_the_secret_files() {
+        let sb = Sandbox::domain_fakes("deploy_domain");
+        let input = format!("{CF_TOKEN}\n");
+        let o = sb.install_with(
+            &[
+                "--deploy-key",
+                KEY,
+                "--domain",
+                DOMAIN,
+                "--email",
+                "me@example.com",
+            ],
+            &input,
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let all = text(&o);
+        assert!(!all.contains(CF_TOKEN));
+        assert!(all.contains(&format!("https://{DOMAIN}")));
+        assert!(all.contains(&format!(
+            "Create a DNS record {DOMAIN} A 100.64.0.10, DNS only, before opening it."
+        )));
+        assert!(!all.contains(NAME));
+
+        let cfg = sb.etc().join("hub.toml");
+        let body = fs::read_to_string(&cfg).unwrap();
+        for want in [
+            format!("rp_id = \"{DOMAIN}\""),
+            format!("origin = \"https://{DOMAIN}\""),
+            format!("hosts = [\"{DOMAIN}\"]"),
+            "admin_listen = \"100.64.0.10:8481\"".to_string(),
+        ] {
+            assert!(body.contains(&want), "{want}\n{body}");
+        }
+        let o = Command::new(env!("CARGO_BIN_EXE_ninja-admin-hub"))
+            .env_clear()
+            .arg("--check")
+            .arg("--config")
+            .arg(&cfg)
+            .run();
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+
+        let site_path = sb.root.join("etc/nginx/sites-available/ninja-admin");
+        let site = fs::read_to_string(&site_path).unwrap();
+        assert_eq!(mode(&site_path), 0o644);
+        let lines: Vec<&str> = site.lines().map(str::trim).collect();
+        let listens: Vec<&&str> = lines.iter().filter(|l| l.starts_with("listen")).collect();
+        assert_eq!(listens.len(), 2);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| **l == "listen 100.64.0.10:443 ssl http2 default_server;")
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| **l == "listen 100.64.0.10:443 ssl http2;")
+                .count(),
+            1
+        );
+        for want in [
+            "ssl_reject_handshake on;".to_string(),
+            format!("server_name {DOMAIN};"),
+            format!("ssl_certificate /etc/letsencrypt/live/{DOMAIN}/fullchain.pem;"),
+            format!("ssl_certificate_key /etc/letsencrypt/live/{DOMAIN}/privkey.pem;"),
+            "ssl_protocols TLSv1.2 TLSv1.3;".to_string(),
+            "proxy_pass http://127.0.0.1:8480;".to_string(),
+            "proxy_http_version 1.1;".to_string(),
+            "proxy_set_header Host $host;".to_string(),
+            "proxy_set_header Connection \"\";".to_string(),
+            "proxy_buffering off;".to_string(),
+            "proxy_read_timeout 1h;".to_string(),
+        ] {
+            assert!(lines.contains(&want.as_str()), "{want}");
+        }
+        for bad in [
+            "X-Forwarded",
+            "Forwarded",
+            "X-Real-IP",
+            ":80",
+            "@",
+            "[::]",
+            "0.0.0.0",
+        ] {
+            assert!(!site.contains(bad), "{bad}");
+        }
+        let link = sb.root.join("etc/nginx/sites-enabled/ninja-admin");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("/etc/nginx/sites-available/ninja-admin")
+        );
+        assert!(!sb.root.join("etc/nginx/sites-enabled/default").exists());
+
+        let sysctl = sb.root.join("etc/sysctl.d/60-ninja-admin.conf");
+        assert_eq!(
+            fs::read_to_string(&sysctl).unwrap(),
+            "net.ipv4.ip_nonlocal_bind = 1\n"
+        );
+        assert_eq!(mode(&sysctl), 0o644);
+        let hook = sb
+            .root
+            .join("etc/letsencrypt/renewal-hooks/deploy/reload-nginx");
+        assert_eq!(
+            fs::read_to_string(&hook).unwrap(),
+            "#!/bin/sh\nsystemctl reload nginx\n"
+        );
+        assert_eq!(mode(&hook), 0o755);
+        let secrets = sb.root.join("root/.secrets");
+        let ini = secrets.join("cloudflare.ini");
+        assert_eq!(mode(&secrets), 0o700);
+        assert_eq!(mode(&ini), 0o600);
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            format!("dns_cloudflare_api_token = {CF_TOKEN}\n")
+        );
+        let left: Vec<_> = fs::read_dir(&secrets)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["cloudflare.ini"]);
+
+        // Only what the install already ran: no certbot, nginx, sysctl or serve call.
+        assert_eq!(
+            sb.log(),
+            [
+                "tailscale ip -4",
+                "systemctl daemon-reload",
+                "systemctl enable ninja-admin-hub.service",
+            ]
+        );
+        assert_token_only_in_the_ini(&sb, CF_TOKEN);
+    }
+
+    #[test]
+    fn a_rerun_keeps_the_token_file_and_does_not_ask() {
+        let sb = Sandbox::domain_fakes("deploy_domain_rerun");
+        let args = ["--deploy-key", KEY, "--domain", DOMAIN];
+        let o = sb.install_with(&args, &format!("{CF_TOKEN}\n"));
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let ini = sb.root.join("root/.secrets/cloudflare.ini");
+        let before = fs::read(&ini).unwrap();
+        let o = sb.install(&args);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        assert!(!text(&o).contains("Cloudflare API token (input hidden)"));
+        assert!(text(&o).contains("kept existing"));
+        assert_eq!(fs::read(&ini).unwrap(), before);
+
+        // A file that is too open is closed again, with the same bytes.
+        fs::set_permissions(&ini, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(ini.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
+        let o = sb.install(&args);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        assert_eq!(mode(&ini), 0o600);
+        assert_eq!(mode(ini.parent().unwrap()), 0o700);
+        assert_eq!(fs::read(&ini).unwrap(), before);
+        assert!(!text(&o).contains(CF_TOKEN));
+    }
+
+    #[test]
+    fn a_bad_token_stops_before_anything_is_written() {
+        for (n, input) in [
+            ("short", "tooshort\n".to_string()),
+            (
+                "space",
+                "made-up token with spaces 0000000000\n".to_string(),
+            ),
+            ("eof", String::new()),
+            (
+                "symbol",
+                "made-up-cloudflare-token-00000$0000\n".to_string(),
+            ),
+            ("long", format!("{}\n", "a".repeat(201))),
+        ] {
+            let sb = Sandbox::domain_fakes(&format!("deploy_domain_token_{n}"));
+            let o = sb.install_with(&["--deploy-key", KEY, "--domain", DOMAIN], &input);
+            assert_eq!(o.status.code(), Some(1), "{n}: {}", text(&o));
+            let out = text(&o);
+            assert!(out.contains("Cloudflare token"), "{n}: {out}");
+            let value = input.trim();
+            if !value.is_empty() {
+                assert!(!out.contains(value), "{n}");
+            }
+            assert!(!sb.etc().exists(), "{n}");
+            assert!(!sb.root.join("root").exists(), "{n}");
+            assert_eq!(sb.log(), ["tailscale ip -4"], "{n}");
+        }
+    }
+
+    #[test]
+    fn an_existing_hub_toml_is_never_edited_for_a_domain() {
+        let sb = Sandbox::domain_fakes("deploy_domain_keeps_toml");
+        assert!(sb.install(&["--deploy-key", KEY]).status.success());
+        let cfg = sb.etc().join("hub.toml");
+        let before = fs::read(&cfg).unwrap();
+        let o = sb.install_with(
+            &["--deploy-key", KEY, "--domain", DOMAIN],
+            &format!("{CF_TOKEN}\n"),
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        assert_eq!(fs::read(&cfg).unwrap(), before);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        for want in [
+            format!("  rp_id = \"{DOMAIN}\""),
+            format!("  origin = \"https://{DOMAIN}\""),
+            format!("  hosts = [\"{DOMAIN}\"]"),
+        ] {
+            assert!(out.lines().any(|l| l == want), "{want}\n{out}");
+        }
+        assert!(out.contains("--forget-passkeys"));
+        assert!(out.contains("runuser -u ninja-admin --"));
+        assert!(out.contains("--check --config"));
+        assert!(
+            sb.root
+                .join("etc/nginx/sites-available/ninja-admin")
+                .is_file()
+        );
+        assert!(!text(&o).contains(CF_TOKEN));
+
+        // When it already names the domain, only "kept existing" is said.
+        fs::write(
+            &cfg,
+            fs::read_to_string(&cfg).unwrap().replace(NAME, DOMAIN),
+        )
+        .unwrap();
+        let o = sb.install(&["--deploy-key", KEY, "--domain", DOMAIN]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains("kept existing"));
+        assert!(!out.contains("--forget-passkeys"));
+    }
+
+    #[test]
+    fn domain_alone_needs_an_installed_hub_toml_and_changes_only_nginx() {
+        let sb = Sandbox::domain_fakes("deploy_domain_alone_missing");
+        let o = sb.install_with(&["--domain", DOMAIN], &format!("{CF_TOKEN}\n"));
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(is_empty(&sb.root));
+        assert!(!sb.log.exists());
+
+        let sb = Sandbox::domain_fakes("deploy_domain_alone");
+        assert!(sb.install(&["--deploy-key", KEY]).status.success());
+        let cfg = sb.etc().join("hub.toml");
+        let (toml, env) = (
+            fs::read(&cfg).unwrap(),
+            fs::read(sb.etc().join("env")).unwrap(),
+        );
+        fs::remove_file(&sb.log).unwrap();
+        let o = sb.install_with(&["--domain", DOMAIN], &format!("{CF_TOKEN}\n"));
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        assert_eq!(fs::read(&cfg).unwrap(), toml);
+        assert_eq!(fs::read(sb.etc().join("env")).unwrap(), env);
+        assert_eq!(sb.log(), ["tailscale ip -4"]);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains(&format!(
+            "Create a DNS record {DOMAIN} A 100.64.0.10, DNS only"
+        )));
+        assert!(out.contains("systemctl restart ninja-admin-hub"));
+        assert!(
+            sb.root.join("etc/nginx/sites-enabled/ninja-admin").exists()
+                || fs::symlink_metadata(sb.root.join("etc/nginx/sites-enabled/ninja-admin"))
+                    .is_ok()
+        );
+        assert_token_only_in_the_ini(&sb, CF_TOKEN);
+    }
+
+    #[test]
+    fn bad_domains_and_emails_are_usage_errors_that_write_nothing() {
+        let sb = Sandbox::domain_fakes("deploy_domain_bad");
+        let long_label = format!("{}.example.com", "a".repeat(64));
+        let many = format!("{}.com", "a.".repeat(130));
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["--domain", ""],
+            vec!["--domain", "Admin.example.com"],
+            vec!["--domain", "localhost"],
+            vec!["--domain", "admin.example-tailnet.ts.net"],
+            vec!["--domain", "ts.net"],
+            vec!["--domain", "a..b"],
+            vec!["--domain", "-a.example.com"],
+            vec!["--domain", "a-.example.com"],
+            vec!["--domain", ".example.com"],
+            vec!["--domain", "example.com."],
+            vec!["--domain", "100.64.0.10"],
+            vec!["--domain", "a_b.example.com"],
+            vec!["--domain", &long_label],
+            vec!["--domain", &many],
+            vec!["--domain"],
+            vec!["--email", "me@example.com"],
+            vec!["--domain", DOMAIN, "--email", ""],
+            vec!["--domain", DOMAIN, "--email", "me example@example.com"],
+            vec!["--domain", DOMAIN, "--email", "-me@example.com"],
+            vec![
+                "--domain",
+                DOMAIN,
+                "--email",
+                "me@example.com\nother@example.com",
+            ],
+            vec!["--domain", DOMAIN, "--email", "nobody"],
+            vec!["--domain", DOMAIN, "--uninstall"],
+            vec!["--domain", DOMAIN, "--github-app"],
+        ];
+        for extra in cases {
+            for with_key in [true, false] {
+                let mut args = extra.clone();
+                if with_key {
+                    args.extend(["--deploy-key", KEY]);
+                }
+                // With the key, --github-app is allowed together with --domain.
+                if with_key && args.contains(&"--github-app") {
+                    continue;
+                }
+                let o = sb.install_with(&args, &format!("{CF_TOKEN}\n"));
+                assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o));
+                assert!(!text(&o).contains(CF_TOKEN));
+                assert!(is_empty(&sb.root), "{args:?}");
+                assert!(!sb.log.exists(), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_domain_no_domain_file_is_made() {
+        let sb = Sandbox::domain_fakes("deploy_no_domain");
+        let o = sb.install(&["--deploy-key", KEY]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        for gone in ["etc/nginx", "etc/sysctl.d", "etc/letsencrypt", "root"] {
+            assert!(!sb.root.join(gone).exists(), "{gone}");
+        }
+        let want = repo_file("deploy/hub.toml.template")
+            .replace("@TAILNET_IPV4@", "100.64.0.10")
+            .replace("@TAILNET_NAME@", NAME);
+        assert_eq!(fs::read_to_string(sb.etc().join("hub.toml")).unwrap(), want);
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(!out.contains("DNS record"));
+        assert!(out.contains(&format!("5. open https://{NAME} and register")));
+        assert_eq!(
+            sb.log(),
+            [
+                "tailscale ip -4",
+                "tailscale status --json --peers=false",
+                "systemctl daemon-reload",
+                "systemctl enable ninja-admin-hub.service",
+            ]
+        );
+    }
+
+    #[test]
+    fn uninstall_names_what_the_domain_setup_left() {
+        let sb = Sandbox::domain_fakes("deploy_uninstall_domain");
+        let o = sb.install_with(
+            &["--deploy-key", KEY, "--domain", DOMAIN],
+            &format!("{CF_TOKEN}\n"),
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        // certbot is skipped under a test root, so make what it would have made.
+        fs::create_dir_all(sb.root.join("etc/letsencrypt/live")).unwrap();
+        let o = sb.install(&["--uninstall"]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(out.contains("nginx site"));
+        assert!(out.contains("certbot delete"));
+        assert!(out.contains("cloudflare.ini"));
+        assert!(!out.contains(CF_TOKEN));
     }
 
     #[test]

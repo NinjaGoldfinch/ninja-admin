@@ -26,7 +26,7 @@ reject it.
    approval.
 2. Do not make a `staging` environment. If one exists, delete it.
 3. Make the deploy key pair, as `ninja-actions`' README shows. Keep the `.pub`
-   line for step 3 below.
+   line for section 3 below.
 
    ```sh
    ssh-keygen -t ed25519 -N '' -C ci-ninja-admin-hub-prod -f <PATH>
@@ -35,7 +35,7 @@ reject it.
 
    Delete both files once the public line is used.
 4. Set `DEPLOY_HOST` and `DEPLOY_KNOWN_HOSTS` as variables of the `prod`
-   environment after step 3 below prints their values. Give the container a fixed
+   environment after section 3 below prints their values. Give the container a fixed
    LAN address (`--ip`, or a DHCP reservation), because `DEPLOY_HOST` names it.
    Its value shows in the logs of a public repository, so it must be a private
    LAN address or the tailnet name, never a public address.

@@ -61,6 +61,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -208,6 +209,8 @@ github_app_prompts() {
     prompt_secret "GitHub App installation ID (input hidden): "
     case $secret in
         '' | *[!0-9]*) die "the installation ID is digits only" ;;
+        *[!0]*) ;;
+        *) die "the installation ID must be greater than 0" ;;
     esac
     installation_id=$secret
 

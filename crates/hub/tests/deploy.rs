@@ -113,6 +113,9 @@ fn scripts_are_strict_and_quiet() {
         );
         assert_eq!(text.matches("\ntrap cleanup EXIT\n").count(), 1, "{s}");
         assert!(text.contains("rm -f"), "{s}");
+        assert!(text.contains("\ntrap 'exit 129' HUP\n"), "{s}: no HUP trap");
+        assert!(text.contains("\ntrap 'exit 130' INT\n"), "{s}");
+        assert!(text.contains("\ntrap 'exit 143' TERM\n"), "{s}");
     }
 }
 
@@ -751,5 +754,78 @@ mod scripts {
                 "systemctl daemon-reload",
             ]
         );
+    }
+
+    /// Runs install-hub.sh's `set_env` on a fixture env file.
+    fn run_set_env(name: &str, fixture: &str, calls: &[(&str, &str)]) -> (String, u32) {
+        let dir = common::test_dir(name);
+        let etc = dir.join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(etc.join("env"), fixture).unwrap();
+        fs::set_permissions(etc.join("env"), fs::Permissions::from_mode(0o600)).unwrap();
+        let script = repo_file(INSTALL);
+        let start = script.find("set_env() {").expect("set_env");
+        let end = start + script[start..].find("\n}\n").expect("end of set_env") + 3;
+        let mut prog = format!(
+            "set -eu\netc='{}'\ntmp_files=''\nreal() {{ return 1; }}\n{}\n",
+            etc.display(),
+            &script[start..end]
+        );
+        for (k, v) in calls {
+            prog.push_str(&format!("set_env {k} \"{v}\"\n"));
+        }
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(&prog)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", &dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(!String::from_utf8_lossy(&o.stdout).contains("QUJD"));
+        let left: Vec<_> = fs::read_dir(&etc)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["env"], "no temporary file is left behind");
+        (
+            fs::read_to_string(etc.join("env")).unwrap(),
+            mode(&etc.join("env")),
+        )
+    }
+
+    #[test]
+    fn set_env_replaces_commented_and_set_lines_and_keeps_the_mode() {
+        let fixture = "# header\n# NINJA_ADMIN_HUB_GITHUB_CLIENT_ID=<APP_CLIENT_ID>\nNINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID=1\n# NINJA_ADMIN_HUB_LOG=info\n";
+        let (out, m) = run_set_env(
+            "deploy_set_env",
+            fixture,
+            &[
+                ("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID", "Iv1.abc"),
+                ("NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID", "42"),
+                ("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64", "QUJD+/=="),
+            ],
+        );
+        assert_eq!(m, 0o600);
+        assert_eq!(
+            out,
+            "# header\nNINJA_ADMIN_HUB_GITHUB_CLIENT_ID=Iv1.abc\nNINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID=42\n# NINJA_ADMIN_HUB_LOG=info\nNINJA_ADMIN_HUB_GITHUB_APP_KEY_B64=QUJD+/==\n"
+        );
+        // A second call replaces the line it wrote rather than adding another.
+        let (out, _) = run_set_env(
+            "deploy_set_env_twice",
+            &out,
+            &[("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID", "other")],
+        );
+        assert_eq!(out.matches("GITHUB_CLIENT_ID=").count(), 1);
+        assert!(out.contains("CLIENT_ID=other\n"));
+    }
+
+    #[test]
+    fn the_installation_id_must_be_greater_than_zero() {
+        let t = repo_file(INSTALL);
+        assert!(t.contains("*[!0]*) ;;"));
+        assert!(t.contains("must be greater than 0"));
     }
 }

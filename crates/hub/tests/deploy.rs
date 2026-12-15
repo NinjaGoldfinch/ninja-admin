@@ -365,7 +365,32 @@ mod scripts {
         )
     }
 
+    /// Held while a fake is written and while any child is spawned. Without
+    /// it, another test thread can fork while the fake is open for writing and
+    /// hold a copy of that handle until its exec, and running the fake then
+    /// fails with "Text file busy".
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    trait Run {
+        fn run(&mut self) -> Output;
+    }
+
+    impl Run for Command {
+        fn run(&mut self) -> Output {
+            let child = {
+                let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+                self.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn")
+            };
+            child.wait_with_output().expect("wait")
+        }
+    }
+
     fn write_exec(path: &Path, body: &str) {
+        let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
         fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -453,7 +478,7 @@ mod scripts {
         fn install(&self, args: &[&str]) -> Output {
             let mut c = self.command(INSTALL);
             c.env("NINJA_ADMIN_INSTALL_ROOT", &self.root).args(args);
-            c.output().expect("run install-hub.sh")
+            c.run()
         }
 
         fn log(&self) -> Vec<String> {
@@ -484,11 +509,7 @@ mod scripts {
     #[test]
     fn sh_accepts_both_scripts() {
         for s in SCRIPTS {
-            let o = Command::new("sh")
-                .arg("-n")
-                .arg(root().join(s))
-                .output()
-                .unwrap();
+            let o = Command::new("sh").arg("-n").arg(root().join(s)).run();
             assert!(o.status.success(), "{s}: {}", text(&o));
         }
     }
@@ -496,12 +517,12 @@ mod scripts {
     #[test]
     fn both_scripts_answer_help_with_exit_0() {
         let sb = Sandbox::install_fakes("deploy_help");
-        let o = sb.command(INSTALL).arg("--help").output().unwrap();
+        let o = sb.command(INSTALL).arg("--help").run();
         assert_eq!(o.status.code(), Some(0), "{}", text(&o));
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.contains("Usage:") && out.contains("--deploy-key"));
         assert!(!out.contains("set -eu"));
-        let o = sb.command(PROXMOX).arg("-h").output().unwrap();
+        let o = sb.command(PROXMOX).arg("-h").run();
         assert_eq!(o.status.code(), Some(0), "{}", text(&o));
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.contains("Usage:") && out.contains("--template-storage"));
@@ -550,8 +571,7 @@ mod scripts {
             .command(INSTALL)
             .env("NINJA_ADMIN_INSTALL_ROOT", sb.dir.join("missing"))
             .args(["--deploy-key", KEY])
-            .output()
-            .unwrap();
+            .run();
         assert_eq!(o.status.code(), Some(2), "{}", text(&o));
         assert!(!sb.log.exists());
     }
@@ -589,7 +609,7 @@ mod scripts {
             vec!["--deploy-key"],
         ];
         for args in cases {
-            let o = sb.command(PROXMOX).args(&args).output().unwrap();
+            let o = sb.command(PROXMOX).args(&args).run();
             assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o));
             assert!(!String::from_utf8_lossy(&o.stderr).is_empty(), "{args:?}");
             assert!(!sb.log.exists(), "{args:?}");
@@ -662,8 +682,7 @@ mod scripts {
             .arg("--check")
             .arg("--config")
             .arg(&cfg)
-            .output()
-            .unwrap();
+            .run();
         assert_eq!(o.status.code(), Some(0), "{}", text(&o));
         assert!(
             String::from_utf8_lossy(&o.stdout).contains("sign-in configured"),
@@ -780,8 +799,7 @@ mod scripts {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", &dir)
-            .output()
-            .unwrap();
+            .run();
         assert!(o.status.success(), "{}", text(&o));
         assert!(!String::from_utf8_lossy(&o.stdout).contains("QUJD"));
         let left: Vec<_> = fs::read_dir(&etc)

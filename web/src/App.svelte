@@ -26,6 +26,7 @@ let phase = $state<"checking" | "ok" | "signed_out" | "unknown">("checking");
 let stream = $state.raw<Stream | null>(null);
 let unsubscribe: (() => void) | null = null;
 let starting = false;
+let disposed = false;
 
 function drop() {
 	unsubscribe?.();
@@ -41,6 +42,10 @@ async function start() {
 	drop();
 	phase = "checking";
 	const result = await checkSession(fetcher);
+	if (disposed) {
+		starting = false;
+		return;
+	}
 	if (result === "ok") {
 		const s = connectStream("/api/stream", open, () => checkSession(fetcher));
 		stream = s;
@@ -56,8 +61,12 @@ async function start() {
 }
 
 $effect(() => {
+	disposed = false;
 	untrack(() => void start());
-	return () => untrack(drop);
+	return () => {
+		disposed = true;
+		untrack(drop);
+	};
 });
 
 let section = $state(sectionFromHash(window.location.hash));

@@ -86,6 +86,28 @@ export function connectStream(
 	const subscribers = new Set<(s: StreamState) => void>();
 	let done = false;
 	let inFlight = false;
+	// An error that arrived while a check was running. If the check then does
+	// not end the session and the source is closed, that error was the last
+	// one the browser will send, so one more check runs. Bounded by events.
+	let dropped = false;
+
+	const runCheck = (fn: () => Promise<SessionResult>) => {
+		inFlight = true;
+		dropped = false;
+		fn()
+			.catch((): SessionResult => "unknown")
+			.then((result) => {
+				inFlight = false;
+				if (done) return;
+				if (result === "signed_out") {
+					done = true;
+					source.close();
+					set({ ...state, status: "signed_out" });
+				} else if (dropped && source.readyState === 2) {
+					runCheck(fn);
+				}
+			});
+	};
 
 	const set = (next: StreamState) => {
 		state = next;
@@ -100,17 +122,12 @@ export function connectStream(
 			...state,
 			status: source.readyState === 2 ? "closed" : "connecting",
 		});
-		if (!check || inFlight || done) return;
-		inFlight = true;
-		check()
-			.catch((): SessionResult => "unknown")
-			.then((result) => {
-				inFlight = false;
-				if (result !== "signed_out" || done) return;
-				done = true;
-				source.close();
-				set({ ...state, status: "signed_out" });
-			});
+		if (!check || done) return;
+		if (inFlight) {
+			dropped = true;
+			return;
+		}
+		runCheck(check);
 	});
 	source.addEventListener("snapshot", (e) => {
 		const body = parse(e.data);

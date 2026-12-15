@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
 	checkSession,
 	getState,
@@ -23,10 +23,6 @@ function fake(status = 200, body: unknown = {}) {
 const spies = (["log", "info", "warn", "error", "debug"] as const).map((k) =>
 	vi.spyOn(console, k).mockImplementation(() => {}),
 );
-afterEach(() => {
-	for (const s of spies) s.mockClear();
-});
-
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
 describe("auth calls", () => {

@@ -169,6 +169,36 @@ describe("connectStream with a session check", () => {
 		expect(stream.current().status).not.toBe("signed_out");
 	});
 
+	test("an error dropped while a check runs is checked again once the source is closed", async () => {
+		const answers: ((v: "unknown" | "signed_out") => void)[] = [];
+		const { src, stream, checks } = withCheck(
+			() => new Promise((r) => answers.push(r)),
+		);
+		src.emit("error", "");
+		src.readyState = 2;
+		src.emit("error", "");
+		expect(checks()).toBe(1);
+		answers[0]("unknown");
+		await settle();
+		expect(checks()).toBe(2);
+		answers[1]("signed_out");
+		await settle();
+		expect(stream.current().status).toBe("signed_out");
+		expect(src.closed).toBe(true);
+	});
+
+	test("a dropped error with the source still open runs no extra check", async () => {
+		const answers: ((v: "unknown") => void)[] = [];
+		const { src, checks } = withCheck(
+			() => new Promise((r) => answers.push(r as (v: "unknown") => void)),
+		);
+		src.emit("error", "");
+		src.emit("error", "");
+		answers[0]("unknown");
+		await settle();
+		expect(checks()).toBe(1);
+	});
+
 	test("with no check an error does nothing more", () => {
 		const { src, stream } = setup();
 		src.emit("error", "");

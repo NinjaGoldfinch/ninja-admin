@@ -29,13 +29,20 @@ let problem = $state<Problem | null>(null);
 let busy = $state(false);
 let code = $state("");
 
+let disposed = false;
+
 async function load() {
 	screen = "loading";
-	screen = await loadScreen(usable, fetcher);
+	const next = await loadScreen(usable, fetcher);
+	if (!disposed) screen = next;
 }
 
 $effect(() => {
+	disposed = false;
 	void load();
+	return () => {
+		disposed = true;
+	};
 });
 
 async function register() {

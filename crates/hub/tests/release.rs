@@ -180,7 +180,7 @@ fn deploy_uses_the_ninja_actions_action_with_env_and_version() {
     let wf = deploy();
     assert!(wf.contains("NinjaGoldfinch/ninja-actions/deploy@v1"));
     assert!(wf.contains("workflow_dispatch:"));
-    assert!(wf.contains("workflow_call:"));
+    assert!(!wf.contains("workflow_call"));
     let d = job(&wf, "deploy");
     // ngf-deploy and the hub's GitHub collector read the deployed version from
     // the job's name, searching for `Deploy (v[^ ]+) to`.
@@ -208,15 +208,16 @@ fn deploy_asset_matches_the_package() {
 }
 
 #[test]
-fn prod_calls_deploy_with_inherited_secrets() {
-    let s = job(&release(), "prod");
-    assert!(s.contains("uses: ./.github/workflows/deploy.yml"));
-    assert!(s.contains("env: prod"));
-    assert!(s.contains("version: ${{ github.ref_name }}"));
-    assert!(s.contains("secrets: inherit"));
-    assert!(s.contains("needs: release"));
-    assert!(s.contains("statuses: write"));
-    assert!(s.contains("startsWith(github.ref, 'refs/tags/v')"));
+fn release_has_no_deploy_job_and_inherits_no_secrets() {
+    let wf = release();
+    let ids: Vec<String> = jobs(&wf).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["ci", "build", "release"]);
+    for (id, text) in jobs(&wf) {
+        for bad in ["secrets: inherit", "environment:", "deploy.yml"] {
+            assert!(!text.contains(bad), "{id}: {bad}");
+        }
+    }
+    assert!(job(&wf, "release").contains("needs: [ci, build]"));
 }
 
 #[test]
@@ -243,7 +244,7 @@ fn check_job_refuses_other_environments_and_versions() {
 }
 
 #[test]
-fn tags_deploy_to_prod_only() {
+fn deploys_go_to_prod_only() {
     let wf = deploy();
     assert!(wf.contains("options: [prod]"));
     assert!(wf.contains("default: prod"));
@@ -265,6 +266,52 @@ fn deploy_names_no_host() {
     assert!(wf.contains("host: ${{ vars.DEPLOY_HOST }}"));
     assert!(wf.contains("known-hosts: ${{ vars.DEPLOY_KNOWN_HOSTS }}"));
     assert!(wf.contains("ssh-key: ${{ secrets.DEPLOY_SSH_KEY }}"));
+}
+
+/// The lines of the `on:` block, up to the next top-level key.
+fn on_block(workflow: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in workflow.lines() {
+        if !inside {
+            inside = line.trim_end() == "on:";
+            continue;
+        }
+        if !line.trim().is_empty() && indent_of(line) == 0 && !line.starts_with('#') {
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
+
+// The owner starts every prod deploy by hand: a tag publishes and deploys nothing.
+#[test]
+fn a_tag_publishes_but_never_deploys() {
+    let rel = release();
+    for line in rel.lines() {
+        let t = line.trim_start().trim_start_matches("- ");
+        if t.starts_with("uses:") {
+            assert!(!t.contains("deploy.yml"), "{t}");
+        }
+    }
+    assert!(!rel.contains("statuses: write"));
+    assert!(on_block(&rel).iter().any(|l| l.trim() == "tags: ['v*']"));
+
+    let dep = deploy();
+    let keys: Vec<&str> = on_block(&dep)
+        .into_iter()
+        .filter(|l| indent_of(l) == 2 && !l.trim().is_empty() && !l.trim().starts_with('#'))
+        .map(str::trim)
+        .collect();
+    assert_eq!(keys, ["workflow_dispatch:"]);
+    assert!(!dep.contains("workflow_call"));
+
+    for (name, wf) in [("release", rel), ("ci", ci())] {
+        for bad in ["environment:", "ninja-actions/deploy@", "DEPLOY_"] {
+            assert!(!wf.contains(bad), "{name}: {bad}");
+        }
+    }
 }
 
 // ---- Box 4: a pull request publishes nothing ----
@@ -289,9 +336,9 @@ fn pull_request_trigger_covers_the_release_files() {
 }
 
 #[test]
-fn only_pushes_run_ci_release_prod_and_upload() {
+fn only_pushes_run_ci_release_and_upload() {
     let wf = release();
-    for id in ["ci", "release", "prod"] {
+    for id in ["ci", "release"] {
         assert!(
             job(&wf, id).contains("if: github.event_name == 'push'"),
             "{id}"
@@ -455,8 +502,7 @@ fn permissions_are_the_narrowest() {
             let writes = text.matches("contents: write").count();
             assert_eq!(writes, usize::from(name == "release" && id == "release"));
             let statuses = text.matches("statuses: write").count();
-            let expect =
-                (name == "deploy" && id == "deploy") || (name == "release" && id == "prod");
+            let expect = name == "deploy" && id == "deploy";
             assert_eq!(statuses, usize::from(expect), "{name}/{id}");
         }
     }
@@ -475,14 +521,13 @@ fn no_expression_inside_a_run_block() {
 fn secrets_are_referenced_once() {
     assert_eq!(deploy().matches("${{ secrets.").count(), 1);
     assert_eq!(release().matches("secrets.").count(), 0);
-    assert!(release().contains("secrets: inherit"));
+    assert!(!release().contains("secrets"));
 }
 
 #[test]
 fn every_action_is_on_the_allowlist() {
-    const ALLOWED: [&str; 9] = [
+    const ALLOWED: [&str; 8] = [
         "./.github/workflows/ci.yml",
-        "./.github/workflows/deploy.yml",
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
         "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
         "taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941",

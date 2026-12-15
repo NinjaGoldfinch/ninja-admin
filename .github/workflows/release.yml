@@ -1,6 +1,6 @@
 # A `v*` tag runs the gate, builds a static musl binary, checks and packages it,
-# publishes it with SHA256SUMS, and deploys it to prod, where the prod
-# environment's required approval is the gate: the hub has one host (O2).
+# publishes it with SHA256SUMS. It deploys nothing: the owner starts every
+# prod deploy by hand with deploy.yml.
 # A pull request that touches the release files runs the build job only and
 # publishes nothing.
 # Every job runs on the self-hosted Proxmox runner, except a pull request from a
@@ -172,15 +172,3 @@ jobs:
         run: |
           gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
             --generate-notes ninja-admin-hub-x86_64-linux.tar.gz SHA256SUMS
-
-  prod:
-    needs: release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-      statuses: write
-    uses: ./.github/workflows/deploy.yml
-    with:
-      env: prod
-      version: ${{ github.ref_name }}
-    secrets: inherit

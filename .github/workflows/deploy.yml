@@ -1,7 +1,13 @@
 # Deploys one release through ninja-actions, as the other repositories do.
-# The hub has one host (O2), so the environment is prod only and
-# the prod environment's required reviewer is the gate. There is no public URL
-# for a smoke script run from the runner: the host's own checks stand in for
+# This is the only way to deploy the hub: nothing else starts it, and a release
+# tag publishes and stops there. The owner starts each deploy from `main`, on
+# the Actions page or with `gh workflow run deploy.yml --ref main`. Starting it
+# is the approval, because GitHub does not enforce an environment's required
+# reviewers on a private repository on the owner's plan. The prod environment
+# should allow `main` only, so that no other branch or tag can reach the deploy
+# key.
+# The hub has one host (O2), so the environment is prod only. There is no public
+# URL for a smoke script run from the runner: the host's own checks stand in for
 # it. ninja-deploy waits for /readyz to report the new version, then fetches
 # the smoke URL set when the host was added. A healthy deploy sets
 # `prod/deployed`. No host is named here; it comes from the environment's
@@ -18,14 +24,6 @@ on:
         default: prod
       version:
         description: Release tag, for example v0.1.0
-        required: true
-        type: string
-  workflow_call:
-    inputs:
-      env:
-        required: true
-        type: string
-      version:
         required: true
         type: string
 

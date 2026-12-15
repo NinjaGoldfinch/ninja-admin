@@ -7,9 +7,9 @@ Nothing here names a real host, address, tailnet or account: replace every
 `<PLACEHOLDER>`.
 
 The scripts were written from the documentation of Proxmox, Tailscale and
-`ninja-actions` and have not been run end to end. Your first run following this
-page is the real check. The unit's sandbox has not yet run the hub either: the
-first deploy is the first time.
+`ninja-actions`. On 2026-12-15 the owner ran `proxmox-setup.sh` (after its umask
+fix) and deployed v0.1.0 with `deploy.yml`, and did the own-domain steps by hand
+the same day. "Known limits" at the end says what has and has not been run.
 
 The order matters. The container needs the deploy key's public line, so make the
 key pair first. `DEPLOY_HOST` and `DEPLOY_KNOWN_HOSTS` need the container, so set
@@ -46,9 +46,13 @@ registered.
    Its value shows in the logs of a public repository, so it must be a private
    LAN address or the tailnet name, never a public address.
 5. Register the self-hosted runner with `ninja-actions`' `infra/runner-add.sh
-   ninja-admin` (see its README).
+   ninja-admin` (see its README). Every job in `ci.yml`, `release.yml` and
+   `deploy.yml` runs on it (labels `self-hosted`, `linux`, `proxmox`). Only a
+   fork's pull request runs `ci` and the release build on GitHub's hosted
+   `ubuntu-24.04` runner instead.
 6. Under Settings > Actions > General, require approval for pull requests from
-   outside collaborators (fork pull requests).
+   outside collaborators (fork pull requests). That approval is what stands
+   between a fork and the hosted run.
 
 ## 2. Tailscale
 
@@ -82,8 +86,8 @@ Other options: `--id`, `--hostname` (default `ninja-admin`), `--storage`,
 `--template-storage`, `--bridge`, `--memory` (512) and `--disk` (8); see
 `--help`. With `--domain <DOMAIN>` (and `--email <EMAIL>`) it sets up nginx under
 your own name instead of Tailscale Serve, and asks for a Cloudflare token (see
-"Your own domain"). It asks for the Tailscale auth key at a hidden prompt. It then creates
-the container, adds Tailscale's two lines for `/dev/net/tun` to
+"Your own domain"). It asks for the Tailscale auth key at a hidden prompt. It
+then creates the container, adds Tailscale's two lines for `/dev/net/tun` to
 `/etc/pve/lxc/<id>.conf` (from
 <https://tailscale.com/kb/1130/lxc-unprivileged>) before the first start,
 installs Tailscale with its signing key pinned by fingerprint, joins the tailnet,
@@ -98,6 +102,10 @@ If any step fails after the container exists, the script says which and how to
 start over (`pct stop`, `pct destroy`, remove the machine in the Tailscale admin
 console, make a new auth key if the old one was single-use).
 
+The container template (`debian-12-standard`) and Tailscale's apt list and key
+(`bookworm`) are pinned to Debian 12. Both must change together when Debian 13
+templates become the default.
+
 ## 4. The GitHub App
 
 Create and install the GitHub App yourself (see `docs/IMPLEMENTATION_PLAN.md`). Then:
@@ -108,8 +116,8 @@ pct enter <ID>
 sh /root/ninja-admin-deploy/install-hub.sh --github-app
 ```
 
-It asks at hidden prompts for the client ID, the installation ID and the path
-`/root/<FILE>`, and writes the three `NINJA_ADMIN_HUB_GITHUB_*` lines into
+It asks at hidden prompts for the client ID and the installation ID, and at a
+visible prompt for the path `/root/<FILE>`, and writes the three `NINJA_ADMIN_HUB_GITHUB_*` lines into
 `/etc/ninja-admin/env`. Delete the PEM in the container and on the Proxmox host.
 Restart the hub afterwards: `systemctl restart ninja-admin-hub`. To set the
 admin read token, put `NINJA_ADMIN_HUB_READ_TOKEN_SHA256` in the same file by
@@ -133,9 +141,8 @@ gh workflow run deploy.yml --repo <OWNER>/ninja-admin --ref main -f env=prod -f 
 
 Or use Actions > deploy > Run workflow with the branch `main`. (`ngf-deploy`
 works once ninja-actions lists ninja-admin, which it does not yet.) ninja-deploy
-then unpacks the release, points `current` at
-it, restarts the unit, waits for `/readyz` to report the version and fetches
-`http://127.0.0.1:8480/`.
+then unpacks the release, points `current` at it, restarts the unit, waits for
+`/readyz` to report the version and fetches `http://127.0.0.1:8480/`.
 
 If the first deploy fails, look at `journalctl -u ninja-admin-hub -n 50` and
 `systemctl status ninja-admin-hub` in the container.
@@ -164,8 +171,8 @@ Put the digest (the first field) in `/etc/ninja-admin/env` as
 ninja-admin-hub`. Open the address, enter the code and register the passkey.
 Then delete that line from the env file and restart again. The code is never
 written to a file. Tailscale Serve, and nginx with `--domain`, pass the
-browser's `Host` header through unchanged, which the hub's `[auth] hosts` check relies on; the hub ignores
-`X-Forwarded-*` and `Tailscale-*` headers.
+browser's `Host` header through unchanged. The hub's `[auth] hosts` check relies
+on that. The hub ignores `X-Forwarded-*` and `Tailscale-*` headers.
 
 To check the config by hand from a shell:
 
@@ -187,12 +194,44 @@ Check the file with `--check` as above, then `systemctl restart ninja-admin-hub`
 The hub's own entry has `environments = ["prod"]`. `install-hub.sh` never
 overwrites `hub.toml` or `env`.
 
-## 8. Rollback
+## 8. Releasing a new version
 
-A rollback is the same command as in section 5 with an older version
-(or Actions > deploy > Run workflow, with `env` prod and that version). The release is still on the host if it is one of the
-last five, so it only activates it. ninja-deploy also rolls back on its own when
-a new release fails its health check.
+Run `just setup` once first: `just bump-version` works offline and needs the
+crates downloaded.
+
+1. In a clean clone of `main`, run `just bump-version <X.Y.Z>`. It sets the
+   workspace version in `Cargo.toml`, updates `Cargo.lock` to follow, and
+   refuses a version that is not higher than the current one. It never commits,
+   tags or pushes.
+2. Commit `Cargo.toml` and `Cargo.lock` and push them to `main` (or open a pull
+   request and merge it). The bump commit must be on `main` before the tag is
+   made: `release.yml` compares the tag with the workspace version at the tagged
+   commit.
+3. Make the signed tag and push it:
+
+   ```sh
+   git tag -s v<X.Y.Z> -m v<X.Y.Z>
+   git push origin v<X.Y.Z>
+   ```
+
+4. Wait for `release.yml` to go green.
+5. Deploy it by hand, as in section 5:
+
+   ```sh
+   gh workflow run deploy.yml --repo <OWNER>/ninja-admin --ref main -f env=prod -f version=v<X.Y.Z>
+   ```
+
+6. Check that `/readyz` reports the new version: `curl -s
+   http://127.0.0.1:8480/readyz` in the container, or
+   `https://<DOMAIN>/readyz` from a tailnet device.
+
+## 9. Rollback
+
+A rollback is the same command as in section 5 with an older version (or
+Actions > deploy > Run workflow, with `env` prod and that version). The release
+is still on the host if it is one of the last five, so it only activates it.
+ninja-deploy also rolls back on its own when a new release fails its health
+check.
 
 ## Your own domain
 
@@ -265,11 +304,12 @@ it by hand, in this order. In the container (`pct enter <ID>`):
    from the env file, run `systemctl restart ninja-admin-hub`, and delete the old
    passkey from your password manager.
 
-**If certbot fails,** Tailscale Serve and the hub's nginx site are unchanged (the
-packages, the sysctl and the hook are already in place), and the same command can be run again. Check that the token is for
-this zone and may edit DNS. A DNSSEC error means the zone's DS record at the
-registrar does not match the DNS host's key; fix that there first. Let's Encrypt
-limits failed attempts per hour, so fix the cause before you try again.
+**If certbot fails,** Tailscale Serve and the hub's nginx site are unchanged
+(the packages, the sysctl and the hook are already in place), and the same
+command can be run again. Check that the token is for this zone and may edit
+DNS. A DNSSEC error means the zone's DS record at the registrar does not match
+the DNS host's key; fix that there first. Let's Encrypt limits failed attempts
+per hour, so fix the cause before you try again.
 
 **Renewal.** certbot's timer renews the certificate, and the hook
 `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx` reloads nginx. Check with
@@ -301,9 +341,12 @@ and delete the DNS record.
 - A tag made on a commit older than this change, or a re-run of a release run
   from before it, still uses the old workflow, which tried to deploy. With the
   environment limited to `main`, GitHub refuses that job.
-- Not run end to end: `pct`, `pveam`, apt, Tailscale, systemd, sshd and
-  `ninja-actions`' host scripts were read but not run.
-- Also read but not run: nginx, certbot and its Cloudflare plugin, the sysctl
-  inside the container, the output of `tailscale serve status --json`, and
-  `pct exec` handing back the inner exit status (which `proxmox-setup.sh --domain`
-  relies on to tell an unfinished domain setup, status 3, from other failures).
+- Run on the owner's box on 2026-12-15: `proxmox-setup.sh` (after its umask
+  fix), the first deploy of v0.1.0, and nginx and the `ip_nonlocal_bind` sysctl
+  inside the unprivileged container. That is not a claim that
+  `install-hub.sh --domain` itself has been run end to end on a real box.
+- Run once by hand: certbot and its Cloudflare plugin.
+- Not run: the output of `tailscale serve status --json` when it is empty, and
+  `pct exec` handing back the inner exit status (which `proxmox-setup.sh
+  --domain` relies on to tell an unfinished domain setup, status 3, from other
+  failures).

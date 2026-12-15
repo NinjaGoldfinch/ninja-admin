@@ -47,6 +47,10 @@ test-screenshots:
 screenshots:
     npm --prefix web run screenshots
 
+# Set the workspace version and update Cargo.lock; never commits, tags or pushes.
+bump-version version:
+    bash scripts/bump-version.sh {{ quote(version) }}
+
 # Build the UI that the hub embeds. Run before the Rust tests and clippy.
 build-web:
     npm --prefix web run build

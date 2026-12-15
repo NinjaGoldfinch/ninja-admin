@@ -372,17 +372,80 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_three_are_unchanged_and_migration_four_is_the_audit_table() {
-    // The digests of entries 1 to 3 as they shipped.
+fn entries_one_to_four_are_unchanged_and_migration_five_is_the_dispatches_table() {
+    // The digests of entries 1 to 4 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
         "02447895c85970b121c59536bac9c920ee8c6b944cf97a8e723dc17877b717bf",
         "eb24f77d7f25fd91a813d44f7b4877ca92917ec455949c6652f1c07a05d3827c",
+        "fad44c13c83a496061eeb761cfc8601056064b8a9474572c96325befa7cb54f4",
     ];
-    assert_eq!(MIGRATIONS.len(), 4);
-    let have: Vec<String> = MIGRATIONS[..3].iter().map(|m| sha256_hex_of(m)).collect();
+    assert_eq!(MIGRATIONS.len(), 5);
+    let have: Vec<String> = MIGRATIONS[..4].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
+    assert!(MIGRATIONS[4].starts_with("CREATE TABLE dispatches "));
+}
+
+#[test]
+fn migration_five_applies_on_a_version_four_file_and_keeps_what_it_holds() {
+    let dir = common::test_dir("db_dispatches_migrate");
+    let path = dir.join("hub.sqlite3");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrate_with(&mut c, &MIGRATIONS[..4]).unwrap();
+        assert_eq!(version(&c), 4);
+        c.execute(
+            "INSERT INTO passkeys (credential_id, public_key, sign_count, created_at_ms) \
+             VALUES (x'01', zeroblob(65), 0, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO audit (at_ms, route, action, outcome, summary) \
+             VALUES (1, '/x', 'x', 'allowed', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.passkey_count().unwrap(), 1);
+    let c = Connection::open(&path).unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM audit"), 1);
+    assert_eq!(n("SELECT count(*) FROM dispatches"), 0);
+}
+
+#[test]
+fn the_dispatches_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_dispatches_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let insert = |id: &str, service: &str, env: &str, state: &str, run: Option<i64>| {
+        c.execute(
+            "INSERT INTO dispatches (request_id, service, env, version, state, run_id, \
+             created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, 'v1.0.0', ?4, ?5, 1, 1)",
+            rusqlite::params![id, service, env, state, run],
+        )
+    };
+    let id = |n: u32| format!("req-{n:016}");
+    assert!(insert(&id(1), "svc", "staging", "live", Some(5)).is_ok());
+    assert!(insert("short", "svc", "staging", "live", None).is_err());
+    assert!(insert(&"a".repeat(65), "svc", "staging", "live", None).is_err());
+    assert!(insert("has_underscore_0123456789", "svc", "staging", "live", None).is_err());
+    assert!(insert(&id(2), "", "staging", "live", None).is_err());
+    assert!(insert(&id(2), &"s".repeat(64), "staging", "live", None).is_err());
+    assert!(insert(&id(2), "svc", "dev", "live", None).is_err());
+    assert!(insert(&id(2), "svc", "staging", "unknown", None).is_err());
+    assert!(insert(&id(2), "svc", "staging", "live", Some(0)).is_err());
+    // The same id is refused, and one live row for a service and environment.
+    assert!(insert(&id(1), "svc", "prod", "live", None).is_err());
+    assert!(insert(&id(3), "svc", "staging", "queued", Some(6)).is_ok());
+    assert!(insert(&id(4), "svc", "staging", "dispatching", None).is_err());
+    assert!(insert(&id(4), "svc", "prod", "dispatching", None).is_ok());
+    assert!(insert(&id(5), "svc", "staging", "failed", Some(7)).is_ok());
 }
 
 #[test]
@@ -401,7 +464,7 @@ fn migration_four_applies_on_a_version_three_file() {
         .unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
     assert_eq!(db.passkey_count().unwrap(), 1);
     let c = Connection::open(&path).unwrap();
     let n: i64 = c

@@ -75,6 +75,7 @@ impl Default for Intervals {
             .with(github::SOURCE, github::INTERVAL)
             .with(contract::SOURCE, contract::INTERVAL)
             .with(hosts::SOURCE, hosts::INTERVAL)
+            .with(crate::dispatch::SOURCE, github::INTERVAL)
     }
 }
 
@@ -114,6 +115,11 @@ pub fn topic(source: &str, key: &str) -> Option<&'static str> {
     if source == crate::board::SOURCE {
         return key
             .starts_with(crate::board::KEY_PREFIX)
+            .then_some("deploys");
+    }
+    if source == crate::dispatch::SOURCE {
+        return key
+            .starts_with(crate::dispatch::KEY_PREFIX)
             .then_some("deploys");
     }
     if source == contract::SOURCE {

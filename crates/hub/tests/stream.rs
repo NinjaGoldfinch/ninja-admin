@@ -892,3 +892,27 @@ async fn a_collector_pass_gives_one_hosts_event_per_real_change() {
     assert_eq!(gone.name(), "hosts");
     assert_eq!(gone.json()["removed"], true);
 }
+
+#[tokio::test]
+async fn a_run_snapshot_is_streamed_on_the_deploys_topic() {
+    let mut r = rig("stream_runs_topic");
+    let mut c = connect(&r.router).await;
+    let first = c.next().await;
+    assert_eq!(first.name(), "snapshot");
+    let key = "run/riot-proxy/staging";
+    let body = r#"{"service":"riot-proxy","env":"staging","version":"v1.4.0","state":"queued","run_id":7000,"run_url":null,"request_id":"x"}"#;
+    r.db.put_snapshot("runs", key, body, i64::try_from(T0).unwrap())
+        .unwrap();
+    r.pump.refresh(T0).await;
+    let ev = c.next().await;
+    assert_eq!(ev.name(), "deploys");
+    assert_eq!(ev.json()["source"], "runs");
+    assert_eq!(ev.json()["key"], key);
+    let changed = body.replace("queued", "live");
+    r.db.put_snapshot("runs", key, &changed, i64::try_from(T0).unwrap())
+        .unwrap();
+    r.pump.refresh(T0).await;
+    assert_eq!(c.next().await.json()["body"]["state"], "live");
+    // Not on the topic of a key that is not a run.
+    assert_eq!(topic("runs", "other"), None);
+}

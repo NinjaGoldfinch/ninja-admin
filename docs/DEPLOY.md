@@ -119,7 +119,14 @@ sh /root/ninja-admin-deploy/install-hub.sh --github-app
 It asks at hidden prompts for the client ID and the installation ID, and at a
 visible prompt for the path `/root/<FILE>`, and writes the three `NINJA_ADMIN_HUB_GITHUB_*` lines into
 `/etc/ninja-admin/env`. Delete the PEM in the container and on the Proxmox host.
-Restart the hub afterwards: `systemctl restart ninja-admin-hub`. To set the
+Restart the hub afterwards: `systemctl restart ninja-admin-hub`.
+
+To let the panel start deploys (P2-03), also give the App **Actions: Read and
+write** (GitHub > Settings > Developer settings > GitHub Apps > the hub's App >
+Permissions), then accept the new permission on the installation. The hub's
+everyday token stays read-only either way: for each dispatch it asks for a
+separate token for one repository. Until you do, a deploy from the panel
+answers "the GitHub App cannot start workflows yet". To set the
 admin read token, put `NINJA_ADMIN_HUB_READ_TOKEN_SHA256` in the same file by
 hand (it is a digest, not the token).
 
@@ -224,6 +231,12 @@ crates downloaded.
 6. Check that `/readyz` reports the new version: `curl -s
    http://127.0.0.1:8480/readyz` in the container, or
    `https://<DOMAIN>/readyz` from a tailnet device.
+
+A release that adds a database migration cannot be rolled back by
+ninja-deploy to a release before it: the older binary refuses the newer schema.
+Before deploying such a release (P2-03 adds migration 5, the `dispatches`
+table), copy the database on the host: `cp -p /var/lib/ninja-admin/hub.sqlite3*
+/root/`.
 
 ## 9. Rollback
 
@@ -332,8 +345,8 @@ and delete the DNS record.
 
 - With no staging, the deploy board's "behind" mark (which needs
   `staging/smoke`) never shows for ninja-admin itself.
-- P2-02's prod rule would make each new hub version a break-glass deploy, and
-  needs a decision for the hub when P2-02 is planned.
+- P2-02: a service with no staging, such as the hub, needs only a fresh step-up
+  for prod.
 - The first deploy has no earlier release to roll back to: if it fails,
   ninja-deploy says "no previous release to roll back to", exits 1 and leaves
   `current` on the failed release. Fix the cause and deploy the same version

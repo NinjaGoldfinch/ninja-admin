@@ -10,7 +10,7 @@ A file's path mirrors the request it answers.
 | Directory | System | Path to request |
 | --- | --- | --- |
 | `contract/` | a service's admin API | `manifest.json`, `status.json`, `metrics.json` and the other contract bodies |
-| `github/` | GitHub REST | `installation/repositories.json`; `repos/<owner>/<repo>/commits/<ref>/check-runs.json`, `.../commits/<ref>/status.json`, `.../pulls.json`, `.../releases/latest.json`, `.../deployments/<environment>.json`, `.../deployments/<id>/statuses.json`, `.../actions/jobs/<id>.json` |
+| `github/` | GitHub REST | `installation/repositories.json`; `repos/<owner>/<repo>/commits/<ref>/check-runs.json`, `.../commits/<ref>/status.json`, `.../pulls.json`, `.../releases/latest.json`, `.../deployments/<environment>.json`, `.../deployments/<id>/statuses.json`, `.../actions/jobs/<id>.json`; `repos/<owner>/<repo>/actions/workflows/<workflow>/dispatches.json` (the 200 answer of a dispatch with `return_run_details`), `.../actions/runs/<id>.json`, `.../actions/runs/<id>/pending_deployments.json`, `.../actions/runs/<id>/jobs.json`, `.../check-runs/<id>/annotations.json`; `app/installations/dispatch-token.json` (the answer to a dispatch token request) |
 | `ingest/` | `ninja-ingest` | `hosts.json`; `hosts/<host>/stats.json`, `hosts/<host>/alerts.json` |
 | `cloudflare/` | GraphQL Analytics | `analytics_request.json` (the request) and `analytics.json` (the answer); `r2_request.json` and `r2_answer.json` (the three R2 datasets); `rate_limited.json` (an HTTP 429 body) and `budget.json` (the `budget` code, in an HTTP 200 body) |
 

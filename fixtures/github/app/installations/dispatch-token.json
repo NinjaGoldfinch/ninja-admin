@@ -1,0 +1,9 @@
+{
+  "token": "<TOKEN>",
+  "expires_at": "2026-12-15T12:00:00Z",
+  "permissions": { "actions": "write", "metadata": "read" },
+  "repository_selection": "selected",
+  "repositories": [
+    { "id": 1, "name": "riot-proxy", "full_name": "NinjaGoldfinch/riot-proxy" }
+  ]
+}

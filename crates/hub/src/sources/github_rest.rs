@@ -99,7 +99,7 @@ pub(crate) fn check_repo(repo: &str) -> Result<(), SourceError> {
 
 /// Segments of letters, digits, `.`, `_` and `-` joined by `/`; no empty, `.`
 /// or `..` segment.
-fn check_ref(git_ref: &str) -> Result<(), SourceError> {
+pub(crate) fn check_ref(git_ref: &str) -> Result<(), SourceError> {
     if git_ref.split('/').all(plain_segment) {
         Ok(())
     } else {
@@ -302,5 +302,238 @@ impl<T: Transport + Sync> GitHub for RestGitHub<T> {
         check_repo(repo)?;
         let path = format!("/repos/{repo}/actions/jobs/{job_id}");
         parse_job(&self.get(&path, "job").await?.body)
+    }
+}
+
+// ---- dispatch and follow (P2-03) ----
+
+/// What one dispatch asks for. It has no `Debug`: `break_glass` is the owner's
+/// free text.
+pub struct DispatchRequest<'a> {
+    pub repo: &'a str,
+    /// A bare workflow file name.
+    pub workflow: &'a str,
+    /// The branch to run on.
+    pub git_ref: &'a str,
+    pub env: &'a str,
+    pub version: &'a str,
+    /// Sent as the `break_glass` input only when it is `Some`.
+    pub break_glass: Option<&'a str>,
+}
+
+/// The run GitHub says it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchedRun {
+    pub run_id: u64,
+}
+
+/// Why a dispatch did not give a run. Each variant says whether a run may have
+/// been started. None holds a token, a header, a body or a URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchError {
+    /// The token request was answered 403, 404 or 422: the App has no Actions
+    /// write yet. Nothing was dispatched.
+    AppCannotDispatch(u16),
+    /// The token answer granted more (or other) than was asked for.
+    TokenTooWide,
+    /// No usable token answer (401, 429, 5xx, a timeout, no connection).
+    /// Nothing was dispatched.
+    TokenUnavailable(Option<u16>),
+    /// GitHub refused the dispatch with a 4xx. Nothing was started.
+    Refused(u16),
+    /// A run may have been started: a 2xx with no usable run id, a 3xx or 5xx,
+    /// a timeout or a lost connection.
+    Unknown(Option<u16>),
+    /// A name that cannot be put in a path. Nothing was sent.
+    BadName,
+}
+
+/// The path of a workflow's dispatch route.
+pub fn dispatch_path(repo: &str, workflow: &str) -> Result<String, SourceError> {
+    check_repo(repo)?;
+    let bare = workflow
+        .strip_suffix(".yml")
+        .or_else(|| workflow.strip_suffix(".yaml"));
+    if !bare.is_some_and(plain_segment) {
+        return Err(bad_name());
+    }
+    Ok(format!(
+        "/repos/{repo}/actions/workflows/{workflow}/dispatches"
+    ))
+}
+
+/// The dispatch body: `ref`, `inputs` and `return_run_details`, and nothing else.
+pub fn dispatch_body(req: &DispatchRequest<'_>) -> Result<String, SourceError> {
+    check_ref(req.git_ref)?;
+    check_env(req.env)?;
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("env".into(), req.env.into());
+    inputs.insert("version".into(), req.version.into());
+    if let Some(reason) = req.break_glass {
+        inputs.insert("break_glass".into(), reason.into());
+    }
+    Ok(serde_json::json!({
+        "ref": req.git_ref,
+        "inputs": inputs,
+        "return_run_details": true,
+    })
+    .to_string())
+}
+
+/// Sorts GitHub's answer to a dispatch. Only a 200 with a whole `workflow_run_id`
+/// above 0 is a run; any other 2xx may still have started one.
+pub fn parse_dispatch_answer(status: u16, body: &[u8]) -> Result<DispatchedRun, DispatchError> {
+    if status == 200 {
+        let id = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("workflow_run_id").and_then(serde_json::Value::as_u64))
+            .filter(|id| *id > 0);
+        return id
+            .map(|run_id| DispatchedRun { run_id })
+            .ok_or(DispatchError::Unknown(Some(status)));
+    }
+    if (400..500).contains(&status) {
+        Err(DispatchError::Refused(status))
+    } else {
+        Err(DispatchError::Unknown(Some(status)))
+    }
+}
+
+/// A run, as far as the follower reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInfo {
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+/// One job of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunJob {
+    pub conclusion: Option<String>,
+    /// The check run id the job's `check_run_url` ends in, when that URL is on
+    /// this repository.
+    pub check_run_id: Option<u64>,
+}
+
+/// The two fields of an annotation the hub reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Annotation {
+    pub title: Option<String>,
+    pub level: Option<String>,
+}
+
+fn json_of(body: &[u8], what: &str) -> Result<serde_json::Value, SourceError> {
+    serde_json::from_slice(body).map_err(|_| SourceError::Malformed(what.into()))
+}
+
+fn text_of(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)?.as_str().map(str::to_string)
+}
+
+pub fn parse_run(body: &[u8]) -> Result<RunInfo, SourceError> {
+    let v = json_of(body, "run")?;
+    Ok(RunInfo {
+        status: text_of(&v, "status").ok_or_else(|| SourceError::Malformed("run".into()))?,
+        conclusion: text_of(&v, "conclusion"),
+    })
+}
+
+/// The number of pending deployments of a run.
+pub fn parse_pending_deployments(body: &[u8]) -> Result<usize, SourceError> {
+    json_of(body, "pending deployments")?
+        .as_array()
+        .map(Vec::len)
+        .ok_or_else(|| SourceError::Malformed("pending deployments".into()))
+}
+
+pub fn parse_run_jobs(body: &[u8], repo: &str) -> Result<Vec<RunJob>, SourceError> {
+    let v = json_of(body, "run jobs")?;
+    let jobs = v
+        .get("jobs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| SourceError::Malformed("run jobs".into()))?;
+    let prefix = format!("{API_PREFIX}repos/{repo}/check-runs/");
+    Ok(jobs
+        .iter()
+        .map(|j| {
+            let check_run_id = text_of(j, "check_run_url")
+                .and_then(|u| u.strip_prefix(&prefix).map(str::to_string))
+                .filter(|d| !d.is_empty() && d.len() <= 19 && d.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|d| d.parse::<u64>().ok());
+            RunJob {
+                conclusion: text_of(j, "conclusion"),
+                check_run_id,
+            }
+        })
+        .collect())
+}
+
+pub fn parse_annotations(body: &[u8]) -> Result<Vec<Annotation>, SourceError> {
+    let v = json_of(body, "annotations")?;
+    let list = v
+        .as_array()
+        .ok_or_else(|| SourceError::Malformed("annotations".into()))?;
+    Ok(list
+        .iter()
+        .map(|a| Annotation {
+            title: text_of(a, "title"),
+            level: text_of(a, "annotation_level"),
+        })
+        .collect())
+}
+
+/// The reads the follower makes on a run, all GETs on the read token.
+pub trait Runs {
+    fn run(
+        &self,
+        repo: &str,
+        run_id: u64,
+    ) -> impl Future<Output = Result<RunInfo, SourceError>> + Send;
+    fn pending_deployments(
+        &self,
+        repo: &str,
+        run_id: u64,
+    ) -> impl Future<Output = Result<usize, SourceError>> + Send;
+    fn run_jobs(
+        &self,
+        repo: &str,
+        run_id: u64,
+    ) -> impl Future<Output = Result<Vec<RunJob>, SourceError>> + Send;
+    /// The first page of a check run's annotations. Only the rollback reader
+    /// uses it.
+    fn annotations(
+        &self,
+        repo: &str,
+        check_run_id: u64,
+    ) -> impl Future<Output = Result<Vec<Annotation>, SourceError>> + Send;
+}
+
+impl<T: Transport + Sync> Runs for RestGitHub<T> {
+    async fn run(&self, repo: &str, run_id: u64) -> Result<RunInfo, SourceError> {
+        check_repo(repo)?;
+        let path = format!("/repos/{repo}/actions/runs/{run_id}");
+        parse_run(&self.get(&path, "run").await?.body)
+    }
+
+    async fn pending_deployments(&self, repo: &str, run_id: u64) -> Result<usize, SourceError> {
+        check_repo(repo)?;
+        let path = format!("/repos/{repo}/actions/runs/{run_id}/pending_deployments");
+        parse_pending_deployments(&self.get(&path, "pending deployments").await?.body)
+    }
+
+    async fn run_jobs(&self, repo: &str, run_id: u64) -> Result<Vec<RunJob>, SourceError> {
+        check_repo(repo)?;
+        let path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100");
+        parse_run_jobs(&self.get(&path, "run jobs").await?.body, repo)
+    }
+
+    async fn annotations(
+        &self,
+        repo: &str,
+        check_run_id: u64,
+    ) -> Result<Vec<Annotation>, SourceError> {
+        check_repo(repo)?;
+        let path = format!("/repos/{repo}/check-runs/{check_run_id}/annotations?per_page=100");
+        parse_annotations(&self.get(&path, "annotations").await?.body)
     }
 }

@@ -10,6 +10,7 @@ pub mod collectors;
 pub mod config;
 pub mod db;
 pub mod deploy_checks;
+pub mod dispatch;
 pub mod registry;
 pub mod routes;
 pub mod secrets;
@@ -52,6 +53,8 @@ pub struct Hub {
     /// The handle the stream's pump listens to.
     pub db: Db,
     pub feed: stream::Feed,
+    /// The dispatcher and the follower of deploy runs.
+    pub dispatch: Arc<dispatch::Dispatch>,
     /// The sign-in state, when `[auth]` is set.
     pub auth: Option<Arc<auth::Auth>>,
     board: Option<board::Deriver>,
@@ -95,6 +98,9 @@ impl Hub {
         }
         if let Some(pump) = self.pump.take() {
             stream::spawn(pump);
+        }
+        if self.dispatch.has_backend() {
+            tokio::spawn(dispatch::run_follower(self.dispatch.clone(), stop.clone()));
         }
         if let Some(deriver) = self.board.take() {
             tokio::spawn(board::run_loop(deriver, stream::SystemClock, stop.clone()));
@@ -142,6 +148,22 @@ pub fn startup_with(
     secrets: &Secrets,
     clock: Arc<dyn stream::Clock>,
     random: Arc<dyn auth::random::Random>,
+) -> Result<Hub, String> {
+    let backend = secrets
+        .github_app()
+        .map(|app| Arc::new(dispatch::RealBackend::new(app.clone())) as Arc<dyn dispatch::Backend>);
+    startup_with_backend(config, secrets, clock, random, backend)
+}
+
+/// [`startup_with`] with the GitHub backend of the dispatcher given (`None`
+/// for none), so a test needs no network. The collector is still built from
+/// the secrets alone.
+pub fn startup_with_backend(
+    config: &Config,
+    secrets: &Secrets,
+    clock: Arc<dyn stream::Clock>,
+    random: Arc<dyn auth::random::Random>,
+    backend: Option<Arc<dyn dispatch::Backend>>,
 ) -> Result<Hub, String> {
     let db = Db::open(&config.storage.database)?;
     let schema = db.schema_version()?;
@@ -217,6 +239,12 @@ pub fn startup_with(
     };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     let clock_for_audit = clock.clone();
+    let dispatch =
+        dispatch::Dispatch::new(db.clone(), clock.clone(), config.services.clone(), backend);
+    let live = dispatch.resume(now_ms)?;
+    if live > 0 {
+        tracing::info!(live, "following deploy runs left from before the stop");
+    }
     let auth = match &config.auth {
         Some(cfg) => {
             let a = Arc::new(auth::Auth::new(
@@ -243,6 +271,9 @@ pub fn startup_with(
         let (routes, declared) = auth::router(a.clone());
         public = public.merge(routes).merge(audit::router(audit.clone()));
         writes.merge(declared);
+        let (routes, declared) = dispatch::router(dispatch.clone());
+        public = public.merge(routes);
+        writes.merge(declared);
     }
     // The last layer, over everything merged, so no later route escapes it.
     let public = public.layer(axum::middleware::from_fn_with_state(
@@ -255,6 +286,7 @@ pub fn startup_with(
         admin: routes::admin_router(db.clone(), secrets.tokens()),
         db,
         feed,
+        dispatch,
         board: Some(board),
         pump: Some(pump),
         github,

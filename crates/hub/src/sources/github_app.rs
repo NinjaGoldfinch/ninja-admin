@@ -27,8 +27,9 @@ const IAT_BACK_SECS: u64 = 60;
 /// The sign-in request's `exp` is this far ahead: under GitHub's ten minutes.
 const EXP_AHEAD_SECS: u64 = 9 * 60;
 
-/// The permissions the hub asks for. Every one is `read`: the hub holds no
-/// token that can start a workflow until P2 asks for one.
+/// The permissions the everyday token asks for. Every one is `read`. A token
+/// that can start a workflow is made for one dispatch only (see
+/// [`dispatch_token_request_body`]) and is never held.
 pub const READ_PERMISSIONS: [&str; 7] = [
     "metadata",
     "contents",
@@ -252,4 +253,86 @@ impl TokenCache {
     pub fn clear(&mut self) {
         self.held = None;
     }
+}
+
+// ---- the per-dispatch token (P2-03) ----
+
+/// The body of the request for the token of one dispatch: one repository and
+/// `actions: write`. GitHub adds `metadata: read` itself.
+pub fn dispatch_token_request_body(repo_name: &str) -> String {
+    serde_json::json!({
+        "repositories": [repo_name],
+        "permissions": { "actions": "write" },
+    })
+    .to_string()
+}
+
+/// A token for one dispatch. It has no `Clone`, `Debug`, `Display`, `Serialize`
+/// or `Deref`: it is built by [`parse_dispatch_token_answer`], used for one
+/// request and dropped.
+pub struct DispatchToken(String);
+
+impl DispatchToken {
+    /// The token text, for the `Authorization` header of one request only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why an answer to the dispatch token request was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchTokenError {
+    /// A permission, a repository or a selection other than the one asked for,
+    /// or a field that is missing.
+    TooWide,
+    /// Not JSON of the expected shape, or a token that is not printable ASCII.
+    Malformed,
+}
+
+#[derive(Deserialize)]
+struct DispatchAnswer {
+    token: String,
+    permissions: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    repository_selection: Option<String>,
+    repositories: Option<Vec<DispatchRepo>>,
+}
+
+#[derive(Deserialize)]
+struct DispatchRepo {
+    full_name: String,
+}
+
+/// Reads the answer to the dispatch token request. It fails closed unless the
+/// permissions are exactly `actions: write` (and optionally `metadata: read`),
+/// the selection is `selected` and the one repository is `full_name`
+/// (ASCII case-insensitive). A missing field is a refusal, never a default.
+pub fn parse_dispatch_token_answer(
+    body: &[u8],
+    full_name: &str,
+) -> Result<DispatchToken, DispatchTokenError> {
+    let answer: DispatchAnswer =
+        serde_json::from_slice(body).map_err(|_| DispatchTokenError::Malformed)?;
+    if answer.token.is_empty() || !answer.token.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(DispatchTokenError::Malformed);
+    }
+    let too_wide = DispatchTokenError::TooWide;
+    let permissions = answer.permissions.ok_or(too_wide)?;
+    let has_actions = permissions.get("actions").and_then(|v| v.as_str()) == Some("write");
+    let only_allowed = permissions.iter().all(|(name, level)| {
+        matches!(
+            (name.as_str(), level.as_str()),
+            ("actions", Some("write")) | ("metadata", Some("read"))
+        )
+    });
+    if !has_actions || !only_allowed {
+        return Err(too_wide);
+    }
+    if answer.repository_selection.as_deref() != Some("selected") {
+        return Err(too_wide);
+    }
+    match answer.repositories.as_deref() {
+        Some([one]) if one.full_name.eq_ignore_ascii_case(full_name) => {}
+        _ => return Err(too_wide),
+    }
+    Ok(DispatchToken(answer.token))
 }

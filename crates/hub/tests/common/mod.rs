@@ -379,3 +379,5 @@ pub async fn sign_in(hub: &hub::Hub) -> String {
     assert_eq!(res.status, StatusCode::OK);
     res.cookie().expect("a cookie")
 }
+
+pub mod fake_backend;

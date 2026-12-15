@@ -4,11 +4,17 @@
 //! No column is ever filled from the bytes of a request. `route` and `action`
 //! come from the static [`Write`] a route declares, `reason` from [`Reason`],
 //! `status` from the response and `summary` from [`Summary`], whose values are
-//! only static text, integers and booleans. This module logs fixed messages
-//! only.
+//! static text, integers and booleans, and one exception: [`Checked`] text,
+//! which can only be built from the registry's service name, a release tag and
+//! a validated break-glass reason, nothing else. This module logs fixed
+//! messages only.
+//!
+//! A refusal with no session costs a database write, so the guard's refusals
+//! with no `who` pass through a per-minute budget ([`ANON_REFUSED_PER_MINUTE`]);
+//! past it the answer is unchanged and no row is written.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -18,6 +24,8 @@ use axum::routing::{MethodRouter, get};
 use serde_json::json;
 
 use crate::db::Db;
+use crate::deploy_checks::{BreakGlassReason, is_release_tag};
+use crate::registry::Service;
 use crate::stream::Clock;
 
 /// Rows kept for each kind of row. A kind is the action, the outcome and
@@ -25,6 +33,10 @@ use crate::stream::Clock;
 pub const AUDIT_KEEP_PER_KIND: i64 = 2_000;
 /// The largest `summary`, in bytes.
 pub const SUMMARY_MAX: usize = 512;
+/// Refused rows with no session written in one minute, the hub's own value.
+pub const ANON_REFUSED_PER_MINUTE: u32 = 30;
+/// The most bytes of a break-glass reason in a row, as JSON-escaped text.
+pub const REASON_MAX: usize = 200;
 pub const PAGE_DEFAULT: i64 = 50;
 pub const PAGE_MAX: i64 = 200;
 
@@ -61,6 +73,8 @@ pub enum Reason {
     BadRequest,
     MethodNotAllowed,
     Unavailable,
+    /// GitHub refused the token or the dispatch.
+    GithubRefused,
     Other,
 }
 
@@ -78,6 +92,7 @@ impl Reason {
             Reason::BadRequest => "bad_request",
             Reason::MethodNotAllowed => "method_not_allowed",
             Reason::Unavailable => "unavailable",
+            Reason::GithubRefused => "github_refused",
             Reason::Other => "other",
         }
     }
@@ -96,11 +111,58 @@ impl Reason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Val {
     Str(&'static str),
     Int(i64),
     Bool(bool),
+    Checked(Checked),
+}
+
+/// Text a handler has already validated: the registry's service name, a
+/// release tag, or a validated break-glass reason. The field is private and
+/// there is no `From`, `FromStr`, `Deserialize`, `Default` or public field, so
+/// no other text can become one. Its `Debug` prints no text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Checked(String);
+
+impl std::fmt::Debug for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Checked(<text>)")
+    }
+}
+
+impl Checked {
+    /// The service's registry name, when it is at most 64 bytes.
+    pub fn service(service: &Service) -> Option<Checked> {
+        (!service.name.is_empty() && service.name.len() <= 64)
+            .then(|| Checked(service.name.clone()))
+    }
+
+    /// A version that passes [`is_release_tag`].
+    pub fn version(version: &str) -> Option<Checked> {
+        is_release_tag(version).then(|| Checked(version.to_string()))
+    }
+
+    /// A validated reason, cut on a character boundary so that its JSON-escaped
+    /// form is at most [`REASON_MAX`] bytes. The flag says it was cut.
+    pub fn break_glass(reason: &BreakGlassReason) -> (Checked, bool) {
+        let mut out = String::new();
+        let mut used = 0;
+        for c in reason.as_str().chars() {
+            let cost = match c {
+                '"' | '\\' => 2,
+                c if c.is_control() => 6,
+                c => c.len_utf8(),
+            };
+            if used + cost > REASON_MAX {
+                return (Checked(out), true);
+            }
+            used += cost;
+            out.push(c);
+        }
+        (Checked(out), false)
+    }
 }
 
 /// The request summary of a row: a JSON object whose keys are static text and
@@ -129,6 +191,12 @@ impl Summary {
         self
     }
 
+    /// Checked text: see [`Checked`].
+    pub fn checked(mut self, key: &'static str, value: Checked) -> Summary {
+        self.0.push((key, Val::Checked(value)));
+        self
+    }
+
     /// The JSON text, at most [`SUMMARY_MAX`] bytes.
     pub fn to_json(&self) -> String {
         let mut map = serde_json::Map::new();
@@ -137,6 +205,7 @@ impl Summary {
                 Val::Str(s) => json!(s),
                 Val::Int(n) => json!(n),
                 Val::Bool(b) => json!(b),
+                Val::Checked(c) => json!(c.0),
             };
             map.insert((*key).to_string(), v);
         }
@@ -338,6 +407,16 @@ pub struct Audit {
     db: Db,
     clock: Arc<dyn Clock>,
     keep: i64,
+    anon_limit: u32,
+    window: Mutex<Window>,
+}
+
+/// The minute the budget of refused rows with no session counts in.
+#[derive(Default)]
+struct Window {
+    minute: u64,
+    written: u32,
+    dropped: u64,
 }
 
 impl std::fmt::Debug for Audit {
@@ -361,7 +440,52 @@ impl Audit {
             db,
             clock,
             keep: keep.max(1),
+            anon_limit: ANON_REFUSED_PER_MINUTE,
+            window: Mutex::new(Window::default()),
         }
+    }
+
+    /// With a smaller budget of refused rows with no session, for tests.
+    pub fn with_anon_budget(mut self, per_minute: u32) -> Audit {
+        self.anon_limit = per_minute;
+        self
+    }
+
+    /// Whether one more refused row with no session fits this minute. The
+    /// first call of a new minute logs, once, how many the last minute dropped.
+    /// The lock is not held across an `.await`.
+    fn admit_anonymous(&self) -> bool {
+        let minute = self.clock.now_ms() / 60_000;
+        let mut w = self.window.lock().unwrap_or_else(|p| p.into_inner());
+        if w.minute != minute {
+            if w.dropped > 0 {
+                tracing::warn!(
+                    dropped = w.dropped,
+                    "audit: refused rows with no session over the per-minute budget were not written"
+                );
+            }
+            *w = Window {
+                minute,
+                ..Window::default()
+            };
+        }
+        if w.written < self.anon_limit {
+            w.written += 1;
+            true
+        } else {
+            w.dropped += 1;
+            false
+        }
+    }
+
+    /// The guard's refusal of a request. A refused row with no `who` is
+    /// budgeted: `Ok(false)` says it was not written (the answer is the same).
+    /// Every other row is written: `Ok(true)`.
+    pub async fn record_refusal(self: &Arc<Self>, row: NewRow) -> Result<bool, AuditError> {
+        if row.outcome == Outcome::Refused && row.who.is_none() && !self.admit_anonymous() {
+            return Ok(false);
+        }
+        self.record(row).await.map(|_| true)
     }
 
     fn now(&self) -> i64 {
@@ -686,6 +810,7 @@ mod tests {
             Reason::BadRequest,
             Reason::MethodNotAllowed,
             Reason::Unavailable,
+            Reason::GithubRefused,
             Reason::Other,
         ] {
             let t = r.as_str();

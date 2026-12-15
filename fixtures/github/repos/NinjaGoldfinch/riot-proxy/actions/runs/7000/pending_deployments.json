@@ -1,0 +1,7 @@
+[
+  {
+    "environment": { "id": 3, "name": "prod" },
+    "wait_timer": 0,
+    "current_user_can_approve": false
+  }
+]

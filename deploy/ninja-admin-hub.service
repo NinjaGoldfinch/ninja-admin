@@ -31,11 +31,11 @@ RestartSec=5s
 # up to 4 MiB each and holds open event streams. The container has 512 MiB.
 MemoryMax=256M
 
-# The hub listens on loopback (Tailscale Serve is in front) and on the tailnet
-# address (port 8481, not privileged, so no capability is needed). It makes
-# outbound HTTPS requests to GitHub, which AF_INET and AF_INET6 already allow,
-# and it uses compiled-in root certificates, so it reads nothing under /etc/ssl.
-# Nothing else, so the rest is the same as ninja-ingest.service.
+# The hub listens on loopback (nginx or Tailscale Serve is in front) and on the
+# tailnet address (port 8481, not privileged, so no capability is needed). It
+# makes outbound HTTPS requests to GitHub, which AF_INET and AF_INET6 already
+# allow, and it uses compiled-in root certificates, so it reads nothing under
+# /etc/ssl. Nothing else, so the rest is the same as ninja-ingest.service.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

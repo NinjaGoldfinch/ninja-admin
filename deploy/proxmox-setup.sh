@@ -36,8 +36,8 @@
 #
 # The Tailscale auth key, and with --domain the Cloudflare token, are typed at
 # hidden prompts and reach the container through root-only files that are
-# removed straight after; they are never on a command line or in the output. The single-quoted blocks below are scripts that
-# run inside the container.
+# removed straight after; they are never on a command line or in the output.
+# The single-quoted blocks below are scripts that run inside the container.
 
 # shellcheck disable=SC2016
 set -eu
@@ -210,7 +210,7 @@ prompt_secret() {
     stty echo < /dev/tty
     echo_off=no
     printf '\n' > /dev/tty
-    secret=$(printf '%s' "$secret" | tr -d '[:space:]')
+    secret=$(printf '%s' "$secret" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 }
 
 (: < /dev/tty) 2> /dev/null || die "this needs a terminal for the hidden auth key prompt"
@@ -218,6 +218,7 @@ echo "Make a Tailscale auth key first: Settings > Keys > Generate auth key, pre-
 echo "not reusable, tagged for the hub (see docs/DEPLOY.md)."
 prompt_secret "Tailscale auth key (input hidden): "
 case $secret in
+    *[[:space:]]*) usage_err "that does not look like a Tailscale auth key" ;;
     tskey-*) ;;
     *) usage_err "that does not look like a Tailscale auth key" ;;
 esac
@@ -426,10 +427,12 @@ else
     echo "       DEPLOY_KNOWN_HOSTS the output of: ssh-keyscan -t ed25519 ${lan_ip:-<LAN address>}"
 fi
 echo "  2. Add the GitHub App: pct push $ctid <PATH> /root/<FILE> --perms 0600, then"
-echo "       pct exec $ctid -- sh /root/ninja-admin-deploy/install-hub.sh --github-app"
-echo "     (it asks at hidden prompts; run it from 'pct enter $ctid' if it needs a terminal),"
-echo "     then delete the PEM file in the container and here."
-echo "  3. Push the first signed v* tag and approve the prod deploy."
+echo "       pct enter $ctid"
+echo "       sh /root/ninja-admin-deploy/install-hub.sh --github-app"
+echo "     (it asks for the client ID and the installation ID at hidden prompts, and for the"
+echo "     PEM file's path), then delete the PEM file in the container and here."
+echo "  3. Push the first signed v* tag, wait for release.yml, then run deploy.yml by hand"
+echo "     (docs/DEPLOY.md section 5)."
 echo "  4. Register the first passkey: the steps are printed by install-hub.sh and are in"
 echo "     docs/DEPLOY.md."
 

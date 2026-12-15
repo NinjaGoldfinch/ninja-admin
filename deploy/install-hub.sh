@@ -19,12 +19,12 @@
 #                         'ssh-ed25519 AAAA... ci-ninja-admin-hub-prod'. Needed
 #                         for an install; the private half is the prod
 #                         environment's DEPLOY_SSH_KEY secret
-#   --github-app          ask at hidden prompts for the GitHub App's client ID,
-#                         installation ID and the path to its PEM key file, and
-#                         write them into /etc/ninja-admin/env. On its own it
-#                         changes only those three lines, and needs an
-#                         installed env file. The key is base64-encoded and
-#                         never kept anywhere else
+#   --github-app          ask at hidden prompts for the GitHub App's client ID
+#                         and installation ID, and at a visible prompt for the
+#                         path to its PEM key file, and write them into
+#                         /etc/ninja-admin/env. On its own it changes only those
+#                         three lines, and needs an installed env file. The key
+#                         is base64-encoded and never kept anywhere else
 #   --domain <name>       use your own name for the hub instead of Tailscale Serve:
 #                         a lower-case DNS name of at least two labels, not under
 #                         ts.net, with a DNS A record (DNS only) pointing at this
@@ -233,12 +233,14 @@ if [ "$mode" = uninstall ]; then
     say "    rm /etc/ninja-deploy/ninja-admin-hub.conf /etc/sudoers.d/ninja-deploy-ninja-admin-hub"
     say "    remove the ninja-admin-hub line from the deploy user's .ssh/authorized_keys"
     say "    rm -r /srv/ninja-admin-hub"
+    site_domain=''
     if [ -e "$nginx_site" ]; then
+        site_domain=$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^;[:space:]]*\);.*$/\1/p' "$nginx_site" | head -n 1)
         say "  the nginx site $nginx_site and the nginx package were kept; to remove the site:"
         say "    rm /etc/nginx/sites-enabled/ninja-admin $nginx_site && systemctl reload nginx"
     fi
-    if [ -d "$root/etc/letsencrypt/live" ]; then
-        say "  the certificate under /etc/letsencrypt was kept; to delete it: certbot delete --cert-name <DOMAIN>"
+    if [ -n "$site_domain" ] && check_domain "$site_domain" && [ -d "$root/etc/letsencrypt/live/$site_domain" ]; then
+        say "  the certificate for $site_domain under /etc/letsencrypt was kept; to delete it: certbot delete --cert-name $site_domain"
     fi
     if [ -e "$cf_file" ]; then
         say "  $cf_file was kept: delete it, and revoke the token in Cloudflare"
@@ -258,6 +260,20 @@ prompt_secret() {
         stty echo < /dev/tty
         echo_off=no
         printf '\n' > /dev/tty
+    else
+        printf '%s' "$1" >&2
+        IFS= read -r secret || secret=
+        printf '\n' >&2
+    fi
+}
+
+# Reads one line into $secret with the input visible, for a value that is not
+# secret, such as a file path. Under a real run it uses the terminal and does not
+# touch its echo setting. Under a test root it reads standard input.
+prompt_line() {
+    if real; then
+        printf '%s' "$1" > /dev/tty
+        IFS= read -r secret < /dev/tty || secret=
     else
         printf '%s' "$1" >&2
         IFS= read -r secret || secret=
@@ -288,7 +304,7 @@ set_env() {
 github_app_prompts() {
     [ -f "$etc/env" ] || die "$etc/env does not exist; run install-hub.sh --deploy-key '...' first"
     if real; then
-        (: < /dev/tty) 2> /dev/null || die "--github-app needs a terminal for its hidden prompts"
+        (: < /dev/tty) 2> /dev/null || die "--github-app needs a terminal for its prompts"
     fi
 
     prompt_secret "GitHub App client ID (input hidden): "
@@ -306,7 +322,7 @@ github_app_prompts() {
     esac
     installation_id=$secret
 
-    prompt_secret "Path to the App's PEM key file (input hidden): "
+    prompt_line "Path to the App's PEM key file: "
     pem=$secret
     if ! [ -f "$pem" ] || ! [ -r "$pem" ]; then
         die "that is not a readable file"

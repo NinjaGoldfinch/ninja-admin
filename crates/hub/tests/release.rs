@@ -116,7 +116,8 @@ fn runs_on_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-const SCRIPTS: [&str; 4] = [
+const SCRIPTS: [&str; 5] = [
+    "scripts/bump-version.sh",
     "scripts/release-version.sh",
     "scripts/release-check-version.sh",
     "scripts/release-smoke.sh",
@@ -579,6 +580,29 @@ fn smoke_script_is_loopback_and_cleans_up() {
     assert!(t.contains("cmp -s"));
 }
 
+#[test]
+fn bump_version_never_runs_git_and_has_a_just_recipe() {
+    let script = repo_file("scripts/bump-version.sh");
+    for l in script.lines() {
+        let l = l.trim_start();
+        assert!(l.starts_with('#') || !l.starts_with("git "), "{l}");
+    }
+    let justfile = repo_file("justfile");
+    assert!(justfile.contains("\nbump-version version:\n"));
+    assert!(justfile.contains("scripts/bump-version.sh"));
+}
+
+#[test]
+fn the_hub_names_the_contract_crate_by_path_only() {
+    let t = repo_file("crates/hub/Cargo.toml");
+    let line = t
+        .lines()
+        .find(|l| l.starts_with("ninja-admin-contract = "))
+        .expect("the contract dependency");
+    assert!(line.contains("path = \"../contract\""), "{line}");
+    assert!(!line.contains("version"), "{line}");
+}
+
 // ---- The scripts, run ----
 
 #[cfg(target_os = "linux")]
@@ -864,5 +888,231 @@ mod scripts {
         assert!(!out.join("ninja-admin-hub-x86_64-linux.tar.gz").exists());
         assert!(out.join("keep.txt").is_file());
         assert!(out.join("SHA256SUMS").is_dir());
+    }
+
+    // ---- bump-version.sh, run on a temporary workspace only ----
+
+    fn real_line(file: &str, start: &str) -> String {
+        repo_file(file)
+            .lines()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("{file}: {start}"))
+            .to_string()
+    }
+
+    /// A small workspace shaped like the real one, with decoys, and a lock file.
+    fn temp_workspace(name: &str) -> PathBuf {
+        let dir = common::test_dir(name);
+        let rust_version = real_line("Cargo.toml", "rust-version");
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/contract\", \"crates/hub\"]\n\n# version = \"0.1.0\"\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\n{rust_version}\npublish = false\n\n[workspace.metadata.decoy]\nversion = \"0.1.0\"\n"
+            ),
+        )
+        .unwrap();
+        let member = |dir_name: &str, package: &str, extra: &str| {
+            let m = dir.join("crates").join(dir_name);
+            fs::create_dir_all(m.join("src")).unwrap();
+            fs::write(m.join("src/lib.rs"), "").unwrap();
+            fs::write(
+                m.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"{package}\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\npublish.workspace = true\n{extra}"
+                ),
+            )
+            .unwrap();
+        };
+        member(
+            "contract",
+            "ninja-admin-contract",
+            "\n[features]\nserver = []\n",
+        );
+        let dep = real_line("crates/hub/Cargo.toml", "ninja-admin-contract = ");
+        member(
+            "hub",
+            "ninja-admin-hub",
+            &format!("\n[dependencies]\n{dep}\n"),
+        );
+        let home = common::test_dir(&format!("{name}_cargo_home"));
+        let o = Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&dir)
+            .env("CARGO_HOME", &home)
+            .output()
+            .expect("run cargo");
+        assert!(o.status.success(), "{}", text(&o));
+        dir
+    }
+
+    fn bump_with(dir: &Path, cargo: &str, args: &[&str]) -> Output {
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let home = dir.with_file_name(format!("{name}_cargo_home"));
+        fs::create_dir_all(&home).unwrap();
+        Command::new("bash")
+            .arg(root().join("scripts/bump-version.sh"))
+            .args(args)
+            .current_dir(dir)
+            .env("CARGO", cargo)
+            .env("CARGO_HOME", &home)
+            .output()
+            .expect("run bump-version.sh")
+    }
+
+    fn bump(dir: &Path, args: &[&str]) -> Output {
+        bump_with(dir, env!("CARGO"), args)
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Cargo.toml, Cargo.lock and the names in the directory.
+    type Snapshot = (Vec<u8>, Vec<u8>, Vec<String>);
+
+    fn snapshot(dir: &Path) -> Snapshot {
+        (
+            fs::read(dir.join("Cargo.toml")).unwrap(),
+            fs::read(dir.join("Cargo.lock")).unwrap(),
+            listing(dir),
+        )
+    }
+
+    fn lock_version(dir: &Path, package: &str) -> String {
+        let lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+        let mut lines = lock.lines();
+        while let Some(l) = lines.next() {
+            if l == format!("name = \"{package}\"") {
+                return lines.next().unwrap().to_string();
+            }
+        }
+        panic!("{package} is not in Cargo.lock");
+    }
+
+    #[test]
+    fn bump_version_sets_one_line_and_the_lock_follows() {
+        let repo_before = (
+            fs::read(root().join("Cargo.toml")).unwrap(),
+            fs::read(root().join("Cargo.lock")).unwrap(),
+        );
+        let dir = temp_workspace("bump_good");
+        let before = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let o = bump(&dir, &["0.2.0"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let out = text(&o);
+        assert!(out.contains("0.1.0") && out.contains("0.2.0"), "{out}");
+        assert!(!out.contains("git push"), "{out}");
+
+        let after = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+        assert_eq!(b.len(), a.len());
+        let changed: Vec<usize> = (0..b.len()).filter(|&i| b[i] != a[i]).collect();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(b[changed[0]], "version = \"0.1.0\"");
+        assert_eq!(a[changed[0]], "version = \"0.2.0\"");
+        assert_eq!(b[changed[0] - 1], "[workspace.package]");
+        assert!(after.contains("# version = \"0.1.0\"\n"));
+        assert!(after.contains("[workspace.metadata.decoy]\nversion = \"0.1.0\"\n"));
+
+        assert_eq!(
+            lock_version(&dir, "ninja-admin-contract"),
+            "version = \"0.2.0\""
+        );
+        assert_eq!(lock_version(&dir, "ninja-admin-hub"), "version = \"0.2.0\"");
+        let o = version_of(&dir.join("Cargo.toml"), None);
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "v0.2.0\n");
+        assert!(
+            version_of(&dir.join("Cargo.toml"), Some("v0.2.0"))
+                .status
+                .success()
+        );
+        assert!(!listing(&dir).iter().any(|n| n.starts_with(".Cargo")));
+
+        // Equal, then lower: refused after a real bump.
+        let o = bump(&dir, &["0.1.0"]);
+        assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+        let repo_after = (
+            fs::read(root().join("Cargo.toml")).unwrap(),
+            fs::read(root().join("Cargo.lock")).unwrap(),
+        );
+        assert!(repo_before == repo_after, "the real workspace changed");
+    }
+
+    #[test]
+    fn bump_version_compares_numbers_not_text() {
+        let dir = temp_workspace("bump_numeric");
+        assert!(bump(&dir, &["0.9.0"]).status.success());
+        let o = bump(&dir, &["0.10.0"]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(
+            String::from_utf8_lossy(&version_of(&dir.join("Cargo.toml"), None).stdout),
+            "v0.10.0\n"
+        );
+        assert_eq!(bump(&dir, &["0.9.9"]).status.code(), Some(2));
+        assert!(bump(&dir, &["1.0.0"]).status.success());
+    }
+
+    #[test]
+    fn bump_version_refuses_without_changing_anything() {
+        let dir = temp_workspace("bump_refuse");
+        let before = snapshot(&dir);
+        let cases: Vec<Vec<&str>> = vec![
+            vec![],
+            vec!["0.2.0", "0.3.0"],
+            vec!["0.1.0"],
+            vec!["0.0.9"],
+            vec![""],
+            vec!["1.2"],
+            vec!["1.2.3.4"],
+            vec!["v1.2.3"],
+            vec!["01.2.3"],
+            vec!["1.02.3"],
+            vec!["1.2.03"],
+            vec!["1.2.3-rc.1"],
+            vec!["-1.2.3"],
+            vec!["1.2.x"],
+            vec![" 1.2.3"],
+            vec!["1.2.3\n"],
+            vec!["1.2.3\n4.5.6"],
+            vec!["1234567890.0.0"],
+        ];
+        for args in cases {
+            let o = bump(&dir, &args);
+            assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o));
+            assert!(snapshot(&dir) == before, "{args:?}: something changed");
+        }
+    }
+
+    #[test]
+    fn bump_version_puts_everything_back_when_cargo_fails() {
+        let dir = temp_workspace("bump_cargo_fails");
+        let fake = dir.with_file_name("bump_cargo_fails_fake_cargo.sh");
+        fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let before = snapshot(&dir);
+        let o = bump_with(&dir, fake.to_str().unwrap(), &["0.2.0"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(text(&o).contains("just setup"), "{}", text(&o));
+        assert!(snapshot(&dir) == before);
+    }
+
+    #[test]
+    fn bump_version_needs_cargo_toml_and_cargo_lock() {
+        let dir = common::test_dir("bump_no_files");
+        let o = bump(&dir, &["0.2.0"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(text(&o).contains("Cargo.toml"));
+        assert!(listing(&dir).is_empty());
+
+        let dir = temp_workspace("bump_no_lock");
+        fs::remove_file(dir.join("Cargo.lock")).unwrap();
+        let o = bump(&dir, &["0.2.0"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(text(&o).contains("Cargo.lock"));
     }
 }

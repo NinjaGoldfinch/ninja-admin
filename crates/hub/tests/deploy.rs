@@ -384,8 +384,88 @@ fn the_runbook_keeps_to_one_container_and_prod_only() {
     assert!(t.contains("infra/runner-add.sh"));
     let o2 = repo_file("docs/DECISIONS.md");
     assert!(o2.contains(
-        "One container, prod only, no staging host; tags deploy to prod after the environment's approval (owner, 2026-12-15)."
+        "One container, prod only, no staging host; tags publish a release and the owner deploys it by hand with deploy.yml (owner, 2026-12-15)."
     ));
+    assert!(!o2.contains("after the environment's approval"));
+}
+
+#[test]
+fn the_runbook_headings_the_scripts_cite_stay_put() {
+    let t = repo_file("docs/DEPLOY.md");
+    let at = |h: &str| t.lines().any(|l| l == h);
+    assert!(at("## 5. The first tag and its deploy"));
+    assert!(at("## 8. Releasing a new version"));
+    assert!(at("## 9. Rollback"));
+    assert!(t.contains("just bump-version <X.Y.Z>"));
+    assert!(t.contains("git tag -s v<X.Y.Z> -m v<X.Y.Z>"));
+    assert!(t.contains("-f version=v<X.Y.Z>"));
+    assert!(!t.contains("read but not run"));
+}
+
+#[test]
+fn the_proxmox_summary_says_pct_enter_and_deploy_by_hand() {
+    let t = repo_file(PROXMOX);
+    assert!(!t.contains("approve the prod deploy"));
+    assert!(
+        !t.contains("pct exec $ctid -- sh /root/ninja-admin-deploy/install-hub.sh --github-app")
+    );
+    let enter = t.find("pct enter $ctid\"").expect("pct enter line");
+    let run = t
+        .find("sh /root/ninja-admin-deploy/install-hub.sh --github-app")
+        .expect("the --github-app line");
+    assert!(enter < run);
+    assert!(t.contains("run deploy.yml by hand"));
+    assert!(t.contains("docs/DEPLOY.md section 5"));
+}
+
+/// The text of `prompt_secret` in a script, from its header to its closing brace.
+fn prompt_secret_of(script: &str) -> String {
+    let t = repo_file(script);
+    let start = t.find("prompt_secret() {").expect("prompt_secret");
+    let end = start + t[start..].find("\n}\n").expect("end of prompt_secret") + 3;
+    t[start..end].to_string()
+}
+
+const TRIM: &str =
+    "secret=$(printf '%s' \"$secret\" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')";
+
+#[test]
+fn proxmox_trims_secrets_at_the_ends_only_like_install() {
+    let p = prompt_secret_of(PROXMOX);
+    assert!(!p.contains("tr -d"), "{p}");
+    assert!(p.contains(TRIM), "{p}");
+    assert!(repo_file(INSTALL).contains(TRIM));
+    // The value reaches sed on standard input only: run the line on a fixture.
+    let prog = format!("secret='  a b\t '\n{TRIM}\nprintf '[%s]' \"$secret\"");
+    let o = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(prog)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "[a b]");
+    // The Tailscale key check refuses any whitespace inside, before tskey-*.
+    let t = repo_file(PROXMOX);
+    let space = t.find("*[[:space:]]*) usage_err").expect("whitespace arm");
+    let key = t.find("tskey-*) ;;").expect("tskey arm");
+    assert!(space < key);
+}
+
+#[test]
+fn the_pem_path_prompt_is_visible_and_leaves_the_terminal_mode_alone() {
+    let t = repo_file(INSTALL);
+    let start = t.find("prompt_line() {").expect("prompt_line");
+    let end = start + t[start..].find("\n}\n").expect("end of prompt_line") + 3;
+    let line = &t[start..end];
+    assert!(!line.contains("stty"), "{line}");
+    assert!(!line.contains("echo_off"), "{line}");
+    let start = t
+        .find("github_app_prompts() {")
+        .expect("github_app_prompts");
+    let end = start + t[start..].find("\n}\n").expect("end") + 3;
+    let body = &t[start..end];
+    assert!(body.contains("prompt_line \"Path to the App's PEM key file: \""));
+    assert!(!body.contains("PEM key file (input hidden)"));
+    assert_eq!(body.matches("prompt_secret \"").count(), 2);
 }
 
 // ---- your own domain, as text ----
@@ -1551,12 +1631,14 @@ mod scripts {
         );
         assert!(o.status.success(), "{}", text(&o));
         // certbot is skipped under a test root, so make what it would have made.
-        fs::create_dir_all(sb.root.join("etc/letsencrypt/live")).unwrap();
+        fs::create_dir_all(sb.root.join("etc/letsencrypt/live").join(DOMAIN)).unwrap();
         let o = sb.install(&["--uninstall"]);
         assert_eq!(o.status.code(), Some(0), "{}", text(&o));
         let out = String::from_utf8_lossy(&o.stdout).to_string();
         assert!(out.contains("nginx site"));
         assert!(out.contains("certbot delete"));
+        assert!(out.contains(&format!("--cert-name {DOMAIN}")));
+        assert!(!out.contains("<DOMAIN>"));
         assert!(out.contains("cloudflare.ini"));
         assert!(!out.contains(CF_TOKEN));
     }
@@ -1566,5 +1648,82 @@ mod scripts {
         let t = repo_file(INSTALL);
         assert!(t.contains("*[!0]*) ;;"));
         assert!(t.contains("must be greater than 0"));
+    }
+
+    #[test]
+    fn uninstall_says_nothing_about_a_certificate_that_is_not_the_sites() {
+        let sb = Sandbox::domain_fakes("deploy_uninstall_other_cert");
+        let o = sb.install_with(
+            &["--deploy-key", KEY, "--domain", DOMAIN],
+            &format!("{CF_TOKEN}\n"),
+        );
+        assert!(o.status.success(), "{}", text(&o));
+        // A live directory for another domain only.
+        fs::create_dir_all(sb.root.join("etc/letsencrypt/live/other.example.org")).unwrap();
+        let quiet = |sb: &Sandbox, why: &str| {
+            let o = sb.install(&["--uninstall"]);
+            assert_eq!(o.status.code(), Some(0), "{why}: {}", text(&o));
+            let out = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            assert!(!out.contains("certbot delete"), "{why}: {out}");
+            assert!(!out.contains("certificate"), "{why}: {out}");
+        };
+        quiet(&sb, "another domain's directory");
+
+        // The site file names a domain that fails the domain check.
+        let site = sb.root.join("etc/nginx/sites-available/ninja-admin");
+        fs::write(&site, "server {\n    server_name ../x;\n}\n").unwrap();
+        fs::create_dir_all(sb.root.join("etc/letsencrypt/x")).unwrap();
+        quiet(&sb, "a bad server_name");
+
+        // The site file is gone.
+        fs::remove_file(&site).unwrap();
+        fs::create_dir_all(sb.root.join("etc/letsencrypt/live").join(DOMAIN)).unwrap();
+        quiet(&sb, "no site file");
+    }
+
+    #[test]
+    fn github_app_reads_the_pem_path_at_a_visible_prompt() {
+        const CLIENT: &str = "Iv1.testclientid";
+        const INSTALLATION: &str = "987654321012";
+        let sb = Sandbox::install_fakes("deploy_github_visible_pem");
+        let o = sb.install(&["--deploy-key", KEY]);
+        assert!(o.status.success(), "{}", text(&o));
+        let pem = sb.dir.join("fake-app-key.pem");
+        fs::write(&pem, "FAKE PRIVATE KEY for tests\nnot a real key\n").unwrap();
+        let input = format!("{CLIENT}\n{INSTALLATION}\n{}\n", pem.display());
+        let o = sb.install_with(&["--github-app"], &input);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(err.contains("Path to the App's PEM key file: "), "{err}");
+        assert!(!err.contains("PEM key file (input hidden)"), "{err}");
+        assert!(
+            err.contains("GitHub App client ID (input hidden): "),
+            "{err}"
+        );
+        assert!(
+            err.contains("GitHub App installation ID (input hidden): "),
+            "{err}"
+        );
+
+        let env_path = sb.etc().join("env");
+        assert_eq!(mode(&env_path), 0o600);
+        let env = fs::read_to_string(&env_path).unwrap();
+        let b64 = Command::new("sh")
+            .arg("-c")
+            .arg("base64 -w0 < \"$1\"")
+            .arg("sh")
+            .arg(&pem)
+            .run();
+        let b64 = String::from_utf8_lossy(&b64.stdout).to_string();
+        assert!(!b64.is_empty());
+        assert!(env.contains(&format!("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID={CLIENT}\n")));
+        assert!(env.contains(&format!(
+            "NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID={INSTALLATION}\n"
+        )));
+        assert!(env.contains(&format!("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64={b64}\n")));
+        let all = text(&o);
+        for v in [CLIENT, INSTALLATION, b64.as_str()] {
+            assert!(!all.contains(v), "a value was printed: {v}");
+        }
     }
 }

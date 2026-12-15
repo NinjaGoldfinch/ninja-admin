@@ -20,7 +20,7 @@ http-body-util = "0.1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 include_dir = "0.7.4"
-ninja-admin-contract = { version = "0.1.0", path = "../contract", features = ["server"] }
+ninja-admin-contract = { path = "../contract", features = ["server"] }
 ring = "0.17"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

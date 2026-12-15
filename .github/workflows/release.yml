@@ -1,5 +1,5 @@
 # A `v*` tag runs the gate, builds a static musl binary, checks and packages it,
-# publishes it with SHA256SUMS. It deploys nothing: the owner starts every
+# and publishes it with SHA256SUMS. It deploys nothing: the owner starts every
 # prod deploy by hand with deploy.yml.
 # A pull request that touches the release files runs the build job only and
 # publishes nothing.

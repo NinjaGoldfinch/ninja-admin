@@ -6,7 +6,9 @@ import {
 	loginStart,
 	registerFinish,
 	registerStart,
+	SIGN_OUT_FAILED,
 	signOut,
+	signOutThenCheck,
 } from "./auth";
 
 type Call = { path: string; init: RequestInit };
@@ -123,6 +125,47 @@ describe("auth calls", () => {
 				throw new TypeError("network");
 			}),
 		).toBe("unknown");
+	});
+
+	describe("signOutThenCheck", () => {
+		const routes = (signOutStatus: number | "net", session: number) => {
+			const calls: string[] = [];
+			const f = async (path: string) => {
+				calls.push(path);
+				if (path === "/api/sign-out") {
+					if (signOutStatus === "net") throw new TypeError("network");
+					return new Response("{}", { status: signOutStatus });
+				}
+				return new Response("{}", { status: session });
+			};
+			return { f, calls };
+		};
+
+		test("200 is signed_out with one call", async () => {
+			const { f, calls } = routes(200, 200);
+			expect(await signOutThenCheck(f)).toBe("signed_out");
+			expect(calls).toEqual(["/api/sign-out"]);
+		});
+
+		test("503 with a live session is failed, after a session check", async () => {
+			const { f, calls } = routes(503, 200);
+			expect(await signOutThenCheck(f)).toBe("failed");
+			expect(calls).toEqual(["/api/sign-out", "/api/session"]);
+		});
+
+		test("503 with a gone session is signed_out", async () => {
+			const { f } = routes(503, 401);
+			expect(await signOutThenCheck(f)).toBe("signed_out");
+		});
+
+		test("a network error with an unknown session is failed", async () => {
+			const { f } = routes("net", 503);
+			expect(await signOutThenCheck(f)).toBe("failed");
+		});
+
+		test("the failure text is fixed", () => {
+			expect(SIGN_OUT_FAILED).toBe("Could not sign out. Try again.");
+		});
 	});
 
 	test("nothing reaches the console", () => {

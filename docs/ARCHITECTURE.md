@@ -305,9 +305,15 @@ passkey.
 **The UI.** It calls `GET /api/session` before it opens the stream: `401` shows
 the sign-in screen, and any other failure shows "Cannot reach the hub." with a
 retry button. On a stream error it runs one session check at a time; `401`
-closes the stream and shows sign-in, with no timer and no loop of its own. Any
-other result (including `unknown`) leaves the stream to the browser's own retry.
-A sign-in opens a new stream. A first-run registration is followed at once by a
+closes the stream and shows sign-in for good. While the browser is still
+retrying (`readyState` 0) the UI does nothing. If the browser has given up
+(`readyState` 2, for example after a 502 or 503 from a proxy while the hub
+restarts) and the check does not say `401`, the UI opens a new stream after 2,
+4, 8, 16, then 30 seconds, reset by a good open, with a fresh session check on
+each failure. At most one timer is pending and closing the stream cancels it.
+The header has a "Sign out" button: on success the stream is closed and sign-in
+shows; on failure it shows a fixed text and checks the session again. There is
+no "sign out everywhere" button yet. A sign-in opens a new stream. A first-run registration is followed at once by a
 sign-in, because registering does not sign in. The setup code goes only in POST
 bodies.
 
@@ -505,7 +511,12 @@ still compiles. The OpenAPI crate is not chosen.
 - **Two listeners.** `listen` serves `/healthz` and `/readyz` and nothing under
   `/admin/v1`. It also serves the embedded UI at `/` and `/assets/…`. The UI
   uses hash routes and there is no `index.html` fallback, so any other path is
-  404. The admin listener never serves the UI. `admin_listen` serves the hub's
+  404. The UI's HTML and the web router's 404s carry the
+  `CONTENT_SECURITY_POLICY` constant from `web.rs` (same origin only, no inline
+  script or style, no framing), `X-Frame-Options: DENY` and
+  `Referrer-Policy: no-referrer`. Assets carry `nosniff`, the immutable cache
+  and `Referrer-Policy`. The hub sets these and the proxies pass them through.
+  The admin listener never serves the UI. `admin_listen` serves the hub's
   own `/admin/v1/manifest` and `/admin/v1/status` through the contract crate
   (D4). The two must differ, and neither may be `0.0.0.0` or `::`: at deploy
   the admin listener binds the tailnet address, so the unit must start after

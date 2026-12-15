@@ -1,6 +1,11 @@
 <script lang="ts">
 import { untrack } from "svelte";
-import { checkSession, type FetchLike, realFetch } from "./lib/auth";
+import {
+	checkSession,
+	type FetchLike,
+	realFetch,
+	signOutThenCheck,
+} from "./lib/auth";
 import Deploys from "./lib/Deploys.svelte";
 import Hosts from "./lib/Hosts.svelte";
 import { sectionFromHash } from "./lib/nav";
@@ -8,7 +13,7 @@ import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
 import Shell from "./lib/Shell.svelte";
 import SignIn from "./lib/SignIn.svelte";
-import type { CredentialsLike } from "./lib/signin";
+import { BUTTON_CLASS, type CredentialsLike } from "./lib/signin";
 import { connectStream, type EventSourceLike, type Stream } from "./lib/stream";
 import { pageTitle } from "./lib/title";
 
@@ -60,6 +65,16 @@ async function start() {
 	starting = false;
 }
 
+async function signOutNow(): Promise<boolean> {
+	const r = await signOutThenCheck(fetcher);
+	if (r === "failed") return false;
+	if (!disposed) {
+		drop();
+		phase = "signed_out";
+	}
+	return true;
+}
+
 $effect(() => {
 	disposed = false;
 	untrack(() => void start());
@@ -92,7 +107,7 @@ $effect(() => {
 			<p class="text-13 text-muted">Cannot reach the hub.</p>
 			<button
 				type="button"
-				class="mt-4 flex h-8 items-center rounded-md border border-border-strong bg-raised px-3 text-13 text-text"
+				class="mt-4 {BUTTON_CLASS}"
 				onclick={start}
 			>
 				Try again
@@ -100,7 +115,7 @@ $effect(() => {
 		</main>
 	</div>
 {:else if phase === "ok" && stream}
-	<Shell current={section.id}>
+	<Shell current={section.id} onsignout={signOutNow}>
 		{#if section.id === "repositories"}
 			<Repositories {stream} />
 		{:else if section.id === "deploys"}

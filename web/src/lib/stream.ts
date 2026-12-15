@@ -1,11 +1,17 @@
 // The client for GET /api/stream. Framework-free, so any screen can reuse it.
-// The hub sends named events: `snapshot`, then one event per topic. The
-// browser's EventSource reconnects with Last-Event-ID by itself, so this
-// module never opens a second connection of its own. The one exception to
-// "keeps going" is a session that ended: the browser's EventSource does not
-// retry after a 401, so on an error an optional session check runs, and if it
-// says "signed_out" the source is closed and the status becomes "signed_out".
-// There is no timer and no loop here.
+// The hub sends named events: `snapshot`, then one event per topic. While the
+// browser's EventSource is still trying (readyState 0) it reconnects with
+// Last-Event-ID by itself and this module does nothing. Two cases need more:
+// - A session that ended: the browser does not retry after a 401, so on an
+//   error an optional session check runs, and "signed_out" closes the source
+//   for good and sets the status "signed_out".
+// - A source the browser gave up on (readyState 2), for example after a 502 or
+//   503 from a proxy while the hub restarts. If the check does not say
+//   "signed_out", a new source is opened after a delay of 2, 4, 8, 16, then 30
+//   seconds, reset by a good open. Every new source's own error runs a fresh
+//   check. At most one timer is pending, close() cancels it, and the delay
+//   only grows, so this is never a tight loop. With no check function nothing
+//   is reopened.
 
 import type { SessionResult } from "./auth";
 
@@ -76,12 +82,14 @@ function parse(data: string): unknown {
 	}
 }
 
+export const RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+
 export function connectStream(
 	url = "/api/stream",
 	open: (u: string) => EventSourceLike = (u) => new EventSource(u),
 	check?: () => Promise<SessionResult>,
 ): Stream {
-	const source = open(url);
+	let source = open(url);
 	let state: StreamState = { status: "connecting", items: new Map() };
 	const subscribers = new Set<(s: StreamState) => void>();
 	let done = false;
@@ -90,6 +98,27 @@ export function connectStream(
 	// not end the session and the source is closed, that error was the last
 	// one the browser will send, so one more check runs. Bounded by events.
 	let dropped = false;
+	let attempt = 0;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+
+	const set = (next: StreamState) => {
+		state = next;
+		for (const run of [...subscribers]) run(state);
+	};
+
+	const schedule = () => {
+		if (timer !== undefined) return;
+		set({ ...state, status: "connecting" });
+		const delay =
+			RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
+		attempt += 1;
+		timer = setTimeout(() => {
+			timer = undefined;
+			if (done) return;
+			source = open(url);
+			attach(source);
+		}, delay);
+	};
 
 	const runCheck = (fn: () => Promise<SessionResult>) => {
 		inFlight = true;
@@ -105,52 +134,58 @@ export function connectStream(
 					set({ ...state, status: "signed_out" });
 				} else if (dropped && source.readyState === 2) {
 					runCheck(fn);
+				} else if (source.readyState === 2) {
+					schedule();
 				}
 			});
 	};
 
-	const set = (next: StreamState) => {
-		state = next;
-		for (const run of [...subscribers]) run(state);
-	};
-
-	source.addEventListener("open", () => {
-		set({ ...state, status: "live" });
-	});
-	source.addEventListener("error", () => {
-		set({
-			...state,
-			status: source.readyState === 2 ? "closed" : "connecting",
+	const attach = (src: EventSourceLike) => {
+		src.addEventListener("open", () => {
+			if (src !== source) return;
+			attempt = 0;
+			set({ ...state, status: "live" });
 		});
-		if (!check || done) return;
-		if (inFlight) {
-			dropped = true;
-			return;
-		}
-		runCheck(check);
-	});
-	source.addEventListener("snapshot", (e) => {
-		const body = parse(e.data);
-		if (typeof body !== "object" || body === null) return;
-		const list = (body as { items?: unknown }).items;
-		if (!Array.isArray(list)) return;
-		const items = new Map<string, StreamItem>();
-		for (const raw of list) {
-			const it = asItem(raw);
-			if (it && !it.removed) items.set(itemId(it.source, it.key), it);
-		}
-		set({ ...state, items });
-	});
-	for (const topic of TOPICS) {
-		source.addEventListener(topic, (e) => {
-			const it = asItem(parse(e.data));
-			if (!it) return;
-			const items = new Map(state.items);
-			if (it.removed) items.delete(itemId(it.source, it.key));
-			else items.set(itemId(it.source, it.key), it);
+		src.addEventListener("error", () => {
+			if (src !== source) return;
+			set({
+				...state,
+				status: src.readyState === 2 ? "closed" : "connecting",
+			});
+			if (!check || done) return;
+			if (inFlight) {
+				dropped = true;
+				return;
+			}
+			runCheck(check);
+		});
+		src.addEventListener("snapshot", (e) => {
+			if (src !== source) return;
+			const body = parse(e.data);
+			if (typeof body !== "object" || body === null) return;
+			const list = (body as { items?: unknown }).items;
+			if (!Array.isArray(list)) return;
+			const items = new Map<string, StreamItem>();
+			for (const raw of list) {
+				const it = asItem(raw);
+				if (it && !it.removed) items.set(itemId(it.source, it.key), it);
+			}
 			set({ ...state, items });
 		});
-	}
+		for (const topic of TOPICS) {
+			src.addEventListener(topic, (e) => {
+				if (src !== source) return;
+				const it = asItem(parse(e.data));
+				if (!it) return;
+				const items = new Map(state.items);
+				if (it.removed) items.delete(itemId(it.source, it.key));
+				else items.set(itemId(it.source, it.key), it);
+				set({ ...state, items });
+			});
+		}
+	};
+
+	attach(source);
 
 	return {
 		subscribe(run) {
@@ -164,6 +199,8 @@ export function connectStream(
 		item: (s, k) => state.items.get(itemId(s, k)),
 		close() {
 			done = true;
+			if (timer !== undefined) clearTimeout(timer);
+			timer = undefined;
 			source.close();
 		},
 	};

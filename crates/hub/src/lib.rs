@@ -9,6 +9,7 @@ pub mod build_info;
 pub mod collectors;
 pub mod config;
 pub mod db;
+pub mod deploy_checks;
 pub mod registry;
 pub mod routes;
 pub mod secrets;

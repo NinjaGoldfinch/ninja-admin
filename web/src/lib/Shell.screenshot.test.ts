@@ -1,7 +1,8 @@
-import { mount } from "svelte";
+import { mount, unmount } from "svelte";
 import { expect, test } from "vitest";
 import { page } from "vitest/browser";
 import "../styles";
+import { SIGN_OUT_FAILED } from "./auth";
 import { SECTIONS } from "./nav";
 import Shell from "./Shell.svelte";
 
@@ -9,7 +10,13 @@ test("the shell renders with the bundled font and six section links", async () =
 	await document.fonts.load('400 14px "IBM Plex Sans"');
 	await document.fonts.load('500 14px "IBM Plex Sans"');
 	await document.fonts.ready;
-	mount(Shell, { target: document.body, props: { current: "repositories" } });
+	mount(Shell, {
+		target: document.body,
+		props: {
+			current: "repositories",
+			onsignout: async () => true,
+		},
+	});
 	await document.fonts.ready;
 	expect(document.fonts.check('400 14px "IBM Plex Sans"')).toBe(true);
 	expect(document.fonts.check('500 14px "IBM Plex Sans"')).toBe(true);
@@ -30,7 +37,29 @@ test("the shell renders with the bundled font and six section links", async () =
 		null,
 	]);
 
+	const header = document.querySelector("header");
+	expect(
+		[...(header?.querySelectorAll("button") ?? [])].map((b) =>
+			b.textContent?.trim(),
+		),
+	).toEqual(["Sign out"]);
+
 	await expect
 		.element(page.elementLocator(document.body))
 		.toMatchScreenshot("shell");
+});
+
+test("a failed sign out shows the fixed text and enables the button again", async () => {
+	document.body.innerHTML = "";
+	const comp = mount(Shell, {
+		target: document.body,
+		props: { current: "repositories", onsignout: async () => false },
+	});
+	const button = document.querySelector("header button") as HTMLButtonElement;
+	button.click();
+	await expect
+		.poll(() => document.querySelector('[role="alert"]')?.textContent)
+		.toBe(SIGN_OUT_FAILED);
+	expect(button.disabled).toBe(false);
+	unmount(comp);
 });

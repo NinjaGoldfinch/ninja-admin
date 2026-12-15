@@ -19,6 +19,10 @@ import {
 	toRequestOptions,
 } from "./webauthn";
 
+// The one button style, shared by the sign-in screen and the app.
+export const BUTTON_CLASS =
+	"flex h-8 items-center rounded-md border border-border-strong bg-raised px-3 text-13 text-text disabled:opacity-50";
+
 export type Screen =
 	| "loading"
 	| "not_configured"

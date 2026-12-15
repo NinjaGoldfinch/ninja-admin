@@ -100,3 +100,14 @@ export async function signOut(f: FetchLike = realFetch): Promise<boolean> {
 	const a = await send(f, "/api/sign-out", {}, anyJson);
 	return a.ok;
 }
+
+export const SIGN_OUT_FAILED = "Could not sign out. Try again.";
+
+// Signs out. If that fails, asks the session route whether the session is
+// already gone. Nothing from an answer is returned or logged.
+export async function signOutThenCheck(
+	f: FetchLike = realFetch,
+): Promise<"signed_out" | "failed"> {
+	if (await signOut(f)) return "signed_out";
+	return (await checkSession(f)) === "signed_out" ? "signed_out" : "failed";
+}

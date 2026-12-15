@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import "../styles";
 import App from "../App.svelte";
+import { SIGN_OUT_FAILED } from "./auth";
 import { FakeSource } from "./fakeSource";
 import SignIn from "./SignIn.svelte";
 import { type CredentialsLike, PROBLEM_TEXT, SCREEN_TEXT } from "./signin";
@@ -20,6 +21,7 @@ const buf = (...n: number[]) => new Uint8Array(n).buffer;
 type Hub = {
 	state: { status: number; body?: unknown };
 	session: number;
+	signout: number;
 	finish: { status: number; body?: unknown };
 	calls: string[];
 	bodies: string[];
@@ -29,6 +31,7 @@ function newHub(over: Partial<Hub> = {}): Hub {
 	return {
 		state: { status: 200, body: { first_run: false, setup_code_set: false } },
 		session: 401,
+		signout: 200,
 		finish: { status: 200, body: { ok: true } },
 		calls: [],
 		bodies: [],
@@ -47,6 +50,8 @@ function fetcherFor(h: Hub) {
 				return json(h.state.status, h.state.body);
 			case "/api/session":
 				return json(h.session, { signed_in: true });
+			case "/api/sign-out":
+				return json(h.signout, { ok: true });
 			case "/auth/register/start":
 				return json(200, {
 					rp: { id: "h.example", name: "ninja-admin" },
@@ -274,6 +279,39 @@ test("app: an unreachable hub shows a line and one retry opens at most one strea
 	await expect.poll(() => sources.length).toBeGreaterThan(0);
 	await new Promise((r) => setTimeout(r, 50));
 	expect(sources).toHaveLength(1);
+});
+
+test("app: sign out closes the stream and shows sign-in", async () => {
+	const h = newHub({ session: 200 });
+	const sources = mountApp(h);
+	await expect.poll(() => button("Sign out")).toBeDefined();
+	button("Sign out")?.click();
+	await expect.poll(() => button("Sign in with passkey")).toBeDefined();
+	expect(sources[0].closed).toBe(true);
+	expect(sources).toHaveLength(1);
+	expect(h.calls).toContain("/api/sign-out");
+});
+
+test("app: a failed sign out shows fixed text and checks the session again", async () => {
+	const h = newHub({ session: 200, signout: 503 });
+	const sources = mountApp(h);
+	await expect.poll(() => button("Sign out")).toBeDefined();
+	button("Sign out")?.click();
+	await expect.poll(text).toContain(SIGN_OUT_FAILED);
+	expect(document.querySelector("nav")).not.toBeNull();
+	expect(sources[0].closed).toBe(false);
+	const i = h.calls.indexOf("/api/sign-out");
+	expect(i).toBeGreaterThan(-1);
+	expect(h.calls[i + 1]).toBe("/api/session");
+});
+
+test("app: a failed sign out with a gone session shows sign-in", async () => {
+	const h = newHub({ session: 200, signout: 503 });
+	mountApp(h);
+	await expect.poll(() => button("Sign out")).toBeDefined();
+	h.session = 401;
+	button("Sign out")?.click();
+	await expect.poll(() => button("Sign in with passkey")).toBeDefined();
 });
 
 test("the sign-in screen looks right", async () => {

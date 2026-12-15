@@ -1,6 +1,7 @@
 <script lang="ts">
 import { type FetchLike, realFetch } from "./auth";
 import {
+	BUTTON_CLASS,
 	type CredentialsLike,
 	loadScreen,
 	PROBLEM_TEXT,
@@ -72,9 +73,6 @@ async function login() {
 	busy = false;
 	if (p === null) onsignedin();
 }
-
-const button =
-	"flex h-8 items-center rounded-md border border-border-strong bg-raised px-3 text-13 text-text disabled:opacity-50";
 </script>
 
 <div class="min-h-screen bg-bg text-text">
@@ -93,7 +91,7 @@ const button =
 			<p class="mt-2 text-13 text-muted">{SCREEN_TEXT.no_setup_code}</p>
 		{:else if screen === "unreachable"}
 			<p class="mt-2 text-13 text-muted">{SCREEN_TEXT.unreachable}</p>
-			<button type="button" class="mt-4 {button}" onclick={load}>Try again</button>
+			<button type="button" class="mt-4 {BUTTON_CLASS}" onclick={load}>Try again</button>
 		{:else if screen === "setup"}
 			<div class="mt-4 flex flex-col gap-3">
 				<label class="flex flex-col gap-1 text-13 text-text-2">
@@ -113,14 +111,14 @@ const button =
 					/>
 				</label>
 				<div>
-					<button type="button" class={button} disabled={busy} onclick={register}>
+					<button type="button" class={BUTTON_CLASS} disabled={busy} onclick={register}>
 						Register passkey
 					</button>
 				</div>
 			</div>
 		{:else}
 			<div class="mt-4">
-				<button type="button" class={button} disabled={busy} onclick={login}>
+				<button type="button" class={BUTTON_CLASS} disabled={busy} onclick={login}>
 					Sign in with passkey
 				</button>
 			</div>

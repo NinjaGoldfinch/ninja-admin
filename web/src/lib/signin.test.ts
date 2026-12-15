@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+	BUTTON_CLASS,
 	type CredentialsLike,
 	loadScreen,
 	PROBLEM_TEXT,
@@ -245,5 +246,13 @@ describe("signIn", () => {
 			"/auth/login/finish": { status: 403, body: "<b>pwned</b>" },
 		});
 		expect(await signIn(creds().c, h.f)).toBe("refused");
+	});
+});
+
+describe("BUTTON_CLASS", () => {
+	test("is the one shared button style", () => {
+		expect(BUTTON_CLASS).toBe(
+			"flex h-8 items-center rounded-md border border-border-strong bg-raised px-3 text-13 text-text disabled:opacity-50",
+		);
 	});
 });

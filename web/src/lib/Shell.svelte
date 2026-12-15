@@ -1,15 +1,46 @@
 <script lang="ts">
 import type { Snippet } from "svelte";
+import { SIGN_OUT_FAILED } from "./auth";
 import { SECTIONS, type SectionId } from "./nav";
+import { BUTTON_CLASS } from "./signin";
 
-let { current, children }: { current: SectionId; children?: Snippet } =
-	$props();
+let {
+	current,
+	children,
+	onsignout,
+}: {
+	current: SectionId;
+	children?: Snippet;
+	onsignout?: () => Promise<boolean>;
+} = $props();
 const section = $derived(SECTIONS.find((s) => s.id === current) ?? SECTIONS[0]);
+
+let busy = $state(false);
+let failed = $state(false);
+
+async function signOutClick() {
+	if (busy || !onsignout) return;
+	busy = true;
+	failed = false;
+	const ok = await onsignout();
+	failed = !ok;
+	busy = false;
+}
 </script>
 
 <div class="min-h-screen bg-bg text-text">
-	<header class="flex h-14 items-center border-b border-border bg-bg px-6">
+	<header class="flex h-14 items-center justify-between border-b border-border bg-bg px-6">
 		<span class="text-15 font-medium">ninja-admin</span>
+		{#if onsignout}
+			<div class="flex items-center gap-3">
+				{#if failed}
+					<p role="alert" class="text-13 text-warn">{SIGN_OUT_FAILED}</p>
+				{/if}
+				<button type="button" class={BUTTON_CLASS} disabled={busy} onclick={signOutClick}>
+					Sign out
+				</button>
+			</div>
+		{/if}
 	</header>
 	<nav aria-label="Sections" class="flex gap-2 px-6 py-3">
 		{#each SECTIONS as s (s.id)}

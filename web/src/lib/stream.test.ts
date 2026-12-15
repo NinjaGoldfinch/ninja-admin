@@ -1,6 +1,7 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { SessionResult } from "./auth";
 import { FakeSource, item } from "./fakeSource";
-import { connectStream } from "./stream";
+import { connectStream, RETRY_DELAYS_MS } from "./stream";
 
 function setup() {
 	const src = new FakeSource();
@@ -203,5 +204,162 @@ describe("connectStream with a session check", () => {
 		const { src, stream } = setup();
 		src.emit("error", "");
 		expect(stream.current().status).toBe("connecting");
+	});
+});
+
+describe("reopening a closed source", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	function reopening(answer: () => SessionResult = () => "unknown") {
+		vi.useFakeTimers();
+		const sources: FakeSource[] = [];
+		let checks = 0;
+		const stream = connectStream(
+			"/api/stream",
+			() => {
+				const s = new FakeSource();
+				sources.push(s);
+				return s;
+			},
+			async () => {
+				checks += 1;
+				return answer();
+			},
+		);
+		// The browser gave up on the newest source.
+		const fail = async () => {
+			const s = sources[sources.length - 1];
+			s.readyState = 2;
+			s.emit("error", "");
+			await vi.advanceTimersByTimeAsync(0);
+		};
+		return { sources, stream, fail, checks: () => checks };
+	}
+
+	test("closed and unknown shows connecting and reopens after 2 s", async () => {
+		const { sources, stream, fail } = reopening();
+		await fail();
+		expect(stream.current().status).toBe("connecting");
+		await vi.advanceTimersByTimeAsync(1999);
+		expect(sources).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(sources).toHaveLength(2);
+	});
+
+	test("repeated failures wait 2, 4, 8, 16, 30 and 30 s", async () => {
+		const { sources, fail } = reopening();
+		expect(RETRY_DELAYS_MS).toEqual([2000, 4000, 8000, 16000, 30000]);
+		let n = 1;
+		for (const delay of [2000, 4000, 8000, 16000, 30000, 30000]) {
+			await fail();
+			await vi.advanceTimersByTimeAsync(delay - 1);
+			expect(sources).toHaveLength(n);
+			await vi.advanceTimersByTimeAsync(1);
+			n += 1;
+			expect(sources).toHaveLength(n);
+		}
+	});
+
+	test("a good open resets the wait to 2 s", async () => {
+		const { sources, fail } = reopening();
+		await fail();
+		await vi.advanceTimersByTimeAsync(2000);
+		await fail();
+		await vi.advanceTimersByTimeAsync(4000);
+		expect(sources).toHaveLength(3);
+		sources[2].emit("open", "");
+		await fail();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(sources).toHaveLength(4);
+	});
+
+	test("every reopen runs a fresh check", async () => {
+		const { sources, fail, checks } = reopening();
+		await fail();
+		expect(checks()).toBe(1);
+		await vi.advanceTimersByTimeAsync(2000);
+		await fail();
+		expect(checks()).toBe(2);
+		expect(sources).toHaveLength(2);
+	});
+
+	test("signed_out on a retry stops for good with no timer left", async () => {
+		let answer: SessionResult = "unknown";
+		const { sources, stream, fail } = reopening(() => answer);
+		await fail();
+		await vi.advanceTimersByTimeAsync(2000);
+		answer = "signed_out";
+		await fail();
+		expect(stream.current().status).toBe("signed_out");
+		expect(sources[1].closed).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(sources).toHaveLength(2);
+	});
+
+	test("close during a wait opens nothing more and leaves no timer", async () => {
+		const { sources, stream, fail } = reopening();
+		await fail();
+		expect(vi.getTimerCount()).toBe(1);
+		stream.close();
+		expect(vi.getTimerCount()).toBe(0);
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(sources).toHaveLength(1);
+	});
+
+	test("events from an old source are ignored", async () => {
+		const { sources, stream, fail } = reopening();
+		await fail();
+		await vi.advanceTimersByTimeAsync(2000);
+		sources[1].emit("open", "");
+		expect(stream.current().status).toBe("live");
+		sources[0].emit("error", "");
+		sources[0].emit("repos", item("github", "old", 1));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(stream.current().status).toBe("live");
+		expect(stream.item("github", "old")).toBeUndefined();
+	});
+
+	test("closed and ok also reopens", async () => {
+		const { sources, fail } = reopening(() => "ok");
+		await fail();
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(sources).toHaveLength(2);
+	});
+
+	test("with no check function a closed source stays closed", async () => {
+		vi.useFakeTimers();
+		const sources: FakeSource[] = [];
+		const stream = connectStream("/api/stream", () => {
+			const s = new FakeSource();
+			sources.push(s);
+			return s;
+		});
+		sources[0].readyState = 2;
+		sources[0].emit("error", "");
+		expect(stream.current().status).toBe("closed");
+		expect(vi.getTimerCount()).toBe(0);
+		await vi.advanceTimersByTimeAsync(120000);
+		expect(sources).toHaveLength(1);
+	});
+
+	test("a source the browser is still retrying is left alone", async () => {
+		const { sources, stream, checks } = reopening();
+		sources[0].emit("error", "");
+		await vi.advanceTimersByTimeAsync(0);
+		expect(checks()).toBe(1);
+		expect(stream.current().status).toBe("connecting");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test("an always-unknown check is no tight loop", async () => {
+		const { sources, fail } = reopening();
+		for (let t = 0; t < 120000; t += 1000) {
+			await fail();
+			await vi.advanceTimersByTimeAsync(1000);
+		}
+		expect(sources.length).toBeLessThanOrEqual(8);
 	});
 });

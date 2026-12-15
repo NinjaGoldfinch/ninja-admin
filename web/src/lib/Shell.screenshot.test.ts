@@ -63,3 +63,51 @@ test("a failed sign out shows the fixed text and enables the button again", asyn
 	expect(button.disabled).toBe(false);
 	unmount(comp);
 });
+
+test("a rejecting sign out shows the fixed text and enables the button again", async () => {
+	document.body.innerHTML = "";
+	const comp = mount(Shell, {
+		target: document.body,
+		props: {
+			current: "repositories",
+			onsignout: () => Promise.reject(new Error("x")),
+		},
+	});
+	const button = document.querySelector("header button") as HTMLButtonElement;
+	button.click();
+	await expect
+		.poll(() => document.querySelector('[role="alert"]')?.textContent)
+		.toBe(SIGN_OUT_FAILED);
+	expect(button.disabled).toBe(false);
+	unmount(comp);
+	document.body.innerHTML = "";
+});
+
+test("the failure text is gone after the next click", async () => {
+	document.body.innerHTML = "";
+	let calls = 0;
+	let resolve: (ok: boolean) => void = () => {};
+	const comp = mount(Shell, {
+		target: document.body,
+		props: {
+			current: "repositories",
+			onsignout: () => {
+				calls += 1;
+				if (calls === 1) return Promise.reject(new Error("x"));
+				return new Promise<boolean>((r) => {
+					resolve = r;
+				});
+			},
+		},
+	});
+	const button = document.querySelector("header button") as HTMLButtonElement;
+	button.click();
+	await expect
+		.poll(() => document.querySelector('[role="alert"]')?.textContent)
+		.toBe(SIGN_OUT_FAILED);
+	button.click();
+	await expect.poll(() => document.querySelector('[role="alert"]')).toBeNull();
+	resolve(true);
+	unmount(comp);
+	document.body.innerHTML = "";
+});

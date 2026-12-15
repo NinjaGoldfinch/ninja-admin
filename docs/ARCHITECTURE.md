@@ -392,11 +392,12 @@ retrying (`readyState` 0) the UI does nothing. If the browser has given up
 restarts) and the check does not say `401`, the UI opens a new stream after 2,
 4, 8, 16, then 30 seconds, reset by a good open, with a fresh session check on
 each failure. At most one timer is pending and closing the stream cancels it.
-The header has a "Sign out" button: on success the stream is closed and sign-in
-shows; on failure it shows a fixed text and checks the session again. There is
-no "sign out everywhere" button yet. A sign-in opens a new stream. A first-run registration is followed at once by a
-sign-in, because registering does not sign in. The setup code goes only in POST
-bodies.
+While the UI waits and retries, the screens keep their last rows and the status
+is "connecting". The header has a "Sign out" button: on success the stream is
+closed and sign-in shows; on failure it shows a fixed text and checks the
+session again. There is no "sign out everywhere" button yet. A sign-in opens a
+new stream. A first-run registration is followed at once by a sign-in, because
+registering does not sign in. The setup code goes only in POST bodies.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed when a finish handler reads it, whether the

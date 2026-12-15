@@ -10,8 +10,10 @@
 //   "signed_out", a new source is opened after a delay of 2, 4, 8, 16, then 30
 //   seconds, reset by a good open. Every new source's own error runs a fresh
 //   check. At most one timer is pending, close() cancels it, and the delay
-//   only grows, so this is never a tight loop. With no check function nothing
-//   is reopened.
+//   only grows, so this is never a tight loop. The status stays "connecting"
+//   through the check, the wait and the new source, until `open` or
+//   "signed_out". With no check function the status is "closed" and nothing is
+//   reopened.
 
 import type { SessionResult } from "./auth";
 
@@ -115,6 +117,7 @@ export function connectStream(
 		timer = setTimeout(() => {
 			timer = undefined;
 			if (done) return;
+			source.close();
 			source = open(url);
 			attach(source);
 		}, delay);
@@ -147,12 +150,12 @@ export function connectStream(
 			set({ ...state, status: "live" });
 		});
 		src.addEventListener("error", () => {
-			if (src !== source) return;
+			if (src !== source || done) return;
 			set({
 				...state,
-				status: src.readyState === 2 ? "closed" : "connecting",
+				status: src.readyState === 2 && !check ? "closed" : "connecting",
 			});
-			if (!check || done) return;
+			if (!check) return;
 			if (inFlight) {
 				dropped = true;
 				return;

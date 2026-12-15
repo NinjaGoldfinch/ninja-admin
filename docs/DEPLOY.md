@@ -265,8 +265,8 @@ it by hand, in this order. In the container (`pct enter <ID>`):
    from the env file, run `systemctl restart ninja-admin-hub`, and delete the old
    passkey from your password manager.
 
-**If certbot fails,** nothing else was changed: Serve and any earlier site are as
-they were, and the same command can be run again. Check that the token is for
+**If certbot fails,** Tailscale Serve and the hub's nginx site are unchanged (the
+packages, the sysctl and the hook are already in place), and the same command can be run again. Check that the token is for
 this zone and may edit DNS. A DNSSEC error means the zone's DS record at the
 registrar does not match the DNS host's key; fix that there first. Let's Encrypt
 limits failed attempts per hour, so fix the cause before you try again.

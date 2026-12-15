@@ -378,11 +378,13 @@ cloudflare_token() {
 # An existing hub.toml is never edited. If its rp_id is not the --domain name,
 # say what to change by hand.
 auth_note() {
+    auth_differs=no
     old=$(sed -n 's/^rp_id *= *"\([^"]*\)".*$/\1/p' "$etc/hub.toml" | head -n 1)
     if [ "$old" = "$domain" ]; then
         say "kept existing $etc/hub.toml (it already names $domain)"
         return 0
     fi
+    auth_differs=yes
     say "kept existing $etc/hub.toml, which names ${old:-<no rp_id>}. To use $domain, change these three"
     say "lines under [auth] by hand:"
     say "  rp_id = \"$domain\""
@@ -560,6 +562,7 @@ domain_setup() {
             domain_fail "nginx rejected its configuration; removed the link $site_link"
         fi
         # (h)
+        systemctl enable nginx || domain_fail "nginx could not be enabled at boot"
         systemctl restart nginx || domain_fail "nginx did not restart"
     else
         skipped "nginx -t and the nginx restart"
@@ -572,7 +575,9 @@ if [ "$mode" = domain ]; then
     say
     say "Create a DNS record $domain A $tailnet_ip, DNS only, before opening https://$domain."
     auth_note
-    say "The hub answers on the new name after the [auth] lines are edited and: systemctl restart ninja-admin-hub"
+    if [ "$auth_differs" = yes ]; then
+        say "The hub answers on the new name after the [auth] lines are edited and: systemctl restart ninja-admin-hub"
+    fi
     exit 0
 fi
 

@@ -504,6 +504,14 @@ fn proxmox_setup_leaves_serve_alone_with_a_domain() {
 }
 
 #[test]
+fn install_enables_nginx_before_restarting_it() {
+    let t = repo_file(INSTALL);
+    let enable = t.find("systemctl enable nginx").expect("enable");
+    let restart = t.find("systemctl restart nginx").expect("restart");
+    assert!(enable < restart);
+}
+
+#[test]
 fn the_runbook_and_decisions_describe_the_own_domain() {
     let d = repo_file("docs/DEPLOY.md");
     for want in [
@@ -526,7 +534,12 @@ fn the_runbook_and_decisions_describe_the_own_domain() {
         "the hub may use the owner's own name on its tailnet address (nginx and Let's Encrypt via Cloudflare DNS) instead of Tailscale Serve; it stays tailnet only."
     ));
     let a = repo_file("docs/ARCHITECTURE.md");
-    assert!(a.contains("or nginx on the tailnet address with the owner's own name"));
+    assert!(
+        a.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("or nginx on the tailnet address with the owner's own name")
+    );
 }
 
 // ---- the scripts, run ----

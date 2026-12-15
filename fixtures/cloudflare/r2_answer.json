@@ -1,0 +1,67 @@
+{
+  "data": {
+    "viewer": {
+      "accounts": [
+        {
+          "r2StorageAdaptiveGroups": [
+            {
+              "dimensions": { "bucketName": "example-media" },
+              "max": {
+                "objectCount": 1200,
+                "payloadSize": 5000000000,
+                "metadataSize": 368709120,
+                "uploadCount": 12
+              }
+            },
+            {
+              "dimensions": { "bucketName": "example-media" },
+              "max": {
+                "objectCount": 1100,
+                "payloadSize": 4000000000,
+                "metadataSize": null,
+                "uploadCount": null
+              }
+            },
+            {
+              "dimensions": { "bucketName": "example-backups" },
+              "max": {
+                "objectCount": 40,
+                "payloadSize": 2000000000,
+                "metadataSize": 1000000
+              }
+            }
+          ],
+          "r2OperationsAdaptiveGroups": [
+            {
+              "dimensions": { "bucketName": "example-media", "actionType": "GetObject" },
+              "sum": { "requests": 4000 }
+            },
+            {
+              "dimensions": { "bucketName": "example-media", "actionType": "GetObject" },
+              "sum": { "requests": 500 }
+            },
+            {
+              "dimensions": { "bucketName": "example-media", "actionType": "PutObject" },
+              "sum": { "requests": 300 }
+            },
+            {
+              "dimensions": { "bucketName": "example-media", "actionType": "ListObjectsV2" },
+              "sum": { "requests": 20 }
+            }
+          ],
+          "r2BandwidthUsageAdaptiveGroups": [
+            {
+              "dimensions": { "bucketName": "example-media" },
+              "sum": { "bytesDownload": 3000000000, "bytesUpload": 200000000 }
+            },
+            {
+              "dimensions": { "bucketName": "example-media" },
+              "sum": { "bytesDownload": 1000000, "bytesUpload": 500000 }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "errors": null
+}

@@ -1,0 +1,8 @@
+{
+  "query": "query R2($accountTag: string!, $from: Time!, $to: Time!) { viewer { accounts(filter: {accountTag: $accountTag}) { r2StorageAdaptiveGroups(limit: 100, filter: {datetime_geq: $from, datetime_lt: $to}) { dimensions { bucketName } max { objectCount payloadSize metadataSize uploadCount } } r2OperationsAdaptiveGroups(limit: 1000, filter: {datetime_geq: $from, datetime_lt: $to}) { dimensions { bucketName actionType } sum { requests } } r2BandwidthUsageAdaptiveGroups(limit: 100, filter: {datetime_geq: $from, datetime_lt: $to}) { dimensions { bucketName } sum { bytesDownload bytesUpload } } } } }",
+  "variables": {
+    "accountTag": "<ACCOUNT_ID>",
+    "from": "2026-12-13T00:00:00Z",
+    "to": "2026-12-14T00:00:00Z"
+  }
+}

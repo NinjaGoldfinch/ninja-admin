@@ -5,8 +5,8 @@
 //! seam. Its real transport is [`https`], with the App sign-in in
 //! [`github_app`]. The contract client is [`contract_http`], over a second
 //! wire in [`https`]. The ingest client is [`ingest_http`], over the same wire.
-//! The other real client is for P4-01. Each
-//! trait has only the calls those tasks' boxes need.
+//! The Cloudflare client is [`cloudflare_http`], over a third wire in
+//! [`https`]. Each trait has only the calls those tasks' boxes need.
 //!
 //! - [`github::GitHub`], for P1-01: repositories, CI state, pull requests, the
 //!   latest release, deployments, their statuses and jobs, and commit statuses.
@@ -30,6 +30,7 @@
 //! switch the feature on, so the release binary holds no fake.
 
 pub mod cloudflare;
+pub mod cloudflare_http;
 pub mod contract_http;
 #[cfg(any(test, feature = "fakes"))]
 pub mod fake;

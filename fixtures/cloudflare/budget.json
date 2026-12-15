@@ -1,0 +1,11 @@
+{
+  "data": null,
+  "errors": [
+    {
+      "message": "rate limit budget exhausted for account <ACCOUNT_ID>",
+      "extensions": {
+        "code": "budget"
+      }
+    }
+  ]
+}

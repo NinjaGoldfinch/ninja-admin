@@ -453,11 +453,11 @@ After: P3-04. Checked by: the owner. The change lands in `agent-factory`.
 Read: Cloudflare's R2 metrics page (see Sources). After: P0-07. Checked by: the
 gate.
 
-- [ ] One storage record shape: provider, bucket, bytes, objects, operations,
+- [x] One storage record shape: provider, bucket, bytes, objects, operations,
       egress, period.
-- [ ] A Cloudflare client behind its trait that sends one GraphQL request for
+- [x] A Cloudflare client behind its trait that sends one GraphQL request for
       several datasets, with recorded fixtures.
-- [ ] It stays inside the query limit and backs off when refused.
+- [x] It stays inside the query limit and backs off when refused.
 
 ## P4-02 R2 summaries
 
@@ -495,8 +495,8 @@ relying on one.
 | The workflow dispatch route can return the new run's details with `return_run_details`. | https://github.blog/changelog/2026-02-19-workflow-dispatch-api-now-returns-run-ids | 2026-12-09 |
 | The "create a tag object" route takes a name, message, object, type and tagger, and no key or signature. | https://docs.github.com/en/rest/git/tags | 2026-12-09 |
 | Only a required reviewer can approve a pending deployment through the API. | GitHub REST, "Review pending deployments for a workflow run". Unverified against the primary page. | 2026-12-09 |
-| R2 analytics datasets: `r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`, `r2BandwidthUsageAdaptiveGroups`. | https://developers.cloudflare.com/r2/platform/metrics-analytics/ | 2026-12-08 |
-| The GraphQL Analytics API allows 300 queries in five minutes by default. | https://developers.cloudflare.com/analytics/graphql-api/limits/ | 2026-12-08 |
+| R2 analytics datasets: `r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`, `r2BandwidthUsageAdaptiveGroups`. | https://developers.cloudflare.com/r2/platform/metrics-analytics/ | 2026-12-15 |
+| The GraphQL Analytics API allows 300 queries in five minutes by default for each user, counted as scopes times dataset nodes. | https://developers.cloudflare.com/analytics/graphql-api/limits/ | 2026-12-15 |
 | Tailscale node keys expire after 180 days by default; tagged devices do not expire. | https://tailscale.com/docs/features/access-control/key-expiry | 2026-12-08 |
 | Cloudflare Access sessions can last up to one month; the default is 24 hours. | https://developers.cloudflare.com/cloudflare-one/identity/users/session-management | 2026-12-08 |
 

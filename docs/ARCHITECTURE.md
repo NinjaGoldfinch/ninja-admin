@@ -542,6 +542,74 @@ GitHub call of its own.
   wait for it to hold. A run that has not yet created its deployment is not
   seen.
 
+### Deploy checks (P2-02)
+
+`crates/hub/src/deploy_checks.rs` answers "may this version be deployed to this
+environment now?". It is pure: no route, no GitHub call, no clock, no I/O and no
+logging. P2-03 calls it. It is the hub's early answer: for a service with
+staging, the deploy action inside the run (`require-status`) still enforces the
+staging rule; for a service with no staging nothing in the run does, so the
+step-up is the approval.
+
+- **Inputs.** The registry entry, the board row (`DeployRow`), the
+  `statuses/{repo}` list, and a request: environment, version, whether the
+  session's step-up is fresh (the caller passes a bool) and an optional
+  break-glass reason.
+- **Order.** The first refusal wins: `no_deploy`, `environment`, `version`,
+  `no_gate` or `break_glass_reason`, `already_live`, `under_way`; then staging
+  is allowed with no step-up; for production the gate is picked (no staging
+  configured, passed, break-glass, or `not_passed_staging` /
+  `statuses_unknown`), and last `step_up_required`. A version that has not
+  passed staging is told so first, with no passkey prompt.
+- **Reasons, next to `ngf-deploy`'s.**
+
+  | name | `ngf-deploy` |
+  |---|---|
+  | `no_deploy` | "has no deploy.yml yet" (the hub knows the config, not the file) |
+  | `environment` | "-e takes prod or staging" |
+  | `version` | "-v needs a version", and in part "has no tag" |
+  | `already_live` | "already live on <env>; nothing to do" (no `-f`) |
+  | `under_way` | "a deploy of <v> to <env> is already under way" |
+  | `not_passed_staging` | "has passed neither staging (staging/smoke) nor prod before (prod/deployed)" |
+  | `statuses_unknown` | none (hub only: `ngf-deploy` reads any tag) |
+  | `no_gate` | "-b is for prod; staging has no gate" |
+  | `break_glass_reason` | "-b needs a reason" (empty only) |
+  | `step_up_required` | none (hub only); the name the audit log and the 403 body already use |
+
+  `ngf-deploy` reasons the hub cannot know or does not need: "has no
+  releases" and "has no tag" (the hub does not hold every tag), "unknown
+  service" (the route resolves it first), "gh is not logged in" and "needs gh",
+  and the option errors.
+- **In progress.** A run of any version in that environment blocks, which is
+  wider than `ngf-deploy` (same version only). Each `deploy.yml` puts runs of
+  one environment in one concurrency group anyway.
+- **No staging (2026-12-15).** A service whose `deploy.environments` has no
+  `staging` (today only ninja-admin) is not held to the staging rule: a
+  production deploy of it needs a fresh step-up and no written reason. It is
+  read from the registry entry alone.
+- **Step-up (O4, 2026-12-15).** Every production deploy needs a fresh step-up;
+  a staging deploy does not.
+- **Version.** `v`, three runs of ASCII digits separated by dots, then
+  optionally `-` and ASCII letters, digits and dots; at most 64 bytes; not
+  trimmed. This is the rule of this repository's `deploy.yml`.
+- **Break-glass.** It skips only the staging rule, never `already_live` or
+  `under_way`. It needs a fresh step-up and a reason: trimmed, 10 to 300
+  characters (the hub's own range), one printable line (no control character,
+  no whitespace but the plain space, no invisible or bidi character). It is
+  refused with `no_gate` for staging and for a service with no staging. A
+  reason given for a version that has passed is not used: the result is
+  `Gate::Passed` and the reason is dropped. The text is never logged;
+  `BreakGlassReason` prints as redacted, and `as_str` is for P2-03's audit row.
+- **For P2-03.** Pass `break_glass` to the workflow only for
+  `Gate::BreakGlass` (a no-staging service's `deploy.yml` has no such input);
+  answer `step_up_required` with the existing 403 body; read the requested
+  tag's statuses before calling the check, so that a rollback to a version
+  that is live nowhere is not refused `statuses_unknown`.
+- **Limits.** The check believes the row it is given and cannot tell a row that
+  was never read, or is stale, from a true "nothing live, nothing running"
+  (P2-03 decides what a stale row means). There is no force. A host changed by
+  hand with `ngf-host` is not seen.
+
 ## Dependencies
 
 The owner has agreed the languages and frameworks below (D8). Anything else is

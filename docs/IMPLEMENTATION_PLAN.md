@@ -332,12 +332,14 @@ Read: `docs/ARCHITECTURE.md` (Security). After: P1-07. Checked by: the gate.
 Read: `ninja-actions/tools/ngf-deploy` and its test. After: P1-05. Checked by:
 the gate.
 
-- [ ] A deploy is refused when that version is already live in that
+- [x] A deploy is refused when that version is already live in that
       environment, or a run for that environment is in progress.
-- [ ] A production deploy is refused unless the version has `staging/smoke` or
+- [x] A production deploy is refused unless the version has `staging/smoke` or
       `prod/deployed` at success.
-- [ ] Each refusal names its reason, and the reasons match `ngf-deploy`'s.
-- [ ] A break-glass deploy needs a written reason and a step-up check.
+- [x] Each refusal names its reason, and the reasons match `ngf-deploy`'s.
+- [x] A break-glass deploy needs a written reason and a step-up check.
+
+Notes: "in progress" means a run of any version in that environment, which is wider than `ngf-deploy`. A service with no staging environment skips the staging rule. Every production deploy needs a fresh step-up (O4).
 
 ## P2-03 Dispatch and follow
 

@@ -73,7 +73,9 @@ Status: Proposed.
 
 Deploys stay in `ninja-actions`. The panel dispatches each repository's `deploy.yml` and follows the run. The hub holds no deploy SSH key.
 
-Status: Proposed.
+Status: Agreed (by the owner on 2026-12-15).
+
+2026-12-15: a service whose configured environments have no staging (today only ninja-admin itself) is not held to the passed-staging rule; a production deploy of it needs a fresh step-up check instead, and no written reason. Every other service keeps the rule (P2-02).
 
 ### D11
 
@@ -143,7 +145,9 @@ Recommendation: Keep GitHub's environment approval and link to it from the panel
 
 Blocks: P2-04.
 
-Status: Open.
+Status: Answered.
+
+2026-12-15: the panel's fresh passkey check (step-up, ten minutes) is the approval for every production deploy started from the panel. Where a GitHub environment still has required reviewers, the panel shows the run as waiting for approval, with a link to it (P2-04).
 
 ### O5
 

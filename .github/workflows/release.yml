@@ -3,6 +3,8 @@
 # environment's required approval is the gate: the hub has one host (O2).
 # A pull request that touches the release files runs the build job only and
 # publishes nothing.
+# Every job runs on the self-hosted Proxmox runner, except a pull request from a
+# fork, which runs on a hosted runner.
 # Outside actions are pinned by full commit SHA with a version comment;
 # NinjaGoldfinch/ninja-actions is pinned by its `v1` tag.
 name: release
@@ -38,7 +40,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","proxmox"]') }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -63,7 +65,12 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
 
       - name: Install musl-tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+        run: |
+          if command -v musl-gcc >/dev/null 2>&1; then
+            echo "musl-tools is already installed"
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          fi
 
       - name: Version and commit
         env:
@@ -145,7 +152,7 @@ jobs:
   release:
     needs: [ci, build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, proxmox]
     timeout-minutes: 10
     permissions:
       contents: write

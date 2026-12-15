@@ -101,6 +101,20 @@ fn release() -> String {
 fn deploy() -> String {
     repo_file(".github/workflows/deploy.yml")
 }
+fn ci() -> String {
+    repo_file(".github/workflows/ci.yml")
+}
+
+const FORK_GUARDED: &str = r#"runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","proxmox"]') }}"#;
+const SELF_HOSTED: &str = "runs-on: [self-hosted, linux, proxmox]";
+
+/// The trimmed `runs-on:` lines of a job.
+fn runs_on_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("runs-on:"))
+        .collect()
+}
 
 const SCRIPTS: [&str; 4] = [
     "scripts/release-version.sh",
@@ -290,12 +304,90 @@ fn only_pushes_run_ci_release_prod_and_upload() {
 }
 
 #[test]
-fn build_runs_on_a_hosted_runner_with_read_rights() {
+fn build_runs_on_the_self_hosted_runner_with_read_rights() {
     let build = job(&release(), "build");
-    assert!(build.contains("runs-on: ubuntu-24.04"));
+    assert!(
+        runs_on_lines(&build).contains(&FORK_GUARDED),
+        "build lacks the fork-guarded runs-on line"
+    );
     assert!(build.contains("contents: read"));
-    assert!(!build.contains("self-hosted"));
     assert!(!build.contains("write"));
+}
+
+// Hosted minutes are paid once the repository is private, and a fork's pull
+// request must never run on the self-hosted runner.
+#[test]
+fn no_job_uses_a_hosted_runner() {
+    let files = [("ci", ci()), ("release", release()), ("deploy", deploy())];
+    assert!(!files[2].1.contains("pull_request"));
+    let mut with_runner: Vec<(String, String, bool)> = Vec::new();
+    for (file, text) in &files {
+        for (id, body) in jobs(text) {
+            let runs_on = runs_on_lines(&body);
+            if runs_on.is_empty() {
+                assert!(
+                    body.lines().any(|l| l.trim().starts_with("uses: ./")),
+                    "{file}/{id} has neither runs-on nor uses"
+                );
+                continue;
+            }
+            assert_eq!(runs_on.len(), 1, "{file}/{id}");
+            // A job-level `if:` is at indent 4; a step's is deeper.
+            let push_only = body.lines().any(|l| {
+                indent_of(l) == 4 && l.trim().starts_with("if: github.event_name == 'push'")
+            });
+            let guarded = text.contains("pull_request") && !push_only;
+            let want = if guarded { FORK_GUARDED } else { SELF_HOSTED };
+            assert_eq!(runs_on[0], want, "{file}/{id}");
+            with_runner.push((file.to_string(), id, guarded));
+        }
+        for line in text.lines().filter(|l| l.contains("ubuntu-")) {
+            assert_eq!(line.trim(), FORK_GUARDED, "{file}");
+        }
+    }
+    let got: Vec<(&str, &str, bool)> = with_runner
+        .iter()
+        .map(|(f, i, g)| (f.as_str(), i.as_str(), *g))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ci", "check", true),
+            ("release", "build", true),
+            ("release", "release", false),
+            ("deploy", "check", false),
+            ("deploy", "deploy", false),
+        ]
+    );
+}
+
+// The self-hosted runner user has no sudo.
+#[test]
+fn only_the_guarded_musl_tools_step_uses_sudo() {
+    let wf = release();
+    let with_sudo: Vec<String> = run_blocks(&wf)
+        .into_iter()
+        .filter(|b| b.contains("sudo"))
+        .collect();
+    assert_eq!(with_sudo.len(), 1);
+    let build = job(&wf, "build");
+    let after = &build[position(&build, "name: Install musl-tools")..];
+    let step = run_blocks(after).into_iter().next().expect("a run block");
+    assert_eq!(step, with_sudo[0]);
+    let lines: Vec<&str> = step.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines,
+        [
+            "if command -v musl-gcc >/dev/null 2>&1; then",
+            "echo \"musl-tools is already installed\"",
+            "else",
+            "sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools",
+            "fi",
+        ]
+    );
+    assert_eq!(wf.matches("sudo").count(), 2);
+    assert!(!ci().contains("sudo"));
+    assert!(!deploy().contains("sudo"));
 }
 
 #[test]

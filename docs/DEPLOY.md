@@ -13,17 +13,23 @@ first deploy is the first time.
 
 The order matters. The container needs the deploy key's public line, so make the
 key pair first. `DEPLOY_HOST` and `DEPLOY_KNOWN_HOSTS` need the container, so set
-them after it exists. Push the first tag only then: a tag pushed before the host
-is registered leaves a prod deploy waiting for your approval, and you should
-reject it.
+them after it exists. A tag only publishes a release, and nothing reaches the host
+until you run `deploy.yml`, so deploy the first release only after the host is
+registered.
 
 ## 1. GitHub
 
-1. Create the `prod` environment (Settings > Environments) with you as its only
-   required reviewer. Leave "Prevent self-review" off, because you are the only
-   reviewer. Optional: limit its deployment branches and tags to `main` and `v*`
-   tags (a rollback is a dispatch from `main`). A tag's deploy waits for this
-   approval.
+1. Create the `prod` environment (Settings > Environments) with no required
+   reviewers. The repository is to be private, and on GitHub Pro an
+   environment's reviewers are not enforced there, so starting `deploy.yml` is
+   your approval. If a reviewer is still set while the repository is public, a
+   deploy you start waits for that approval as well. Limit the environment's
+   deployment branches and tags to `main` only. Every deploy and rollback is a
+   run from `main`, and a `v*` tag rule must not be added, because a tag can
+   carry its own workflow to the deploy key. Anyone or any app that can start a
+   workflow in this repository can deploy a published release, and anyone who
+   can change `main` can change what a deploy does, so no other person or app
+   should have Actions write access.
 2. Do not make a `staging` environment. If one exists, delete it.
 3. Make the deploy key pair, as `ninja-actions`' README shows. Keep the `.pub`
    line for section 3 below.
@@ -106,7 +112,7 @@ Restart the hub afterwards: `systemctl restart ninja-admin-hub`. To set the
 admin read token, put `NINJA_ADMIN_HUB_READ_TOKEN_SHA256` in the same file by
 hand (it is a digest, not the token).
 
-## 5. The first tag
+## 5. The first tag and its deploy
 
 Make the tag locally and signed (O5), and push it:
 
@@ -115,9 +121,16 @@ git tag -s v<VERSION> -m v<VERSION>
 git push origin v<VERSION>
 ```
 
-`release.yml` runs the gate, builds, publishes the release, and then its `prod`
-job calls `deploy.yml`. That run waits for your approval of the `prod`
-environment, then deploys: ninja-deploy unpacks the release, points `current` at
+`release.yml` runs the gate, builds and publishes the release, and deploys
+nothing. Once that run is green, deploy it yourself:
+
+```sh
+gh workflow run deploy.yml --repo <OWNER>/ninja-admin --ref main -f env=prod -f version=v<VERSION>
+```
+
+Or use Actions > deploy > Run workflow with the branch `main`. (`ngf-deploy`
+works once ninja-actions lists ninja-admin, which it does not yet.) ninja-deploy
+then unpacks the release, points `current` at
 it, restarts the unit, waits for `/readyz` to report the version and fetches
 `http://127.0.0.1:8480/`.
 
@@ -173,8 +186,8 @@ overwrites `hub.toml` or `env`.
 
 ## 8. Rollback
 
-Run `deploy.yml` (Actions > deploy > Run workflow) with `env` prod and the
-version of an older tag. The release is still on the host if it is one of the
+A rollback is the same command as in section 5 with an older version
+(or Actions > deploy > Run workflow, with `env` prod and that version). The release is still on the host if it is one of the
 last five, so it only activates it. ninja-deploy also rolls back on its own when
 a new release fails its health check.
 
@@ -188,5 +201,8 @@ a new release fails its health check.
   ninja-deploy says "no previous release to roll back to", exits 1 and leaves
   `current` on the failed release. Fix the cause and deploy the same version
   again.
+- A tag made on a commit older than this change, or a re-run of a release run
+  from before it, still uses the old workflow, which tried to deploy. With the
+  environment limited to `main`, GitHub refuses that job.
 - Not run end to end: `pct`, `pveam`, apt, Tailscale, systemd, sshd and
   `ninja-actions`' host scripts were read but not run.

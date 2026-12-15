@@ -121,6 +121,8 @@ Blocks: P1-08.
 
 Status: Answered. The hub runs in its own container on the owner's Proxmox box at home, reachable over the tailnet only, and not on `ngf-mon-syd1` or any other shared or production host. It is deployed there at P1-08. One container, prod only, no staging host; tags deploy to prod after the environment's approval (owner, 2026-12-15).
 
+2026-12-15: the repository is to be made private, where GitHub Pro does not enforce an environment's reviewers, so tags publish only and the owner starts each prod deploy by hand with `deploy.yml`.
+
 ### O3
 
 Confirm D8, the language.

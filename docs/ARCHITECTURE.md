@@ -575,8 +575,9 @@ still compiles. The OpenAPI crate is not chosen.
   the workspace version, builds a static musl binary, checks its `--version`
   and that it serves the UI, and packages `ninja-admin-hub-x86_64-linux.tar.gz`
   (one top-level directory with the binary and `version.json`) with
-  `SHA256SUMS`. A `v*` tag publishes both and then calls `deploy.yml` for
-  `prod`, which waits for the prod environment's required approval.
+  `SHA256SUMS`. A `v*` tag publishes both and deploys
+  nothing. The owner starts each prod deploy by hand by running `deploy.yml`
+  from `main`, and starting it is the approval.
   `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`.
   `/readyz` is the health URL because it reports the version, so the host waits
   until the new release answers. The hub has one host and no staging (O2), so

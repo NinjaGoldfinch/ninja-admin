@@ -12,6 +12,7 @@ pub mod registry;
 pub mod routes;
 pub mod secrets;
 pub mod sources;
+pub mod storage;
 pub mod stream;
 pub mod web;
 

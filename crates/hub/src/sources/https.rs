@@ -6,8 +6,8 @@
 //! keeps the installation token and the `ETag` store, and maps answers. It
 //! talks to the network only through the small [`Wire`] seam, so tests run it
 //! over a double with no connection. [`HyperWire`] is the thin layer that
-//! alone opens sockets, with [`ServiceWire`]. They are the only code in the
-//! hub that names a hyper client.
+//! alone opens sockets, with [`ServiceWire`] and [`CloudflareWire`]. They are
+//! the only code in the hub that names a hyper client.
 //!
 //! - GitHub's base URL is the constant [`BASE`]: no config key, no environment
 //!   variable, HTTPS only, and no redirect is followed. The roots are the
@@ -17,6 +17,11 @@
 //!   the tailnet. It accepts `http` and `https`; the URL comes from
 //!   `contract_http`, built from the configured admin URL. It has its own
 //!   timeouts and a smaller body cap, follows no redirect and has no proxy.
+//! - [`CloudflareWire`] is a third client with its own pool, for the one URL
+//!   [`CLOUDFLARE_GRAPHQL_URL`]. Before it builds anything it refuses, with
+//!   fixed text, any request that is not a POST to exactly that URL. HTTPS
+//!   only, the compiled-in roots, HTTP/1, no proxy and no redirect, with its
+//!   own total timeout and body cap.
 //! - A path is joined to the base as plain text, never with URL-join rules,
 //!   after a check that it begins with exactly one `/` and holds printable
 //!   ASCII only.
@@ -534,6 +539,12 @@ pub const SERVICE: Peer = Peer {
     possessive: "the service's",
 };
 
+/// Cloudflare.
+pub const CLOUDFLARE: Peer = Peer {
+    name: "Cloudflare",
+    possessive: "Cloudflare's",
+};
+
 /// The error for a failure to connect, to verify TLS or to send.
 fn cannot_reach(peer: Peer) -> SourceError {
     SourceError::Unavailable(format!("cannot reach {}", peer.name))
@@ -696,6 +707,85 @@ impl Wire for ServiceWire {
                 .map_err(|_| cannot_reach(SERVICE))?;
             let (parts, body) = response.into_parts();
             let body = read_capped_from(SERVICE, body, SERVICE_MAX_BODY).await?;
+            Ok(RawAnswer {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                body,
+            })
+        })
+        .await
+    }
+}
+
+/// The one URL [`CloudflareWire`] sends to. Fixed in code: no config key and no
+/// environment variable.
+pub const CLOUDFLARE_GRAPHQL_URL: &str = "https://api.cloudflare.com/client/v4/graphql";
+/// The Cloudflare wire's connect timeout.
+pub const CLOUDFLARE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The Cloudflare wire's total timeout, for the connection, the request and
+/// the body.
+pub const CLOUDFLARE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest Cloudflare answer read.
+pub const CLOUDFLARE_MAX_BODY: usize = 2 * 1024 * 1024;
+
+/// The connection to Cloudflare's GraphQL API: HTTPS only, HTTP/1, its own
+/// pool, no proxy and no redirect (the legacy client follows none). It sends
+/// a POST to [`CLOUDFLARE_GRAPHQL_URL`] and nothing else.
+pub struct CloudflareWire {
+    client: Client<Connector, Full<Bytes>>,
+}
+
+impl Default for CloudflareWire {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CloudflareWire {
+    /// Opens no connection until the first request and needs no running
+    /// runtime to be built.
+    pub fn new() -> Self {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(CLOUDFLARE_CONNECT_TIMEOUT));
+        let https = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build(https);
+        Self { client }
+    }
+}
+
+/// Refuses, with fixed text that does not echo the URI, a request that is not
+/// a POST to exactly [`CLOUDFLARE_GRAPHQL_URL`].
+fn check_cloudflare_request(request: &Request<Vec<u8>>) -> Result<(), SourceError> {
+    // The text is compared, not the parsed `Uri`: that one ignores case.
+    let uri = request.uri().to_string();
+    if request.method() == Method::POST && uri == CLOUDFLARE_GRAPHQL_URL {
+        Ok(())
+    } else {
+        Err(fixed("the Cloudflare wire sends only its GraphQL POST"))
+    }
+}
+
+impl Wire for CloudflareWire {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<RawAnswer, SourceError> {
+        check_cloudflare_request(&request)?;
+        let (parts, body) = request.into_parts();
+        let request = Request::from_parts(parts, Full::new(Bytes::from(body)));
+        with_timeout_from(CLOUDFLARE, CLOUDFLARE_TOTAL_TIMEOUT, async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| cannot_reach(CLOUDFLARE))?;
+            let (parts, body) = response.into_parts();
+            let body = read_capped_from(CLOUDFLARE, body, CLOUDFLARE_MAX_BODY).await?;
             Ok(RawAnswer {
                 status: parts.status.as_u16(),
                 headers: parts.headers,

@@ -657,3 +657,81 @@ deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
   `/admin/v1`. Any other key in the table is an error.
 - A service with no `admin_url` is listed as `no_contract` and shown as "no
   contract yet".
+
+## The Cloudflare client (P4-01)
+
+The client reads Cloudflare's GraphQL Analytics API for the storage and traffic
+screens. It is not wired into the hub until P4-02. Every fixture it is tested
+with is hand-written from Cloudflare's pages: **no real answer has been seen**,
+and P4-02 should record one (trimmed, with placeholders) and correct the
+mapping where it guessed wrong.
+
+**The record.** `StorageRecord` (`crates/hub/src/storage.rs`) is one bucket over
+one period: provider (`R2`; B2 may follow), bucket, `bytes` (payload plus
+metadata size, the largest value in the period), `objects` (the largest count),
+`operations` (requests for each action type, as Cloudflare's `actionType` names
+them, not split into pricing classes), `egress` and `period` (unix
+milliseconds, half open). Egress holds `download_bytes`, the egress the screens
+mean, and `upload_bytes` beside it. Both are a lower bound, because Cloudflare
+leaves out transfers under 100 KiB. The record is not serialised yet; P4-02
+decides the stored form. `r2_records` maps the three R2 datasets
+(`r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`,
+`r2BandwidthUsageAdaptiveGroups`) into records. A row whose `bucketName` is the
+empty string is skipped: **this is a guess**, that such a row is an operation
+on the account itself, such as listing buckets. A row with no `bucketName`, or
+a bad name, is an error. Requests are summed over every `actionStatus`. An
+error text names the dataset and the field and never holds a value from the
+answer.
+
+**The wire.** One `POST` to `https://api.cloudflare.com/client/v4/graphql`,
+fixed in code (no config key, no override). `CloudflareWire` in `https.rs` is
+the only code that opens the socket: HTTPS only, compiled-in roots, HTTP/1, no
+proxy, no redirect, a 10 second connect timeout, a 30 second total timeout and
+a 2 MiB body cap. It refuses any request that is not a `POST` to exactly that
+URL before it builds anything, so the token cannot be sent anywhere else. The
+headers are `Authorization: Bearer <token>` (marked sensitive),
+`Content-Type`, `Accept` and `User-Agent: ninja-admin-hub/<version>`. There is
+no `X-Rate-Limit-Type`: the hub stays in Cloudflare's default per-user mode.
+
+**The token.** It is an analytics-read token (D7). The client cannot check what
+a token may do, so the owner must create it with Account Analytics read (and
+Zone Analytics read for P4-03) and nothing else, limited to his account and
+zones. It is held in memory in `AnalyticsToken`, which has no `Display`, no
+`Serialize` and a redacted `Debug`. It reaches one place, the `Authorization`
+header. It is never in a log line, an error, the body or the URL. An error
+message inside a GraphQL answer is never kept: the answer's `extensions.code`
+is read and nothing else.
+
+**What a query costs.** Cloudflare's default quota is 300 queries in five
+minutes for each user, and counts a request as its scopes multiplied by the
+dataset nodes they apply to. `query_cost` counts the same way, so
+`analytics_request.json` costs 3 (one account with two nodes, one zone with
+one). It reads only one form, and P4-02 and P4-03 must write their queries in
+it: a single `query` with the root field `viewer`, whose children are
+`accounts(filter: {accountTag: ...})` and `zones(filter: ...)` blocks. A
+`zones` filter is `{zoneTag: <one value>}`, or `{zoneTag_in: $name}` where
+`variables[name]` is an array of 1 to 10 strings. Each block holds the dataset
+nodes; their arguments and selections are skipped by depth and never read. The
+cost is the sum of each block's scopes times its nodes. The client refuses,
+with one fixed text and before anything is sent, a query longer than 16 KiB,
+more than one operation, a mutation or subscription, a fragment or `...`, a
+directive, an alias on `viewer`, a scope block or a dataset node, a scope block
+with no filter or no dataset node or nested in another, any child of `viewer`
+other than `accounts` and `zones`, an `accounts` filter that is not a single
+`accountTag`, a `zones` filter in any other form, and unbalanced brackets or an
+unterminated string.
+
+**The budget and the back-off.** These numbers are the client's own safety
+values and are not owner decisions; the collection interval in "Collection
+intervals" stays proposed. The client spends at most 100 queries in any 300
+seconds, a third of Cloudflare's 300, because the dashboard and other tools
+share the quota. A call that does not fit sends nothing and answers
+`RateLimited` with the time until it would. After a refusal (HTTP 429, or the
+GraphQL code `budget` that only the opt-in account-based mode gives) the client
+pauses for 300 seconds, then 600, 1200, 2400 and at most 3600, and sends
+nothing during a pause. A `retry-after` header of digits on a 429 can lengthen
+the pause, up to 3600; any other form is ignored. Only a clean HTTP 200 sets
+the count back. Every call sends at most one request and never retries. HTTP
+503 is `Unavailable` and starts no pause. All arithmetic saturates, the count
+of refusals stops at 8, and a pause never ends later than its own length after
+the clock's current reading.

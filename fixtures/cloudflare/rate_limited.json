@@ -1,0 +1,8 @@
+{
+  "data": null,
+  "errors": [
+    {
+      "message": "rate limiter budget depleted, try again after 5 minutes"
+    }
+  ]
+}

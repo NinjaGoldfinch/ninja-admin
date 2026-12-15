@@ -802,6 +802,10 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
 const FIXTURES_READ: &[&str] = &[
     "cloudflare/analytics.json",
     "cloudflare/analytics_request.json",
+    "cloudflare/budget.json",
+    "cloudflare/r2_answer.json",
+    "cloudflare/r2_request.json",
+    "cloudflare/rate_limited.json",
     "github/installation/repositories.json",
     "github/repos/NinjaGoldfinch/example-archived/commits/main/check-runs.json",
     "github/repos/NinjaGoldfinch/example-archived/pulls.json",

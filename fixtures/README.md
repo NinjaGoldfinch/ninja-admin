@@ -12,7 +12,7 @@ A file's path mirrors the request it answers.
 | `contract/` | a service's admin API | `manifest.json`, `status.json`, `metrics.json` and the other contract bodies |
 | `github/` | GitHub REST | `installation/repositories.json`; `repos/<owner>/<repo>/commits/<ref>/check-runs.json`, `.../commits/<ref>/status.json`, `.../pulls.json`, `.../releases/latest.json`, `.../deployments/<environment>.json`, `.../deployments/<id>/statuses.json`, `.../actions/jobs/<id>.json` |
 | `ingest/` | `ninja-ingest` | `hosts.json`; `hosts/<host>/stats.json`, `hosts/<host>/alerts.json` |
-| `cloudflare/` | GraphQL Analytics | `analytics_request.json` (the request) and `analytics.json` (the answer) |
+| `cloudflare/` | GraphQL Analytics | `analytics_request.json` (the request) and `analytics.json` (the answer); `r2_request.json` and `r2_answer.json` (the three R2 datasets); `rate_limited.json` (an HTTP 429 body) and `budget.json` (the `budget` code, in an HTTP 200 body) |
 
 A missing file answers as a 404 would, except `releases/latest.json` (no
 release) and a host's `alerts.json` (no events). Each list file holds one page.
@@ -32,8 +32,10 @@ was recorded from a real system.
   `src/sample.rs`, plus `received_at`, with every field present. The fake
   answers 404 (an unknown host) when `hosts/<host>/` does not exist, and 503
   (no samples yet) when the directory has no `stats.json`.
-- `cloudflare/` follows the GraphQL Analytics documentation. It uses the
-  placeholders `<ACCOUNT_ID>` and `<ZONE_ID>`.
+- `cloudflare/` follows the GraphQL Analytics documentation and the R2 metrics
+  page (`r2_request.json`, `r2_answer.json`), and the errors and rate limiting
+  pages (`rate_limited.json`, `budget.json`). No real answer has been seen. It
+  uses the placeholders `<ACCOUNT_ID>` and `<ZONE_ID>`.
 - `contract/` is written to `docs/CONTRACT.md`.
 
 ## Recording a real fixture

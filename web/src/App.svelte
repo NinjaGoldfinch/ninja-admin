@@ -1,5 +1,6 @@
 <script lang="ts">
 import { untrack } from "svelte";
+import Audit from "./lib/Audit.svelte";
 import {
 	checkSession,
 	type FetchLike,
@@ -75,6 +76,13 @@ async function signOutNow(): Promise<boolean> {
 	return true;
 }
 
+// A 401 from a screen's own request: close the stream and show sign-in.
+function signedOut() {
+	if (disposed) return;
+	drop();
+	phase = "signed_out";
+}
+
 $effect(() => {
 	disposed = false;
 	untrack(() => void start());
@@ -124,6 +132,8 @@ $effect(() => {
 			<Services {stream} />
 		{:else if section.id === "hosts"}
 			<Hosts {stream} />
+		{:else if section.id === "audit"}
+			<Audit {fetcher} onsignedout={signedOut} />
 		{:else}
 			<p class="mt-2 text-13 text-muted">Nothing here yet.</p>
 		{/if}

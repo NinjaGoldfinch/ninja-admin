@@ -397,7 +397,7 @@ is "connecting". The header has a "Sign out" button: on success the stream is
 closed and sign-in shows; on failure it shows a fixed text and checks the
 session again. There is no "sign out everywhere" button yet. A sign-in opens a
 new stream. A first-run registration is followed at once by a sign-in, because
-registering does not sign in. The setup code goes only in POST bodies.
+registering does not sign in. The setup code goes only in POST bodies. The Audit screen reads `GET /api/audit` over HTTP when it opens and on Refresh (it is not on the stream), lists the rows newest first with "Load older" for the next page, shows an `unfinished` row as a warning, and shows sign-in on a `401`.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed when a finish handler reads it, whether the

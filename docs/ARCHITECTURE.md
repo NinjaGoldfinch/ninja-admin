@@ -125,15 +125,15 @@ proposed:
   installation token is held in memory only, is never logged, stored or put in
   an error, and is made again after 50 minutes.
 
-## Collection intervals (proposed)
+## Collection intervals
 
 | Source | Interval |
 |---|---|
 | Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. The owner agreed all three on 2026-12-14. |
-| GitHub runs in progress | 5 seconds while a run the panel started is live |
-| GitHub releases, deployments, statuses, pull requests | 60 seconds (agreed by the owner on 2026-12-14) |
-| `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The 20 seconds for each host's calls is **proposed**, not agreed. |
-| Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request |
+| GitHub runs in progress | 5 seconds while a run the panel started is live. **Proposed**, not agreed. |
+| GitHub releases, deployments, statuses, pull requests | 60 seconds, agreed by the owner on 2026-12-14. |
+| `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The limit of 20 seconds for each host's calls (`HOST_DEADLINE` in `collectors/hosts.rs`) is the hub's current value and is still **proposed**, not agreed. |
+| Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request. **Proposed**, not agreed. |
 
 ## The hub's API for the UI
 
@@ -163,7 +163,9 @@ it and a gate step fails when they are out of date.
     `release/` are `repos`, and `deployments/` and `statuses/` are `deploys`.
     For `contract`, the keys that begin with `service/` are `services`. Any
     other `contract` key has no topic. For `ingest`, the keys that begin with
-    `host/` are `hosts`, and any other `ingest` key has no topic.
+    `host/` are `hosts`, and any other `ingest` key has no topic. For `board`,
+    the keys that begin with `deploys/` are `deploys`, and any other `board` key
+    has no topic.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -559,9 +561,13 @@ still compiles. The OpenAPI crate is not chosen.
   unknown host and a 503 "no samples received yet" is a host with no sample; any
   other 503 or 5xx is `Unavailable("HTTP n")`, and another 4xx is
   `Refused("HTTP n")`. The `error` text of an answer is only compared, never
-  kept. ninja-ingest listens on loopback by default: for the hub to read it, it
-  must listen on its tailnet address (`allow_non_loopback = true`) and the
-  Tailscale ACLs must let only the hub reach that port.
+  kept. ninja-ingest listens on loopback by default, and the hub can reach it
+  in one of two ways. Either ninja-ingest listens on its tailnet address
+  (`allow_non_loopback = true`), or, as the owner runs it, ninja-ingest keeps
+  its loopback bind and Tailscale Serve in its container forwards
+  `https://<ingest-name>.<tailnet>.ts.net` to `http://127.0.0.1:9091`. The
+  hub's `[ingest] url` is then that https name, with no port and no path.
+  Either way the Tailscale ACLs must let only the hub reach it.
 - **Probes.** `/healthz` answers `ok`. `/readyz` asks the database and reports
   `ready`, `version`, `commit` and the schema version, with 503 if the
   database does not answer.
@@ -576,15 +582,15 @@ still compiles. The OpenAPI crate is not chosen.
   the workspace version, builds a static musl binary, checks its `--version`
   and that it serves the UI, and packages `ninja-admin-hub-x86_64-linux.tar.gz`
   (one top-level directory with the binary and `version.json`) with
-  `SHA256SUMS`. A `v*` tag publishes both and deploys
-  nothing. The owner starts each prod deploy by hand by running `deploy.yml`
-  from `main`, and starting it is the approval.
-  `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`.
-  `/readyz` is the health URL because it reports the version, so the host waits
-  until the new release answers. The hub has one host and no staging (O2), so
-  no status is required and a healthy deploy sets `prod/deployed`. A pull
-  request that touches the release files, the toolchain pin, the Cargo files,
-  `crates/` or `web/` builds and checks the release but publishes nothing.
+  `SHA256SUMS`. A `v*` tag publishes both and deploys nothing. The owner starts
+  each prod deploy by hand by running `deploy.yml` from `main`, and starting it
+  is the approval. `deploy.yml` deploys through
+  `NinjaGoldfinch/ninja-actions/deploy@v1`. `/readyz` is the health URL because
+  it reports the version, so the host waits until the new release answers. The
+  hub has one host and no staging (O2), so no status is required and a healthy
+  deploy sets `prod/deployed`. A pull request that touches the release files,
+  the toolchain pin, the Cargo files, `crates/` or `web/` builds and checks the
+  release but publishes nothing.
 
   `docs/DEPLOY.md` is the owner's runbook for the host: `deploy/proxmox-setup.sh`
   makes the container and `deploy/install-hub.sh` sets up the hub's user, config

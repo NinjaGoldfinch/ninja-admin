@@ -301,5 +301,5 @@ fn flags_email_addresses_outside_example_domains() {
     assert!(!flagged(&join(&["someone", "@", "sub.example.org"])));
     assert!(!flagged(&join(&["someone", "@", "example.net"])));
     assert!(!flagged("@types/node"));
-    assert!(!flagged("ninja-agent 0.4.0"));
+    assert!(!flagged("ninja-monitor/0.4.0"));
 }

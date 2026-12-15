@@ -266,7 +266,7 @@ async fn a_silent_host_is_stored_with_when_it_was_last_heard() {
     assert_eq!(v.status, Presence::Silent);
     assert_eq!(v.last_seen_ms, Some(1_765_690_000_000));
     assert_eq!(v.silent_since_ms, Some(1_765_690_300_000));
-    assert_eq!(v.agent.as_deref(), Some("ninja-agent 0.4.0"));
+    assert_eq!(v.agent.as_deref(), Some("ninja-monitor/0.4.0"));
     let body = db
         .snapshot(SOURCE, "host/ngf-staging-syd1")
         .unwrap()

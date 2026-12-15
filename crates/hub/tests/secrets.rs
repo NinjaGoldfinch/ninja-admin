@@ -600,7 +600,6 @@ async fn startup_with_an_admin_url_and_no_token_is_an_error_not_a_panic() {
 #[tokio::test]
 async fn startup_with_no_service_runs_no_poller_and_clears_old_rows() {
     install_log();
-    install_log();
     let dir = common::test_dir("secrets_startup_no_services");
     let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
     {

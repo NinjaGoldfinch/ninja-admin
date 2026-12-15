@@ -364,3 +364,115 @@ fn the_change_watch_moves_on_a_new_body_and_a_prune_only() {
     assert_eq!(db.prune_snapshots("github", &[]).unwrap(), 1);
     assert!(moved(&mut rx));
 }
+
+// ---- P2-01: migration 4, the audit table ----
+
+fn sha256_hex_of(text: &str) -> String {
+    common::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
+}
+
+#[test]
+fn entries_one_to_three_are_unchanged_and_migration_four_is_the_audit_table() {
+    // The digests of entries 1 to 3 as they shipped.
+    let shipped = [
+        "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
+        "02447895c85970b121c59536bac9c920ee8c6b944cf97a8e723dc17877b717bf",
+        "eb24f77d7f25fd91a813d44f7b4877ca92917ec455949c6652f1c07a05d3827c",
+    ];
+    assert_eq!(MIGRATIONS.len(), 4);
+    let have: Vec<String> = MIGRATIONS[..3].iter().map(|m| sha256_hex_of(m)).collect();
+    assert_eq!(have, shipped);
+    assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
+}
+
+#[test]
+fn migration_four_applies_on_a_version_three_file() {
+    let dir = common::test_dir("db_audit_migrate");
+    let path = dir.join("hub.sqlite3");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrate_with(&mut c, &MIGRATIONS[..3]).unwrap();
+        assert_eq!(version(&c), 3);
+        c.execute(
+            "INSERT INTO passkeys (credential_id, public_key, sign_count, created_at_ms) \
+             VALUES (x'01', zeroblob(65), 0, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.passkey_count().unwrap(), 1);
+    let c = Connection::open(&path).unwrap();
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn the_audit_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_audit_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let insert = |outcome: &str, reason: Option<&str>, status: Option<i64>, summary: &str| {
+        c.execute(
+            "INSERT INTO audit (at_ms, who, route, action, outcome, reason, status, summary) \
+             VALUES (1, NULL, '/x', 'x', ?1, ?2, ?3, ?4)",
+            rusqlite::params![outcome, reason, status, summary],
+        )
+    };
+    assert!(insert("allowed", None, Some(200), "{}").is_ok());
+    assert!(insert("unfinished", None, None, "{}").is_ok());
+    assert!(insert("refused", Some("csrf"), Some(403), "{}").is_ok());
+    // A refusal needs a reason, and only a refusal has one.
+    assert!(insert("refused", None, Some(403), "{}").is_err());
+    assert!(insert("allowed", Some("csrf"), Some(200), "{}").is_err());
+    // The reason is a lower-case word.
+    assert!(insert("refused", Some("Bad Reason"), Some(403), "{}").is_err());
+    assert!(insert("refused", Some("a1"), Some(403), "{}").is_err());
+    assert!(insert("refused", Some(&"a".repeat(33)), Some(403), "{}").is_err());
+    assert!(insert("nope", None, None, "{}").is_err());
+    assert!(insert("allowed", None, Some(99), "{}").is_err());
+    assert!(insert("allowed", None, Some(600), "{}").is_err());
+    assert!(insert("allowed", None, None, &"x".repeat(513)).is_err());
+    assert!(
+        c.execute(
+            "INSERT INTO audit (at_ms, route, action, outcome, summary) \
+             VALUES (1, '', 'x', 'allowed', '{}')",
+            [],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn forgetting_passkeys_keeps_the_audit_rows() {
+    let dir = common::test_dir("db_audit_forget");
+    let path = dir.join("hub.sqlite3");
+    let db = Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    c.execute(
+        "INSERT INTO passkeys (credential_id, public_key, sign_count, created_at_ms) \
+         VALUES (x'01', zeroblob(65), 0, 1)",
+        [],
+    )
+    .unwrap();
+    let id: i64 = c
+        .query_row("SELECT id FROM passkeys", [], |r| r.get(0))
+        .unwrap();
+    c.execute(
+        "INSERT INTO audit (at_ms, who, route, action, outcome, summary) \
+         VALUES (1, ?1, '/x', 'x', 'allowed', '{}')",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(db.forget_passkeys().unwrap(), (1, 0));
+    let n: i64 = c
+        .query_row("SELECT count(*) FROM audit WHERE who = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 1);
+}

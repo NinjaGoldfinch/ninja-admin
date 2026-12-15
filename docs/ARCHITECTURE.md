@@ -98,12 +98,18 @@ longer listed or named are removed.
 Migration 3 (P1-07) adds `passkeys` (credential id, the 65-byte public key, the
 signature counter and two times) and `sessions` (the SHA-256 of the session id
 as the key, the passkey, and the created, last-seen and step-up times). The
-user handle is in `meta` under `auth.user_handle`. The other tables are still
-proposed:
+user handle is in `meta` under `auth.user_handle`. Migration 4 (P2-01) adds
+`audit` (see "Audit" under Security): `id` (autoincrement, so never reused),
+`at_ms`, `who`, `route`, `action`, `outcome`, `reason`, `status` and `summary`,
+with checks on the outcome, the reason and the sizes, and an index on `(action,
+outcome, who IS NULL, id)` for the retention rule. `who` is the passkey's row id
+and has no foreign key, so rows outlive `--forget-passkeys`. Migrations only go
+forward: once a version with a new migration has run, an older binary refuses to
+start, so going back past it needs a copy of the database made before the deploy.
+The other tables are still proposed:
 
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
   for a limited time.
-- `audit`: one row for every action, refused or allowed.
 - `notifications`: an outbox for Discord lines, with a unique event key so that
   a retry never sends twice.
 
@@ -186,8 +192,14 @@ it and a gate step fails when they are out of date.
     session is revoked or has expired, and the reconnect gets `401`. An open
     stream does not slide its session.
 - Read routes: `/api/repos`, `/api/services`, `/api/services/{name}`,
-  `/api/deploys`, `/api/hosts`, `/api/audit`.
-- Write routes arrive in P2 and P3 and each writes an audit row.
+  `/api/deploys`, `/api/hosts`, `/api/audit` (P2-01: newest first, `limit` 1 to
+  200 with a default of 50, `before` an id to page, `next_before` in the answer;
+  see "Audit" under Security). A read route changes nothing.
+- Write routes (P2-01 on): each is declared with an action name where its route
+  is built (`audit::Routes::write`), and each request on it gets one audit row,
+  allowed or refused. Today they are the `/auth` ceremony routes, the two step-up
+  routes, `/api/sign-out` and `/api/sign-out-everywhere`. P2-03's deploy routes
+  declare an action the same way.
 
 ## Security
 
@@ -201,14 +213,62 @@ it and a gate step fails when they are out of date.
   2026-12-15. See "Sign-in (P1-07)" below.)
 - **Step-up.** Deploying to production, any `step_up` action and any change to
   the hub's own settings ask for a passkey check made in the last ten minutes.
-  (D6, Agreed on 2026-12-15. The helper exists since P1-07; the routes come in P2.)
+  (D6, Agreed on 2026-12-15.) A signed-in session renews it with
+  `POST /auth/step-up/start` and `/finish`, which run a passkey assertion exactly
+  as sign-in does and then set `step_up_at_ms` on that session only: no new
+  session, no cookie. A write route is declared with a step-up rule: `No`,
+  `Required` (a stale or missing session is refused) or `WhenSignedIn` (a stale
+  session is refused, a request with no session goes on; the two registration
+  routes use it, because first-run registration has no session). A refused
+  request gets `403`, `Content-Type: application/json`, `Cache-Control:
+  no-store` and the body `{"error":"step_up_required"}`. That is the one refusal
+  with a body, so the UI can tell it from a `401` and from a plain `403`. A
+  handler that needs step-up for some requests only (a production deploy) refuses
+  from inside with the same function, `auth::step_up_required()`.
+  Sign-out-everywhere has no step-up on purpose: it only takes access away.
 - **Service tokens.** One per service, hashed where the service stores it,
   rotated by hand.
 - **Secrets.** Read from a root-owned environment file into memory. Never in the
   repository, the config file, a log line or the audit log, not even partly.
   Examples use obvious placeholders such as `<ACCOUNT_ID>`.
 - **Audit.** Every write route records who, what, the request, and whether it
-  was refused.
+  was refused (P2-01, table `audit`, migration 4). One row for each request on a
+  declared write route, whatever happens, refusals by the guard (`421`, `401`,
+  `403`, `429`) included. A row has: `id` (never reused), `at_ms`, `who` (the
+  internal row id of the passkey behind the session, or of the passkey that just
+  signed in, or none), `route` and `action` (both fixed by the route's
+  declaration), `outcome`, `reason`, `status` and `summary`.
+  - **Outcome.** `allowed`, `refused`, or `unfinished`, which means the hub
+    reserved the row and may have acted: the hub stopped, or the database failed,
+    before the row could be finished. It is never rewritten later, and `GET
+    /api/audit` returns it as it is.
+  - **Reason.** Set for a refusal only, from a fixed list: `wrong_host`,
+    `no_session`, `csrf`, `rate_limited`, `locked_out`, `step_up_required`,
+    `not_allowed`, `check_failed`, `bad_request`, `method_not_allowed`,
+    `unavailable`, `other`.
+  - **Summary.** A JSON object of at most 512 bytes built only from fixed keys
+    and values that are static text, integers or booleans (the type has no way to
+    take text made at run time). It holds the name of the check that failed
+    (`{"check":"setup code"}`), `{"authority":"first_run"|"session"}` for
+    registration, `{"passkey":<row id>}` for sign-in and step-up, and
+    `{"sessions":<n>}` for sign-out-everywhere. Never a body, a header, a cookie,
+    a challenge, a setup code, a credential id, a public key, a session id or a
+    digest, and never the request path or query.
+  - **Retention.** A row's kind is its action, its outcome and whether `who` is
+    empty. Each kind keeps its newest 2,000 rows (`AUDIT_KEEP_PER_KIND`), pruned
+    in the same transaction that inserts a row or sets its outcome. A row is
+    therefore pushed out only by 2,000 newer rows of the same action, outcome and
+    signed-in state, so a flood of requests with no session cannot remove
+    signed-in history, and the table stays small.
+  - **Fail closed.** The guard reserves the row (as `unfinished`) before the
+    handler runs. If it cannot, the answer is an empty `503` and the handler does
+    not run. After the handler it sets the outcome; if it cannot, the answer is a
+    new empty `503` that carries nothing from the handler's answer (no cookie, no
+    body) and one fixed error line is logged. A refusal by the guard needs its row
+    too, or the answer is `503`.
+  - **Read-only.** `GET /api/audit` needs a session and no step-up. No route
+    edits or deletes a row. Rows keep their `who` after `--forget-passkeys`
+    (there is no foreign key), and passkey ids start again after it.
 - **ninja-ingest.** Its read routes take no token (only `POST /v1/ingest`
   does). The hub sends it no credential, so who may read ingest rests on the
   tailnet and on where ingest listens. The owner agreed on 2026-12-14 that the
@@ -227,21 +287,34 @@ tailnet comes after P1-08.
 an IP address, or `localhost`. `origin` is exactly `https://` and `rp_id`, with
 an optional port that is not 443, or `http://localhost` with an optional port
 that is not 80 when `rp_id` is `localhost`. `hosts` lists the `Host` values to
-answer on and defaults to the origin's host and port. Without `[auth]` the hub
+answer on (lower-case DNS names, and IPv4 literals too, each with an optional
+port) and defaults to the origin's host and port. Without `[auth]` the hub
 starts and warns, every `/api` request is `401` and every `/auth` request is
 `404`.
 
 **The guard.** One layer over the whole main router acts on `/api`, `/api/…` and
 `/auth/…`, and on nothing else (`/healthz`, `/readyz` and the UI are open, so
-the deploy's health check works on a loopback `Host`). The order is: `Host`
-(`421`), then the session (`401`), then CSRF (`403`). The `Host` header must be
+the deploy's health check works on a loopback `Host`). The order on `/api` is:
+`Host` (`421`), the session (`401`), CSRF (`403`), then a method that is neither
+`GET` nor `HEAD` on a path that is not a declared write route gets an empty
+`405` and no handler runs (so no write handler can be reached without an audit
+row), then the step-up rule, the reservation of the audit row, the handler and the
+finish of the row. On `/auth` it is: `Host` (`421`), CSRF (`403`), a path no route
+declared (`404`), the same `405` rule, the rate limit (`429`), the session lookup,
+the step-up rule, the reservation, the handler and the finish. A request is a
+write when its method is not `GET` or `HEAD` and its exact path is a declared
+write route; only such requests get audit rows (see "Audit" under Security),
+and a refusal by the guard on one records its row with its reason. A request on
+any other path records nothing. Without `[auth]` there are no write routes: the
+guard answers as before and nothing is recorded. The `Host` header must be
 one header, equal to one of `hosts` ignoring ASCII case, and the request target
 must not be in absolute form; this stops a rebound DNS name reading `/api`. CSRF:
 on every request a `Sec-Fetch-Site` header, when present, must be `same-origin`
 (or `none` on `GET` and `HEAD`), because another machine of the tailnet is the
 same site and `SameSite=Strict` alone does not stop it; every method but `GET`
 and `HEAD` needs an `Origin` equal to `origin` and `Content-Type:
-application/json`. No CORS header is ever sent. A refusal has an empty body.
+application/json`. No CORS header is ever sent. A refusal has an empty body,
+except the step-up refusal (`403 {"error":"step_up_required"}`, see Step-up).
 Every `/auth` answer and every `/api` answer but the stream has `Cache-Control:
 no-store`. The admin listener (`/admin/v1`) has no sessions and none of these
 routes.
@@ -257,13 +330,16 @@ less than 30 days have passed since it was last used and less than 90 days since
 it was made. `last_seen` is written at most once a minute, and the database alone
 decides the idle limit (the cookie is not re-sent). At most 32 sessions are
 kept; the oldest goes. A clock that goes back does not end a session, and a
-step-up in the future is not fresh. A sweep every 60 seconds deletes expired
+step-up in the future is not fresh (a new step-up sets the time to now even
+then). A sweep every 60 seconds deletes expired
 rows. Revoking, signing out and the sweep wake each open stream, which re-checks
 its session and ends if it is gone; the browser then reconnects and gets `401`.
 A sign-in that sends a session cookie ends that session (no fixation). A new
 sign-in is also the step-up: `step_up_at_ms` is set to now, and
 `auth::require_step_up(&Session, now_ms)` refuses with `403` when it is ten
-minutes old or more. No destructive route exists yet; P2 routes will call it.
+minutes old or more. A step-up from a session (`/auth/step-up/*`, below) sets
+the time to now on that session only; it does not change `created_at_ms`, so the
+90-day cap does not move.
 
 **Routes** (bytes are base64url with no padding; every body is JSON; every POST
 needs `Origin`, `Content-Type: application/json` and the right `Host`; bodies
@@ -273,16 +349,21 @@ are at most 32 KiB):
 | --- | --- | --- |
 | `GET /auth/state` | none | `200 {"first_run": bool, "setup_code_set": bool}`. `first_run` is true while no passkey exists. Read from the database each time. |
 | `POST /auth/register/start` | `{"setup_code"?: string}` | `200` `PublicKeyCredentialCreationOptions` as JSON: `rp {id, name}`, `user {id, name, displayName}`, `challenge`, `pubKeyCredParams [{type:"public-key", alg:-7}]`, `authenticatorSelection {residentKey:"required", requireResidentKey:true, userVerification:"required"}`, `attestation:"none"`, `excludeCredentials [{type, id}]`, `timeout`. `403` when registration is not allowed. |
-| `POST /auth/register/finish` | `{"setup_code"?: string, "id", "rawId", "type":"public-key", "response": {"clientDataJSON", "attestationObject"}}` | `200 {"ok": true}` and no session; the owner then signs in. `403` for any failure. |
+| `POST /auth/register/finish` | `{"setup_code"?: string, "response": {"clientDataJSON", "attestationObject"}}`. The hub ignores `id`, `rawId` and `type` (the credential id comes from the attestation). | `200 {"ok": true}` and no session; the owner then signs in. `403` for any failure. |
 | `POST /auth/login/start` | `{}` or empty | `200 {"challenge", "rpId", "userVerification":"required", "allowCredentials":[], "timeout"}` (discoverable credentials, so no id is published). |
-| `POST /auth/login/finish` | `{"id", "rawId", "type", "response": {"clientDataJSON", "authenticatorData", "signature", "userHandle"?}}` | `200 {"ok": true}` with `Set-Cookie`. `403` for any failure. |
+| `POST /auth/login/finish` | `{"rawId", "response": {"clientDataJSON", "authenticatorData", "signature"}}`. The hub ignores `id`, `type` and `userHandle`. | `200 {"ok": true}` with `Set-Cookie`. `403` for any failure. |
+| `POST /auth/step-up/start` | `{}` or empty, with a session | `200`, the options of `login/start`; the challenge is bound to this session. `401` with no session. |
+| `POST /auth/step-up/finish` | as `login/finish`, with the same session | `200 {"ok": true}`, no `Set-Cookie`; sets `step_up_at_ms` on this session. `403` for any failure, `401` when the session is gone. |
+| `GET /api/audit` | `?limit=1..200` (default 50), `?before=<id>` | `200 {"items": [{id, at_ms, who, route, action, outcome, reason, status, summary}], "next_before": id or null}`, newest first. `before` is 1 to 19 digits; anything else, an unknown or repeated key, or a `limit` outside 1 to 200 is an empty `400`. |
 | `GET /api/session` | none | `200 {"signed_in": true}`; `401` when there is no valid session. The UI calls it after a stream error, because `EventSource` cannot see the status. |
 | `POST /api/sign-out` | `{}` | `200`, deletes this session, clears the cookie. |
 | `POST /api/sign-out-everywhere` | `{}` | `200`, deletes every session, clears the cookie. |
 
+Every request on a write route above (all but the `GET`s) records one audit row.
 Any route can also answer `421` (wrong `Host`), `403` (CSRF), `429` with
-`Retry-After` (rate limit) or `503` (the database or the random source failed;
-never a weaker id). The UI treats `401` on `/api/*` as "signed out".
+`Retry-After` (rate limit) or `503` (the database or the random source failed, or
+the audit row could not be written; never a weaker id). A write route can answer
+`403 {"error":"step_up_required"}`. The UI treats `401` on `/api/*` as "signed out".
 
 **Registration.** Algorithm: ES256 only (COSE -7). A later small task adds
 EdDSA or RS256 if a device of the owner's needs it. It is open (1) while no
@@ -310,12 +391,14 @@ sign-in, because registering does not sign in. The setup code goes only in POST
 bodies.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
-memory only, used once (removed whether the check passes or fails), valid for 5
-minutes, at most 16 at a time (a new one drops the oldest). `clientDataJSON` is
+memory only, used once (removed when a finish handler reads it, whether the
+check passes or fails; a refusal by the guard before the handler leaves it),
+valid for 5 minutes, at most 16 at a time (a new one drops the oldest). `clientDataJSON` is
 at most 4 KiB, is verified as received and never re-serialised: `type` is
 `webauthn.create` or `webauthn.get`, the challenge is compared over every byte,
 `origin` equals `origin`, `crossOrigin` is absent or false, and `topOrigin` is
-refused; unknown fields are ignored. `authenticatorData`: `rpIdHash` equals
+refused; unknown fields are ignored, but an object with a repeated key, at any
+depth, is refused. `authenticatorData`: `rpIdHash` equals
 `SHA-256(rp_id)`; UP and UV are required; BE, BS and the reserved bits are
 ignored; a registration needs AT and a sign-in refuses it; ED is allowed, and
 then exactly one well-formed CBOR map must follow and reach the end, otherwise
@@ -340,7 +423,24 @@ an address or a header (behind a proxy every request has one peer): 30 `/auth`
 POSTs per 10 minutes, and after 5 failed finishes or setup codes, finishes and
 setup codes are refused for 15 minutes. A refusal is `429` with `Retry-After`.
 Any device that can reach the hub can therefore hold sign-in closed for 15
-minutes; on a tailnet of the owner's devices that is acceptable.
+minutes; on a tailnet of the owner's devices that is acceptable. Step-up POSTs
+count in the same budget and the lockout applies to `step-up/finish`, so any
+device that can reach the hub can hold step-up closed in the same way. The owner
+can still deploy by hand with `deploy.yml`.
+
+**Step-up.** `step-up/start` needs a valid session (else `401`) and issues a
+challenge of its own kind, bound to the digest of that session. `step-up/finish`
+runs the same code as `login/finish` (body, challenge, credential, signature, user
+presence and verification, the counter rule, the lockout count), refuses a login
+or registration challenge, and requires the request's session to be the session
+that started it, compared over every byte. A step-up challenge is in turn refused
+by `login/finish` and `register/finish`. Any registered passkey may step up (there
+is one owner, and each passkey was added with the setup code or a fresh step-up);
+the row's `who` is the session's passkey and its summary names the passkey that
+stepped up. One transaction stores the counter and last-used time and sets
+`step_up_at_ms` to now on that one session; it must change exactly one row, or the
+whole transaction is rolled back and the answer is an empty `401` (the session
+ended meanwhile).
 
 **Logging.** A fixed event name and an enum reason only. Never logged, returned
 or put in `Debug` output: a credential id, public key, challenge,
@@ -496,7 +596,8 @@ still compiles. The OpenAPI crate is not chosen.
   line but never prints the file's text. Examples: `config/hub.example.toml`
   and `config/hub.dev.toml`.
 - **Sign-in.** An optional `[auth]` table: `rp_id`, `origin` and `hosts` (see
-  "Sign-in (P1-07)"). The environment variable `NINJA_ADMIN_HUB_SETUP_CODE_SHA256`
+  "Sign-in (P1-07)"). With `[auth]` set the hub also keeps the audit log and serves
+  `GET /api/audit` (P2-01). The environment variable `NINJA_ADMIN_HUB_SETUP_CODE_SHA256`
   holds the SHA-256 of the first-run setup code. `--check` says `sign-in
   configured` or `not configured`, and `setup code set` or `unset`, and never a
   value. `--forget-passkeys` recovers a lost passkey.

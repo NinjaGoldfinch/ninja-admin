@@ -34,7 +34,9 @@ impl Limiter {
         }
         if self.posts.len() >= MAX_POSTS {
             let oldest = self.posts.front().copied().unwrap_or(now);
-            return Err(secs_up((oldest + POST_WINDOW_MS).saturating_sub(now)));
+            return Err(secs_up(
+                oldest.saturating_add(POST_WINDOW_MS).saturating_sub(now),
+            ));
         }
         self.posts.push_back(now);
         Ok(())
@@ -79,6 +81,16 @@ mod tests {
         }
         assert_eq!(l.allow_post(1000), Err(600));
         assert!(l.allow_post(1000 + POST_WINDOW_MS).is_ok());
+    }
+
+    #[test]
+    fn a_clock_near_the_top_of_the_range_does_not_overflow() {
+        let mut l = Limiter::default();
+        let now = u64::MAX - 5;
+        for _ in 0..MAX_POSTS {
+            assert!(l.allow_post(now).is_ok());
+        }
+        assert!(l.allow_post(now).is_err());
     }
 
     #[test]

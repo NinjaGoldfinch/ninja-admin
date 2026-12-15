@@ -1,6 +1,7 @@
 //! The hub: config, secrets, one SQLite file and two routers.
 
 pub mod admin;
+pub mod audit;
 pub mod auth;
 pub mod base64;
 pub mod board;
@@ -213,6 +214,7 @@ pub fn startup_with(
         }
     };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
+    let clock_for_audit = clock.clone();
     let auth = match &config.auth {
         Some(cfg) => {
             let a = Arc::new(auth::Auth::new(
@@ -230,15 +232,19 @@ pub fn startup_with(
             None
         }
     };
+    let audit = Arc::new(audit::Audit::new(db.clone(), clock_for_audit));
     let mut public = routes::public_router(db.clone())
         .merge(stream::router(feed.clone()))
         .merge(board::router(db.clone()));
+    let mut writes = audit::Writes::new();
     if let Some(a) = &auth {
-        public = public.merge(auth::router(a.clone()));
+        let (routes, declared) = auth::router(a.clone());
+        public = public.merge(routes).merge(audit::router(audit.clone()));
+        writes.merge(declared);
     }
     // The last layer, over everything merged, so no later route escapes it.
     let public = public.layer(axum::middleware::from_fn_with_state(
-        auth.clone(),
+        auth::Guard::new(auth.clone(), audit, writes),
         auth::guard,
     ));
     Ok(Hub {

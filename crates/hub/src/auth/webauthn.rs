@@ -103,13 +103,78 @@ impl std::fmt::Debug for ClientData {
     }
 }
 
-/// Parses `clientDataJSON` as received. Unknown fields are ignored.
+/// A JSON value that refuses an object with a repeated key, at any depth.
+/// serde_json keeps the last of two equal keys, so a plain parse would let two
+/// readers see two different values.
+struct Unique(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Unique;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E: Error>(self, v: bool) -> Result<Unique, E> {
+                Ok(Unique(Value::Bool(v)))
+            }
+            fn visit_i64<E: Error>(self, v: i64) -> Result<Unique, E> {
+                Ok(Unique(Value::from(v)))
+            }
+            fn visit_u64<E: Error>(self, v: u64) -> Result<Unique, E> {
+                Ok(Unique(Value::from(v)))
+            }
+            fn visit_f64<E: Error>(self, v: f64) -> Result<Unique, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| Unique(Value::Number(n)))
+                    .ok_or_else(|| E::custom("number"))
+            }
+            fn visit_str<E: Error>(self, v: &str) -> Result<Unique, E> {
+                Ok(Unique(Value::String(v.to_string())))
+            }
+            fn visit_string<E: Error>(self, v: String) -> Result<Unique, E> {
+                Ok(Unique(Value::String(v)))
+            }
+            fn visit_unit<E: Error>(self) -> Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Unique(v)) = seq.next_element()? {
+                    items.push(v);
+                }
+                Ok(Unique(Value::Array(items)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Unique, A::Error> {
+                let mut map = serde_json::Map::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(A::Error::custom("repeated key"));
+                    }
+                    let Unique(v) = access.next_value()?;
+                    map.insert(key, v);
+                }
+                Ok(Unique(Value::Object(map)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Parses `clientDataJSON` as received. Unknown fields are ignored. An object
+/// with a repeated key, at any depth, is refused.
 pub fn parse_client_data(raw: &[u8]) -> Result<ClientData, Refusal> {
     if raw.len() > MAX_CLIENT_DATA {
         return Err(Refusal::ClientDataSize);
     }
-    let map: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(raw).map_err(|_| Refusal::ClientDataJson)?;
+    let Unique(value) = serde_json::from_slice(raw).map_err(|_| Refusal::ClientDataJson)?;
+    let serde_json::Value::Object(map) = value else {
+        return Err(Refusal::ClientDataJson);
+    };
     let text = |key: &str| {
         map.get(key)
             .and_then(|v| v.as_str())
@@ -315,4 +380,45 @@ pub fn verify_assertion(
         .verify(&signed, signature)
         .map_err(|_| Refusal::Signature)?;
     Ok(ad.sign_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://x.test"}"#;
+
+    #[test]
+    fn a_plain_object_parses_and_unknown_fields_are_ignored() {
+        let text = r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://x.test","extra":{"a":[1,2.5,null,true]}}"#;
+        assert!(parse_client_data(GOOD.as_bytes()).is_ok());
+        assert!(parse_client_data(text.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_repeated_key_is_refused_at_the_top_and_nested() {
+        let top = r#"{"type":"webauthn.get","type":"webauthn.create","challenge":"AAAA","origin":"https://x.test"}"#;
+        let nested = r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://x.test","extra":{"a":1,"a":2}}"#;
+        let in_array = r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://x.test","extra":[{"a":1,"a":1}]}"#;
+        // The escaped spelling of the same key is the same key.
+        let escaped =
+            r#"{"type":"webauthn.get","type":"x","challenge":"AAAA","origin":"https://x.test"}"#;
+        for text in [top, nested, in_array, escaped] {
+            assert_eq!(
+                parse_client_data(text.as_bytes()),
+                Err(Refusal::ClientDataJson),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn something_that_is_not_an_object_is_refused() {
+        for text in ["[]", "1", "\"x\"", "null", ""] {
+            assert_eq!(
+                parse_client_data(text.as_bytes()),
+                Err(Refusal::ClientDataJson)
+            );
+        }
+    }
 }

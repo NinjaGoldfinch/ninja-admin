@@ -21,7 +21,6 @@ use futures_core::Stream;
 use hub::collectors::github::{GitHubCollector, ServiceRepo};
 use hub::config::Config;
 use hub::db::Db;
-use hub::secrets::Secrets;
 use hub::sources::fake::FakeGitHub;
 use hub::stream::{
     self, Clock, HEARTBEAT_MS, Intervals, Limits, MAX_CLIENTS, Pump, REPLAY_LIMIT, is_stale, topic,
@@ -156,7 +155,21 @@ impl Client {
 }
 
 async fn request(router: &Router, last_id: Option<HeaderValue>) -> axum::response::Response {
-    let mut req = Request::builder().uri("/api/stream");
+    request_with(router, last_id, None).await
+}
+
+/// With the right Host and, when given, the session cookie.
+async fn request_with(
+    router: &Router,
+    last_id: Option<HeaderValue>,
+    cookie: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder()
+        .uri("/api/stream")
+        .header("host", common::HOST);
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
     if let Some(v) = last_id {
         req = req.header("last-event-id", v);
     }
@@ -727,12 +740,21 @@ async fn a_body_that_is_not_json_is_skipped_and_logged_without_its_text() {
 #[tokio::test]
 async fn the_hub_streams_what_its_own_database_gets_and_stops_on_close() {
     let dir = common::test_dir("stream_hub");
-    let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
-    let secrets = Secrets::from_lookup(|_| None).unwrap();
+    let text = common::config_text(&dir.join("hub.sqlite3")) + &common::auth_config_text();
+    let config = Config::parse(&text, "t").unwrap();
+    let secrets = common::secrets_with_setup_code();
     let mut hub = hub::startup(&config, &secrets).unwrap();
     let (_stop, rx) = tokio::sync::watch::channel(false);
     hub.start_background(rx);
-    let mut c = connect(&hub.public).await;
+    // The stream is refused without a session.
+    let res = request(&hub.public, None).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let cookie = common::sign_in(&hub).await;
+    let res = request_with(&hub.public, None, Some(&cookie)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut c = Client {
+        body: res.into_body().into_data_stream(),
+    };
     assert_eq!(c.next().await.name(), "snapshot");
     hub.db
         .put_snapshot("github", "repos", "[1]", i64::try_from(T0).unwrap())

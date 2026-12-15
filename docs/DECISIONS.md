@@ -49,7 +49,7 @@ Status: Agreed.
 
 The owner signs in to the hub with a passkey. Sessions are server-side with a 30-day sliding expiry. Destructive actions ask for a fresh passkey check.
 
-Status: Proposed.
+Status: Agreed (by the owner on 2026-12-15).
 
 ### D7
 

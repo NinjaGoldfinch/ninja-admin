@@ -285,13 +285,16 @@ Checked by: the gate.
 Read: `docs/ARCHITECTURE.md` (Security). After: P1-02, D6 agreed. Checked by:
 the gate, then the owner with a real passkey.
 
-- [ ] Every `/api` route and the stream refuse a request with no valid session.
-- [ ] Passkey registration is open only while no passkey exists, or from a
+- [x] Every `/api` route and the stream refuse a request with no valid session.
+- [x] Passkey registration is open only while no passkey exists, or from a
       signed-in session.
-- [ ] Sessions are server-side, slide for 30 days, have an absolute cap and can
+- [x] Sessions are server-side, slide for 30 days, have an absolute cap and can
       be revoked.
-- [ ] The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`.
+- [x] The cookie is `HttpOnly`, `Secure` and `SameSite=Strict`.
 - [ ] When a session ends the stream answers `401` and the UI goes to sign-in.
+      (The hub's half is done and tested in P1-07: the stream ends and the
+      reconnect gets `401`. The UI's half is the follow-up task, written from
+      "Sign-in (P1-07)" in `docs/ARCHITECTURE.md`.)
 
 ## P1-08 First deploy of the hub
 

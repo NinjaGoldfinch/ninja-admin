@@ -7,11 +7,13 @@ use hub::config::Config;
 use hub::secrets::Secrets;
 
 const DEFAULT_CONFIG: &str = "/etc/ninja-admin/hub.toml";
-const USAGE: &str = "usage: ninja-admin-hub [--config <path>] [--check] [--version] [--help]";
+const USAGE: &str =
+    "usage: ninja-admin-hub [--config <path>] [--check] [--forget-passkeys] [--version] [--help]";
 
 struct Args {
     config: PathBuf,
     check: bool,
+    forget_passkeys: bool,
 }
 
 enum Parsed {
@@ -23,12 +25,14 @@ enum Parsed {
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
     let mut config = PathBuf::from(DEFAULT_CONFIG);
     let mut check = false;
+    let mut forget_passkeys = false;
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--version" | "-V" => return Ok(Parsed::Version),
             "--help" | "-h" => return Ok(Parsed::Help),
             "--check" => check = true,
+            "--forget-passkeys" => forget_passkeys = true,
             "--config" => {
                 config = PathBuf::from(args.next().ok_or("--config needs a path")?);
             }
@@ -38,7 +42,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
             },
         }
     }
-    Ok(Parsed::Run(Args { config, check }))
+    Ok(Parsed::Run(Args {
+        config,
+        check,
+        forget_passkeys,
+    }))
 }
 
 /// The refusal for an argument that is not known. Only a flag's name is
@@ -87,6 +95,9 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
+    if args.forget_passkeys {
+        return forget_passkeys(&config);
+    }
     let mut secrets = match Secrets::from_env() {
         Ok(s) => s,
         Err(e) => return fail(&e.to_string()),
@@ -110,8 +121,18 @@ fn main() -> ExitCode {
             .iter()
             .filter(|s| s.admin_url.is_some())
             .count();
+        let sign_in = if config.auth.is_some() {
+            "configured"
+        } else {
+            "not configured"
+        };
+        let setup = if secrets.setup_code_set() {
+            "set"
+        } else {
+            "unset"
+        };
         println!(
-            "config ok; admin read token {token}; GitHub App {app}; {} services, {with_contract} with a contract",
+            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract",
             config.services.len()
         );
         return ExitCode::SUCCESS;
@@ -126,6 +147,22 @@ fn main() -> ExitCode {
     };
     match runtime.block_on(run(config, secrets)) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
+    }
+}
+
+/// Lost passkey: deletes every session and every passkey. It starts no
+/// listener and prints counts only.
+fn forget_passkeys(config: &Config) -> ExitCode {
+    let db = match hub::db::Db::open(&config.storage.database) {
+        Ok(d) => d,
+        Err(e) => return fail(&e),
+    };
+    match db.forget_passkeys() {
+        Ok((passkeys, sessions)) => {
+            println!("removed {passkeys} passkeys and {sessions} sessions");
+            ExitCode::SUCCESS
+        }
         Err(e) => fail(&e),
     }
 }

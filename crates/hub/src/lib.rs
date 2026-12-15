@@ -1,6 +1,7 @@
 //! The hub: config, secrets, one SQLite file and two routers.
 
 pub mod admin;
+pub mod auth;
 pub mod base64;
 pub mod board;
 pub mod build_info;
@@ -13,6 +14,8 @@ pub mod secrets;
 pub mod sources;
 pub mod stream;
 pub mod web;
+
+use std::sync::Arc;
 
 use axum::Router;
 use tokio::sync::watch;
@@ -46,6 +49,8 @@ pub struct Hub {
     /// The handle the stream's pump listens to.
     pub db: Db,
     pub feed: stream::Feed,
+    /// The sign-in state, when `[auth]` is set.
+    pub auth: Option<Arc<auth::Auth>>,
     board: Option<board::Deriver>,
     pump: Option<stream::Pump>,
     github: Option<RealCollector>,
@@ -82,6 +87,9 @@ impl Hub {
     /// when there is one, on the current runtime. The loop stops when `stop`
     /// turns true. Call it once.
     pub fn start_background(&mut self, stop: watch::Receiver<bool>) {
+        if let Some(auth) = self.auth.clone() {
+            tokio::spawn(auth::run_sweep(auth, stop.clone()));
+        }
         if let Some(pump) = self.pump.take() {
             stream::spawn(pump);
         }
@@ -116,6 +124,22 @@ impl Hub {
 
 /// Opens the database and builds both routers. It logs no secret.
 pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
+    startup_with(
+        config,
+        secrets,
+        Arc::new(stream::SystemClock),
+        Arc::new(auth::random::SystemRandom::new()),
+    )
+}
+
+/// [`startup`] with the clock and the random source given, so a test needs
+/// neither waiting nor real randomness.
+pub fn startup_with(
+    config: &Config,
+    secrets: &Secrets,
+    clock: Arc<dyn stream::Clock>,
+    random: Arc<dyn auth::random::Random>,
+) -> Result<Hub, String> {
     let db = Db::open(&config.storage.database)?;
     let schema = db.schema_version()?;
     tracing::info!(
@@ -189,10 +213,37 @@ pub fn startup(config: &Config, secrets: &Secrets) -> Result<Hub, String> {
         }
     };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
+    let auth = match &config.auth {
+        Some(cfg) => {
+            let a = Arc::new(auth::Auth::new(
+                cfg,
+                db.clone(),
+                clock,
+                random,
+                secrets.setup_code_digest(),
+            ));
+            a.log_state();
+            Some(a)
+        }
+        None => {
+            tracing::warn!("[auth] is not set: every /api request will be refused");
+            None
+        }
+    };
+    let mut public = routes::public_router(db.clone())
+        .merge(stream::router(feed.clone()))
+        .merge(board::router(db.clone()));
+    if let Some(a) = &auth {
+        public = public.merge(auth::router(a.clone()));
+    }
+    // The last layer, over everything merged, so no later route escapes it.
+    let public = public.layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        auth::guard,
+    ));
     Ok(Hub {
-        public: routes::public_router(db.clone())
-            .merge(stream::router(feed.clone()))
-            .merge(board::router(db.clone())),
+        public,
+        auth,
         admin: routes::admin_router(db.clone(), secrets.tokens()),
         db,
         feed,

@@ -105,3 +105,88 @@ fn wrong_type_error_does_not_echo_the_value() {
     let err = parse(&GOOD.replace("\"x.db\"", "12345678")).unwrap_err();
     assert!(!err.contains("12345678"), "{err}");
 }
+
+// ---- [auth] ----
+
+fn auth(rp_id: &str, origin: &str, extra: &str) -> Result<Config, String> {
+    parse(&format!(
+        "{GOOD}[auth]\nrp_id = \"{rp_id}\"\norigin = \"{origin}\"\n{extra}"
+    ))
+}
+
+#[test]
+fn auth_is_optional_and_unknown_keys_are_errors() {
+    assert!(parse(GOOD).unwrap().auth.is_none());
+    let err = parse(&format!(
+        "{GOOD}[auth]\nrp_id = \"a.example\"\norigin = \"https://a.example\"\nbogus = 1\n"
+    ))
+    .unwrap_err();
+    assert!(err.contains("bogus"), "{err}");
+    let err = parse(&format!("{GOOD}[auth]\nrp_id = \"a.example\"\n")).unwrap_err();
+    assert!(err.contains("origin"), "{err}");
+}
+
+#[test]
+fn good_auth_tables_parse_and_hosts_default_to_the_origin() {
+    let c = auth("hub.tail1234.ts.net", "https://hub.tail1234.ts.net", "").unwrap();
+    assert_eq!(c.auth.unwrap().accepted_hosts(), ["hub.tail1234.ts.net"]);
+    let c = auth("hub.example", "https://hub.example:8443", "").unwrap();
+    assert_eq!(c.auth.unwrap().accepted_hosts(), ["hub.example:8443"]);
+    let c = auth("localhost", "http://localhost:8480", "").unwrap();
+    assert_eq!(c.auth.unwrap().accepted_hosts(), ["localhost:8480"]);
+    let c = auth("localhost", "https://localhost", "").unwrap();
+    assert!(c.auth.is_some());
+    let c = auth(
+        "hub.example",
+        "https://hub.example",
+        "hosts = [\"hub.example\", \"127.0.0.1:8480\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        c.auth.unwrap().accepted_hosts(),
+        ["hub.example", "127.0.0.1:8480"]
+    );
+}
+
+#[test]
+fn bad_rp_ids_origins_and_hosts_are_refused() {
+    for (rp, origin) in [
+        ("Hub.Example", "https://Hub.Example"),
+        ("127.0.0.1", "https://127.0.0.1"),
+        ("10.0.0.1", "https://10.0.0.1"),
+        ("::1", "https://::1"),
+        ("hub.example.", "https://hub.example."),
+        ("-a.example", "https://-a.example"),
+        ("a_b.example", "https://a_b.example"),
+        ("", "https://"),
+        // The origin must be exactly https:// and the rp_id.
+        ("hub.example", "https://sub.hub.example"),
+        ("hub.example", "http://hub.example"),
+        ("hub.example", "https://hub.example/"),
+        ("hub.example", "https://hub.example:443"),
+        ("hub.example", "https://hub.example:0"),
+        ("hub.example", "https://hub.example:99999"),
+        ("hub.example", "https://hub.example:08"),
+        ("hub.example", "https://other.example"),
+        ("hub.example", "hub.example"),
+        ("hub.example", "https://user@hub.example"),
+        ("localhost", "http://localhost:80"),
+        ("localhost", "http://localhost/"),
+        ("localhost", "http://127.0.0.1:8480"),
+        ("localhost", "http://sub.localhost"),
+    ] {
+        assert!(auth(rp, origin, "").is_err(), "{rp} {origin}");
+    }
+    for hosts in [
+        "hosts = []\n",
+        "hosts = [\"Hub.Example\"]\n",
+        "hosts = [\"a b\"]\n",
+        "hosts = [\"a.example:\"]\n",
+        "hosts = [\"https://a.example\"]\n",
+    ] {
+        assert!(
+            auth("hub.example", "https://hub.example", hosts).is_err(),
+            "{hosts}"
+        );
+    }
+}

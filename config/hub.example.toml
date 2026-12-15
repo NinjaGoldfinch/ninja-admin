@@ -12,6 +12,19 @@ admin_listen = "127.0.0.1:8481"
 [storage]
 database = "/var/lib/ninja-admin/hub.sqlite3"
 
+# Passkey sign-in (D6). Without this table the hub starts, logs a warning and
+# refuses every /api request with 401. The hub speaks plain HTTP: WebAuthn needs
+# HTTPS, so put a proxy that ends TLS in front of it, for example
+# `tailscale serve` with a *.ts.net certificate proxying to 127.0.0.1:8480.
+# rp_id is a lower-case DNS name (never an IP address) or localhost. origin is
+# exactly https:// and rp_id, with an optional port that is not 443. hosts lists
+# the Host header values the hub answers on (default: the origin's host and
+# port); any other Host gets 421.
+# [auth]
+# rp_id = "<HUB_TAILNET_NAME>"
+# origin = "https://<HUB_TAILNET_NAME>"
+# hosts = ["<HUB_TAILNET_NAME>"]
+
 # The services the hub watches are `[[service]]` tables in this file. See
 # services.example.toml for the keys and a first entry.
 

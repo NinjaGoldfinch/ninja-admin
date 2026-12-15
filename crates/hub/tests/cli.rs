@@ -10,11 +10,16 @@ const SECRET: &str = "config-secret-placeholder";
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_ninja-admin-hub"));
     c.env_remove("NINJA_ADMIN_HUB_READ_TOKEN_SHA256");
+    c.env_remove("NINJA_ADMIN_HUB_SETUP_CODE_SHA256");
     // None of these may be set, so that no test starts a collector.
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID");
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID");
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64");
     c
+}
+
+fn text_of(o: &Output) -> String {
+    text(o)
 }
 
 fn text(o: &Output) -> String {
@@ -208,4 +213,94 @@ fn check_accepts_an_ingest_url_and_refuses_a_bad_one_without_showing_it() {
     let t = text(&o);
     assert!(t.contains("ingest.url"), "{t}");
     assert!(!t.contains("marker-host-q7"), "{t}");
+}
+
+#[test]
+fn check_says_whether_sign_in_and_the_setup_code_are_set_and_never_the_digest() {
+    let dir = common::test_dir("cli_check_auth");
+    let cfg = dir.join("hub.toml");
+    let digest = common::sha256_hex(common::SETUP_CODE);
+    let run = |auth: bool, var: Option<&str>| {
+        let mut text = common::config_text(&dir.join("hub.sqlite3"));
+        if auth {
+            text += &common::auth_config_text();
+        }
+        fs::write(&cfg, text).unwrap();
+        let mut c = bin();
+        c.arg("--config").arg(&cfg).arg("--check");
+        if let Some(v) = var {
+            c.env("NINJA_ADMIN_HUB_SETUP_CODE_SHA256", v);
+        }
+        let o = c.output().unwrap();
+        (o.status.success(), text_of(&o))
+    };
+    let (ok, t) = run(false, None);
+    assert!(
+        ok && t.contains("sign-in not configured; setup code unset"),
+        "{t}"
+    );
+    let (ok, t) = run(true, Some(&digest));
+    assert!(
+        ok && t.contains("sign-in configured; setup code set"),
+        "{t}"
+    );
+    assert!(
+        !t.contains(&digest) && !t.contains(common::SETUP_CODE),
+        "{t}"
+    );
+    // A value that is not 64 hex characters stops the hub and names the variable only.
+    let (ok, t) = run(true, Some("not-a-digest-value"));
+    assert!(!ok);
+    assert!(t.contains("NINJA_ADMIN_HUB_SETUP_CODE_SHA256"), "{t}");
+    assert!(!t.contains("not-a-digest-value"), "{t}");
+}
+
+#[test]
+fn forget_passkeys_deletes_every_passkey_and_session_and_starts_no_listener() {
+    let dir = common::test_dir("cli_forget");
+    let db_path = dir.join("hub.sqlite3");
+    let cfg = dir.join("hub.toml");
+    fs::write(
+        &cfg,
+        common::config_text(&db_path) + &common::auth_config_text(),
+    )
+    .unwrap();
+    {
+        let db = hub::db::Db::open(&db_path).unwrap();
+        assert!(db.insert_passkey(&[1; 16], &[4; 65], 0, 1, 8).unwrap());
+        assert!(db.insert_passkey(&[2; 16], &[4; 65], 0, 1, 8).unwrap());
+        db.sign_in(1, 0, &[9; 32], 1, 32).unwrap();
+        db.sign_in(2, 0, &[8; 32], 1, 32).unwrap();
+        db.sign_in(2, 0, &[7; 32], 1, 32).unwrap();
+    }
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--forget-passkeys")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text_of(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "removed 2 passkeys and 3 sessions"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).is_empty(),
+        "{}",
+        text_of(&o)
+    );
+    let db = hub::db::Db::open(&db_path).unwrap();
+    assert_eq!(db.passkey_count().unwrap(), 0);
+    assert!(db.session(&[9; 32]).unwrap().is_none());
+    // A second run finds nothing.
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--forget-passkeys")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "removed 0 passkeys and 0 sessions"
+    );
 }

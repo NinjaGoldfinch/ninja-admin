@@ -120,7 +120,7 @@ Rules:
   with a `run_id`.
 - **`danger`** is `none`, `confirm` or `step_up`. The hub asks for a fresh
   passkey check before it calls a `step_up` action.
-  (The passkey check rests on D6, which is Proposed. See `DECISIONS.md`.)
+  (The passkey check is D6, Agreed on 2026-12-15. See `DECISIONS.md`.)
 - **Events.** Each SSE event has an `id` that only grows. A client resumes with
   `Last-Event-ID`. The server sends a comment line every 15 seconds so that an
   idle connection is not dropped.

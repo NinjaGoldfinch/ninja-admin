@@ -37,6 +37,7 @@ fn bin() -> Command {
         GITHUB_CLIENT_ID_VAR,
         GITHUB_INSTALLATION_ID_VAR,
         GITHUB_APP_KEY_VAR,
+        hub::secrets::SETUP_CODE_VAR,
     ] {
         c.env_remove(var);
     }
@@ -610,4 +611,43 @@ async fn startup_logs_counts_but_no_token_or_url() {
     for secret in [SERVICE_TOKEN, "riot-proxy:9000", "admin/v1"] {
         assert!(!log.contains(secret), "{log}");
     }
+}
+
+// ---- the setup code (P1-07) ----
+
+#[test]
+fn the_setup_code_digest_is_64_hex_characters_of_either_case() {
+    use hub::secrets::SETUP_CODE_VAR;
+    let digest = sha256_hex("a setup code");
+    let from = |v: String| Secrets::from_lookup(move |k| (k == SETUP_CODE_VAR).then(|| v.clone()));
+    let lower = from(digest.clone()).unwrap();
+    let upper = from(digest.to_ascii_uppercase()).unwrap();
+    let padded = from(format!("  {digest}\n")).unwrap();
+    assert!(lower.setup_code_set());
+    assert_eq!(lower.setup_code_digest(), upper.setup_code_digest());
+    assert_eq!(lower.setup_code_digest(), padded.setup_code_digest());
+    assert_eq!(
+        lower.setup_code_digest().unwrap()[0],
+        u8::from_str_radix(&digest[..2], 16).unwrap()
+    );
+    // Unset and blank mean unset.
+    assert!(!Secrets::from_lookup(|_| None).unwrap().setup_code_set());
+    assert!(!from("  ".into()).unwrap().setup_code_set());
+    // Anything else is an error that names the variable and not the value.
+    for bad in [
+        digest[..63].to_string(),
+        format!("{digest}0"),
+        format!("{}g", &digest[..63]),
+        "plain-code-value".to_string(),
+    ] {
+        let e = from(bad.clone()).unwrap_err();
+        let shown = format!("{e} {e:?}");
+        assert!(shown.contains(SETUP_CODE_VAR), "{shown}");
+        assert!(!shown.contains(&bad), "{shown}");
+    }
+    let shown = format!("{lower:?}");
+    assert!(
+        shown.contains("<set>") && !shown.contains(&digest),
+        "{shown}"
+    );
 }

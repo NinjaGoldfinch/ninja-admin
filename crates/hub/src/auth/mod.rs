@@ -9,6 +9,7 @@
 pub mod cbor;
 pub mod limit;
 pub mod random;
+pub mod step_up;
 pub mod webauthn;
 
 use std::collections::VecDeque;
@@ -32,9 +33,12 @@ use tokio::sync::watch;
 use self::limit::Limiter;
 use self::random::{Random, bytes as random_bytes};
 use self::webauthn::{ct_eq, sha256};
+use crate::audit::{
+    Audit, AuditError, NewRow, Note, Outcome, Reason, Routes, StepUp, Summary, Write, Writes, noted,
+};
 use crate::base64;
 use crate::config::AuthConfig;
-use crate::db::Db;
+use crate::db::{Db, PasskeyRow};
 use crate::stream::Clock;
 
 pub const COOKIE_NAME: &str = "__Host-ninja-admin-session";
@@ -59,6 +63,7 @@ const USER_HANDLE_KEY: &str = "auth.user_handle";
 #[derive(Clone)]
 pub struct Session {
     hash: [u8; 32],
+    passkey_id: i64,
     created_ms: i64,
     step_up_ms: i64,
 }
@@ -79,10 +84,31 @@ impl Session {
     pub fn created_ms(&self) -> i64 {
         self.created_ms
     }
+
+    /// The row id of the passkey that made the session, for the audit log.
+    pub fn passkey_id(&self) -> i64 {
+        self.passkey_id
+    }
 }
 
-/// The check later routes use before a destructive act: 403 when the last fresh
-/// passkey check is 10 minutes old or more.
+/// The answer a route marked step-up gives when the last passkey check is ten
+/// minutes old or more: `403`, `application/json`, `no-store` and the exact
+/// body `{"error":"step_up_required"}`. It is the only refusal with a body, so
+/// the UI can tell it from a `401` or a plain `403`. A handler that needs
+/// step-up for some requests only refuses with this function too.
+pub fn step_up_required() -> Response {
+    let mut res = Response::new(axum::body::Body::from(r#"{"error":"step_up_required"}"#));
+    *res.status_mut() = StatusCode::FORBIDDEN;
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    noted(res, Note::refused(Reason::StepUpRequired))
+}
+
+/// The check a handler uses before a destructive act: `403` when the last fresh
+/// passkey check is 10 minutes old or more. The answer a client sees is
+/// [`step_up_required`].
 pub fn require_step_up(session: &Session, now_ms: u64) -> Result<(), StatusCode> {
     let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
     if session.step_up_fresh(now) {
@@ -102,10 +128,21 @@ enum Authority {
     Session([u8; 32]),
 }
 
+impl Authority {
+    fn name(self) -> &'static str {
+        match self {
+            Authority::FirstRun => "first_run",
+            Authority::Session(_) => "session",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Register(Authority),
     Login,
+    /// A step-up, bound to the digest of the session that started it.
+    StepUp([u8; 32]),
 }
 
 struct Pending {
@@ -120,6 +157,7 @@ enum Stop {
     Fail(&'static str),
     Unavailable,
     Limited(u64),
+    NoSession,
 }
 
 type Res = Result<Response, Stop>;
@@ -144,6 +182,12 @@ impl std::fmt::Debug for Auth {
 
 fn empty(status: StatusCode) -> Response {
     status.into_response()
+}
+
+fn refusal(status: StatusCode, reason: Reason, check: &'static str) -> Response {
+    let mut note = Note::refused(reason);
+    note.summary = Summary::new().text("check", check);
+    noted(empty(status), note)
 }
 
 fn json_ok(value: serde_json::Value) -> Response {
@@ -209,11 +253,25 @@ fn cookie_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
     (raw.len() == 32).then(|| sha256(&raw))
 }
 
-fn set_cookie(id: &str, max_age_s: i64) -> HeaderValue {
+/// The `Set-Cookie` value, or `None` when it cannot be formatted. A caller
+/// answers `503` then and never sends an empty `Set-Cookie`.
+fn set_cookie(id: &str, max_age_s: i64) -> Option<HeaderValue> {
     HeaderValue::from_str(&format!(
         "{COOKIE_NAME}={id}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age_s}"
     ))
-    .unwrap_or_else(|_| HeaderValue::from_static(""))
+    .ok()
+}
+
+/// `200 {"ok":true}` with the cookie, or an empty `503` with none.
+fn cookie_response(cookie: Option<HeaderValue>) -> Response {
+    match cookie {
+        Some(v) => {
+            let mut res = json_ok(json!({"ok": true}));
+            res.headers_mut().append(SET_COOKIE, v);
+            res
+        }
+        None => empty(StatusCode::SERVICE_UNAVAILABLE),
+    }
 }
 
 impl Auth {
@@ -293,6 +351,7 @@ impl Auth {
         }
         Ok(Some(Session {
             hash,
+            passkey_id: row.passkey_id,
             created_ms: row.created_at_ms,
             step_up_ms: row.step_up_at_ms,
         }))
@@ -388,24 +447,38 @@ impl Auth {
         }
     }
 
-    /// Turns a handler's outcome into the one answer a refusal gets.
+    /// Turns a handler's outcome into the one answer a refusal gets. A refusal
+    /// carries the [`Note`] for its audit row: a fixed reason and the name of
+    /// the check, which is a static string.
     fn settle(&self, result: Res) -> Response {
         match result {
             Ok(r) => r,
             Err(Stop::Deny(reason)) => {
                 tracing::warn!(reason, "sign-in refused");
-                empty(StatusCode::FORBIDDEN)
+                let why = if reason == "body" {
+                    Reason::BadRequest
+                } else {
+                    Reason::NotAllowed
+                };
+                refusal(StatusCode::FORBIDDEN, why, reason)
             }
             Err(Stop::Fail(reason)) => {
                 tracing::warn!(reason, "sign-in refused");
                 self.limiter().fail(self.now_ms());
-                empty(StatusCode::FORBIDDEN)
+                refusal(StatusCode::FORBIDDEN, Reason::CheckFailed, reason)
             }
             Err(Stop::Unavailable) => {
                 tracing::error!("sign-in is not available");
-                empty(StatusCode::SERVICE_UNAVAILABLE)
+                noted(
+                    empty(StatusCode::SERVICE_UNAVAILABLE),
+                    Note::refused(Reason::Unavailable),
+                )
             }
-            Err(Stop::Limited(secs)) => limited(secs),
+            Err(Stop::Limited(secs)) => noted(limited(secs), Note::refused(Reason::LockedOut)),
+            Err(Stop::NoSession) => noted(
+                empty(StatusCode::UNAUTHORIZED),
+                Note::refused(Reason::NoSession),
+            ),
         }
     }
 
@@ -447,52 +520,218 @@ impl Auth {
 
     // ---- the guard ----
 
-    async fn guard_api(self: &Arc<Self>, mut req: Request, next: Next) -> Response {
+    /// Records a refusal by the guard on a declared write, or passes the answer
+    /// through when the request is not a write. If the row cannot be written
+    /// the answer is `503`.
+    async fn refuse(
+        &self,
+        audit: &Arc<Audit>,
+        write: Option<Write>,
+        who: Option<i64>,
+        reason: Reason,
+        res: Response,
+    ) -> Response {
+        let Some(w) = write else {
+            return res;
+        };
+        let row = NewRow {
+            who,
+            route: w.path,
+            action: w.action,
+            outcome: Outcome::Refused,
+            reason: Some(reason),
+            status: Some(res.status().as_u16()),
+            summary: Summary::new(),
+        };
+        match audit.record(row).await {
+            Ok(_) => res,
+            Err(AuditError) => empty(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+
+    /// The order on `/api`: Host, session, CSRF, the `405` rule, step-up, the
+    /// reservation, the handler, the finish.
+    async fn guard_api(
+        self: &Arc<Self>,
+        g: &Guard,
+        write: Option<Write>,
+        unsafe_method: bool,
+        mut req: Request,
+        next: Next,
+    ) -> Response {
         if !self.host_ok(&req) {
-            return empty(StatusCode::MISDIRECTED_REQUEST);
+            let res = empty(StatusCode::MISDIRECTED_REQUEST);
+            return self
+                .refuse(&g.audit, write, None, Reason::WrongHost, res)
+                .await;
         }
         let changed = self.db.subscribe_sessions();
         let session = match self.session_for(req.headers()).await {
             Ok(Some(s)) => s,
-            Ok(None) => return empty(StatusCode::UNAUTHORIZED),
-            Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
+            Ok(None) => {
+                let res = empty(StatusCode::UNAUTHORIZED);
+                return self
+                    .refuse(&g.audit, write, None, Reason::NoSession, res)
+                    .await;
+            }
+            Err(_) => {
+                let res = empty(StatusCode::SERVICE_UNAVAILABLE);
+                return self
+                    .refuse(&g.audit, write, None, Reason::Unavailable, res)
+                    .await;
+            }
         };
+        let who = Some(session.passkey_id);
         if !self.csrf_ok(req.method(), req.headers()) {
-            return empty(StatusCode::FORBIDDEN);
+            let res = empty(StatusCode::FORBIDDEN);
+            return self.refuse(&g.audit, write, who, Reason::Csrf, res).await;
+        }
+        // A write that no route declared is never reached, so no handler acts
+        // without an audit row.
+        if unsafe_method && write.is_none() {
+            return empty(StatusCode::METHOD_NOT_ALLOWED);
         }
         req.extensions_mut().insert(SessionGuard {
             auth: self.clone(),
             hash: session.hash,
             changed,
         });
-        req.extensions_mut().insert(session);
-        next.run(req).await
+        match write {
+            None => {
+                req.extensions_mut().insert(session);
+                next.run(req).await
+            }
+            Some(w) => self.run_write(g, w, Some(session), req, next).await,
+        }
     }
 
-    async fn guard_auth(self: &Arc<Self>, req: Request, next: Next) -> Response {
+    /// The order on `/auth`: Host, CSRF, unknown path, the `405` rule, the rate
+    /// limit, the session lookup, step-up, the reservation, the handler, the
+    /// finish.
+    async fn guard_auth(
+        self: &Arc<Self>,
+        g: &Guard,
+        write: Option<Write>,
+        unsafe_method: bool,
+        mut req: Request,
+        next: Next,
+    ) -> Response {
         if !self.host_ok(&req) {
-            return empty(StatusCode::MISDIRECTED_REQUEST);
+            let res = empty(StatusCode::MISDIRECTED_REQUEST);
+            return self
+                .refuse(&g.audit, write, None, Reason::WrongHost, res)
+                .await;
         }
         if !self.csrf_ok(req.method(), req.headers()) {
-            return empty(StatusCode::FORBIDDEN);
+            let res = empty(StatusCode::FORBIDDEN);
+            return self.refuse(&g.audit, write, None, Reason::Csrf, res).await;
         }
-        let known = matches!(
-            req.uri().path(),
-            "/auth/state"
-                | "/auth/register/start"
-                | "/auth/register/finish"
-                | "/auth/login/start"
-                | "/auth/login/finish"
-        );
-        if !known {
+        if !g.writes.knows(req.uri().path()) {
             return empty(StatusCode::NOT_FOUND);
         }
-        if req.method() == Method::POST
-            && let Err(secs) = self.limiter().allow_post(self.now_ms())
-        {
-            return limited(secs);
+        if unsafe_method && write.is_none() {
+            return empty(StatusCode::METHOD_NOT_ALLOWED);
         }
-        next.run(req).await
+        let counted = if unsafe_method {
+            self.limiter().allow_post(self.now_ms())
+        } else {
+            Ok(())
+        };
+        if let Err(secs) = counted {
+            return self
+                .refuse(&g.audit, write, None, Reason::RateLimited, limited(secs))
+                .await;
+        }
+        let Some(w) = write else {
+            return next.run(req).await;
+        };
+        let session = match self.session_for(req.headers()).await {
+            Ok(s) => s,
+            Err(_) => {
+                let res = empty(StatusCode::SERVICE_UNAVAILABLE);
+                return self
+                    .refuse(&g.audit, write, None, Reason::Unavailable, res)
+                    .await;
+            }
+        };
+        // Handlers read the session from the request, not the cookie.
+        req.extensions_mut().remove::<Session>();
+        self.run_write(g, w, session, req, next).await
+    }
+
+    /// The part both prefixes share once a declared write has passed the
+    /// checks: the step-up marker, the reservation, the handler, the finish.
+    async fn run_write(
+        self: &Arc<Self>,
+        g: &Guard,
+        w: Write,
+        session: Option<Session>,
+        mut req: Request,
+        next: Next,
+    ) -> Response {
+        let who = session.as_ref().map(|s| s.passkey_id);
+        match (w.step_up, &session) {
+            (StepUp::Required, None) => {
+                let res = empty(StatusCode::UNAUTHORIZED);
+                return self
+                    .refuse(&g.audit, Some(w), None, Reason::NoSession, res)
+                    .await;
+            }
+            (StepUp::Required | StepUp::WhenSignedIn, Some(s)) if !s.step_up_fresh(self.now()) => {
+                return self
+                    .refuse(
+                        &g.audit,
+                        Some(w),
+                        who,
+                        Reason::StepUpRequired,
+                        step_up_required(),
+                    )
+                    .await;
+            }
+            _ => {}
+        }
+        let reserve = NewRow {
+            who,
+            route: w.path,
+            action: w.action,
+            outcome: Outcome::Unfinished,
+            reason: None,
+            status: None,
+            summary: Summary::new(),
+        };
+        let Ok(id) = g.audit.record(reserve).await else {
+            return empty(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        if let Some(s) = session {
+            req.extensions_mut().insert(s);
+        }
+        let mut res = next.run(req).await;
+        let note = res.extensions_mut().remove::<Note>().unwrap_or_default();
+        let status = res.status();
+        let (outcome, reason) = if status.is_success() && note.reason.is_none() {
+            (Outcome::Allowed, None)
+        } else {
+            (
+                Outcome::Refused,
+                Some(note.reason.unwrap_or_else(|| Reason::from_status(status))),
+            )
+        };
+        let done = g
+            .audit
+            .finish(
+                id,
+                outcome,
+                reason,
+                status.as_u16(),
+                note.who.or(who),
+                note.summary,
+            )
+            .await;
+        match done {
+            Ok(()) => res,
+            // A new answer that carries nothing of the handler's.
+            Err(AuditError) => empty(StatusCode::SERVICE_UNAVAILABLE),
+        }
     }
 }
 
@@ -504,20 +743,48 @@ fn limited(secs: u64) -> Response {
     res
 }
 
+/// The state of [`guard`]: the sign-in state when `[auth]` is set, the audit
+/// log and the table of declared write routes.
+#[derive(Clone)]
+pub struct Guard {
+    auth: Option<Arc<Auth>>,
+    audit: Arc<Audit>,
+    writes: Arc<Writes>,
+}
+
+impl Guard {
+    pub fn new(auth: Option<Arc<Auth>>, audit: Arc<Audit>, writes: Writes) -> Guard {
+        Guard {
+            auth,
+            audit,
+            writes: Arc::new(writes),
+        }
+    }
+}
+
 /// The layer over the whole main router. It acts on `/api`, `/api/…` and
 /// `/auth/…`, and on nothing else (`/healthz`, `/readyz` and the UI are open).
-pub async fn guard(State(auth): State<Option<Arc<Auth>>>, req: Request, next: Next) -> Response {
+/// A request that is not `GET` or `HEAD` on the exact path of a declared write
+/// gets one audit row; the same request on any other path of `/api` or `/auth`
+/// that a route declared gets `405` and no handler runs.
+pub async fn guard(State(g): State<Guard>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let is_api = path == "/api" || path.starts_with("/api/");
     let is_auth = path == "/auth" || path.starts_with("/auth/");
     if !is_api && !is_auth {
         return next.run(req).await;
     }
-    let mut res = match &auth {
+    let unsafe_method = req.method() != Method::GET && req.method() != Method::HEAD;
+    let write: Option<Write> = if unsafe_method {
+        g.writes.write(path).copied()
+    } else {
+        None
+    };
+    let mut res = match &g.auth {
         None if is_api => empty(StatusCode::UNAUTHORIZED),
         None => empty(StatusCode::NOT_FOUND),
-        Some(a) if is_api => a.guard_api(req, next).await,
-        Some(a) => a.guard_auth(req, next).await,
+        Some(a) if is_api => a.guard_api(&g, write, unsafe_method, req, next).await,
+        Some(a) => a.guard_auth(&g, write, unsafe_method, req, next).await,
     };
     let stream = res
         .headers()
@@ -530,19 +797,59 @@ pub async fn guard(State(auth): State<Option<Arc<Auth>>>, req: Request, next: Ne
     res
 }
 
-/// The `/auth` routes and the session routes under `/api`. Build it only when
-/// `[auth]` is set, and layer [`guard`] over the merged router.
-pub fn router(auth: Arc<Auth>) -> Router {
-    Router::new()
-        .route("/auth/state", get(state))
-        .route("/auth/register/start", post(register_start))
-        .route("/auth/register/finish", post(register_finish))
-        .route("/auth/login/start", post(login_start))
-        .route("/auth/login/finish", post(login_finish))
-        .route("/api/session", get(session_route))
-        .route("/api/sign-out", post(sign_out))
-        .route("/api/sign-out-everywhere", post(sign_out_everywhere))
+/// The `/auth` routes and the session routes under `/api`, with the table of
+/// their write routes. Build it only when `[auth]` is set, and layer [`guard`]
+/// over the merged router.
+pub fn router(auth: Arc<Auth>) -> (Router, Writes) {
+    Routes::new()
+        .read("/auth/state", get(state))
+        .write(
+            "/auth/register/start",
+            "register.start",
+            StepUp::WhenSignedIn,
+            post(register_start),
+        )
+        .write(
+            "/auth/register/finish",
+            "register.finish",
+            StepUp::WhenSignedIn,
+            post(register_finish),
+        )
+        .write(
+            "/auth/login/start",
+            "login.start",
+            StepUp::No,
+            post(login_start),
+        )
+        .write(
+            "/auth/login/finish",
+            "login.finish",
+            StepUp::No,
+            post(login_finish),
+        )
+        .write(
+            "/auth/step-up/start",
+            "step_up.start",
+            StepUp::No,
+            post(step_up::start),
+        )
+        .write(
+            "/auth/step-up/finish",
+            "step_up.finish",
+            StepUp::No,
+            post(step_up::finish),
+        )
+        .read("/api/session", get(session_route))
+        .write("/api/sign-out", "sign_out", StepUp::No, post(sign_out))
+        // Signing out everywhere needs no step-up: it only takes access away.
+        .write(
+            "/api/sign-out-everywhere",
+            "sign_out_everywhere",
+            StepUp::No,
+            post(sign_out_everywhere),
+        )
         .with_state(auth)
+        .into_parts()
 }
 
 /// Spawns the sweep on the current runtime until `stop` turns true.
@@ -683,24 +990,28 @@ impl Auth {
         .and_then(Result::ok)
         .ok_or(Stop::Unavailable)?;
         let challenge = self.new_challenge(Kind::Register(authority))?;
+        let summary = Summary::new().text("authority", authority.name());
         let exclude: Vec<_> = ids
             .iter()
             .map(|id| json!({"type": "public-key", "id": base64::encode_url(id)}))
             .collect();
-        Ok(json_ok(json!({
-            "rp": {"id": self.rp_id, "name": "ninja-admin"},
-            "user": {"id": handle, "name": "owner", "displayName": "owner"},
-            "challenge": base64::encode_url(&challenge),
-            "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
-            "authenticatorSelection": {
-                "residentKey": "required",
-                "requireResidentKey": true,
-                "userVerification": "required"
-            },
-            "attestation": "none",
-            "excludeCredentials": exclude,
-            "timeout": 120_000
-        })))
+        Ok(noted(
+            json_ok(json!({
+                "rp": {"id": self.rp_id, "name": "ninja-admin"},
+                "user": {"id": handle, "name": "owner", "displayName": "owner"},
+                "challenge": base64::encode_url(&challenge),
+                "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
+                "authenticatorSelection": {
+                    "residentKey": "required",
+                    "requireResidentKey": true,
+                    "userVerification": "required"
+                },
+                "attestation": "none",
+                "excludeCredentials": exclude,
+                "timeout": 120_000
+            })),
+            Note::allowed(None, summary),
+        ))
     }
 
     async fn do_register_finish(self: &Arc<Self>, req: Request) -> Res {
@@ -763,26 +1074,42 @@ impl Auth {
             return Err(Stop::Fail("not stored"));
         }
         tracing::info!("passkey registered");
-        Ok(json_ok(json!({"ok": true})))
+        Ok(noted(
+            json_ok(json!({"ok": true})),
+            Note::allowed(None, Summary::new().text("authority", authority.name())),
+        ))
     }
 
     async fn do_login_start(self: &Arc<Self>, req: Request) -> Res {
         read_body(req).await?;
         let challenge = self.new_challenge(Kind::Login)?;
-        Ok(json_ok(json!({
-            "challenge": base64::encode_url(&challenge),
-            "rpId": self.rp_id,
-            "userVerification": "required",
-            "allowCredentials": [],
-            "timeout": 120_000
-        })))
+        Ok(self.options(&challenge))
     }
 
-    async fn do_login_finish(self: &Arc<Self>, req: Request) -> Res {
-        let now = self.now_ms();
-        self.check_lock(now)?;
-        let (headers, bytes) = read_body(req).await?;
-        let body: LoginFinishBody = parse(&bytes)?;
+    /// The options of a sign-in or a step-up.
+    fn options(&self, challenge: &[u8; 32]) -> Response {
+        noted(
+            json_ok(json!({
+                "challenge": base64::encode_url(challenge),
+                "rpId": self.rp_id,
+                "userVerification": "required",
+                "allowCredentials": [],
+                "timeout": 120_000
+            })),
+            Note::allowed(None, Summary::new()),
+        )
+    }
+
+    /// The part sign-in and step-up share: the body, the one-time challenge
+    /// (`check` accepts its kind), the credential, the signature and the
+    /// counter rule. A failure counts towards the lockout in `settle`.
+    async fn verify_assertion(
+        self: &Arc<Self>,
+        bytes: &[u8],
+        now: u64,
+        check: impl FnOnce(&Kind) -> Result<(), Stop>,
+    ) -> Result<(PasskeyRow, u32), Stop> {
+        let body: LoginFinishBody = parse(bytes)?;
         let raw_id = decode(&body.raw_id)?;
         let client_data = decode(&body.response.client_data_json)?;
         let auth_data = decode(&body.response.authenticator_data)?;
@@ -791,9 +1118,7 @@ impl Auth {
         let pending = self
             .take_pending(&cd.challenge, now)
             .ok_or(Stop::Fail("challenge"))?;
-        if !matches!(pending.kind, Kind::Login) {
-            return Err(Stop::Fail("challenge kind"));
-        }
+        check(&pending.kind)?;
         let me = self.clone();
         let key = blocking(move || me.db.passkey_by_credential(&raw_id))
             .await
@@ -816,13 +1141,29 @@ impl Auth {
             tracing::warn!("counter did not increase (possible cloned authenticator)");
             return Err(Stop::Fail("counter"));
         }
+        Ok((key, count))
+    }
+
+    async fn do_login_finish(self: &Arc<Self>, req: Request) -> Res {
+        let now = self.now_ms();
+        self.check_lock(now)?;
+        let (headers, bytes) = read_body(req).await?;
+        let (key, count) = self
+            .verify_assertion(&bytes, now, |kind| match kind {
+                Kind::Login => Ok(()),
+                _ => Err(Stop::Fail("challenge kind")),
+            })
+            .await?;
         let id = random_bytes::<32>(&*self.random).map_err(|_| Stop::Unavailable)?;
         let id_text = base64::encode_url(&id);
+        // Formatted before the session is made, so a failure leaves nothing.
+        let cookie = set_cookie(&id_text, CAP_MS / 1000).ok_or(Stop::Unavailable)?;
         let (me, at, hash) = (self.clone(), self.now(), sha256(&id));
         let old = cookie_hash(&headers);
+        let passkey = key.id;
         blocking(move || {
             me.db
-                .sign_in(key.id, i64::from(count), &hash, at, MAX_SESSIONS)?;
+                .sign_in(passkey, i64::from(count), &hash, at, MAX_SESSIONS)?;
             if let Some(old) = old {
                 me.db.delete_session(&old)?;
             }
@@ -832,10 +1173,10 @@ impl Auth {
         .and_then(Result::ok)
         .ok_or(Stop::Unavailable)?;
         tracing::info!("signed in");
-        let mut res = json_ok(json!({"ok": true}));
-        res.headers_mut()
-            .append(SET_COOKIE, set_cookie(&id_text, CAP_MS / 1000));
-        Ok(res)
+        Ok(noted(
+            cookie_response(Some(cookie)),
+            Note::allowed(Some(key.id), Summary::new().int("passkey", key.id)),
+        ))
     }
 }
 
@@ -843,13 +1184,25 @@ async fn sign_out(
     State(auth): State<Arc<Auth>>,
     axum::Extension(session): axum::Extension<Session>,
 ) -> Response {
+    let Some(cookie) = set_cookie("", 0) else {
+        return noted(
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            Note::refused(Reason::Unavailable),
+        );
+    };
     let (me, hash) = (auth.clone(), session.hash);
     match blocking(move || me.db.delete_session(&hash)).await {
         Some(Ok(_)) => {
             tracing::info!("session revoked");
-            cleared()
+            noted(
+                cookie_response(Some(cookie)),
+                Note::allowed(None, Summary::new()),
+            )
         }
-        _ => empty(StatusCode::SERVICE_UNAVAILABLE),
+        _ => noted(
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            Note::refused(Reason::Unavailable),
+        ),
     }
 }
 
@@ -857,20 +1210,27 @@ async fn sign_out_everywhere(
     State(auth): State<Arc<Auth>>,
     axum::Extension(_session): axum::Extension<Session>,
 ) -> Response {
+    let Some(cookie) = set_cookie("", 0) else {
+        return noted(
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            Note::refused(Reason::Unavailable),
+        );
+    };
     let me = auth.clone();
     match blocking(move || me.db.delete_all_sessions()).await {
-        Some(Ok(_)) => {
+        Some(Ok(n)) => {
             tracing::info!("every session revoked");
-            cleared()
+            let n = i64::try_from(n).unwrap_or(i64::MAX);
+            noted(
+                cookie_response(Some(cookie)),
+                Note::allowed(None, Summary::new().int("sessions", n)),
+            )
         }
-        _ => empty(StatusCode::SERVICE_UNAVAILABLE),
+        _ => noted(
+            empty(StatusCode::SERVICE_UNAVAILABLE),
+            Note::refused(Reason::Unavailable),
+        ),
     }
-}
-
-fn cleared() -> Response {
-    let mut res = json_ok(json!({"ok": true}));
-    res.headers_mut().append(SET_COOKIE, set_cookie("", 0));
-    res
 }
 
 #[cfg(test)]
@@ -880,6 +1240,7 @@ mod tests {
     fn session(step_up_ms: i64) -> Session {
         Session {
             hash: [0; 32],
+            passkey_id: 1,
             created_ms: 0,
             step_up_ms,
         }
@@ -906,6 +1267,28 @@ mod tests {
         let s = session(1_000_000);
         assert_eq!(require_step_up(&s, 999_999), Err(StatusCode::FORBIDDEN));
         assert_eq!(require_step_up(&s, 0), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn a_cookie_that_cannot_be_formatted_is_a_503_and_never_an_empty_set_cookie() {
+        assert!(set_cookie("a\nb", 1).is_none());
+        assert!(set_cookie("abc", 1).is_some());
+        let res = cookie_response(set_cookie("a\nb", 1));
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get(SET_COOKIE).is_none());
+        let res = cookie_response(set_cookie("abc", 1));
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get_all(SET_COOKIE).iter().count(), 1);
+    }
+
+    #[test]
+    fn the_step_up_answer_is_fixed() {
+        let res = step_up_required();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(res.headers()[CONTENT_TYPE], "application/json");
+        assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
+        let note = res.extensions().get::<Note>().unwrap();
+        assert_eq!(note.reason, Some(Reason::StepUpRequired));
     }
 
     #[test]

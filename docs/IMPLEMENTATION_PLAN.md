@@ -319,12 +319,13 @@ Checked by: the owner.
 
 Read: `docs/ARCHITECTURE.md` (Security). After: P1-07. Checked by: the gate.
 
-- [ ] Every write route records who, what, the request and the outcome, allowed
+- [x] Every write route records who, what, the request and the outcome, allowed
       or refused.
-- [ ] A route marked step-up refuses a session whose last passkey check is
+- [x] A route marked step-up refuses a session whose last passkey check is
       older than ten minutes.
-- [ ] The Audit screen lists the rows, newest first.
-- [ ] No secret value can reach an audit row; a test proves it.
+- [ ] The Audit screen lists the rows, newest first. The hub's `GET /api/audit`
+      is done; the Audit screen is a follow-up task in `web/`.
+- [x] No secret value can reach an audit row; a test proves it.
 
 ## P2-02 Deploy checks
 

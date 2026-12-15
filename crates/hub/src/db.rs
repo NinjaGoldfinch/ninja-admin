@@ -28,6 +28,21 @@ pub const MIGRATIONS: &[&str] = &[
      passkey_id INTEGER NOT NULL REFERENCES passkeys (id) ON DELETE CASCADE, \
      created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, \
      step_up_at_ms INTEGER NOT NULL) STRICT;",
+    // The audit log (P2-01). `who` is a passkey row id with no foreign key, so a
+    // row outlives `--forget-passkeys`. Ids are never reused (AUTOINCREMENT).
+    // A row's kind is (action, outcome, who IS NULL); each kind is pruned to its
+    // newest rows by `audit.rs`.
+    "CREATE TABLE audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, \
+     who INTEGER, \
+     route TEXT NOT NULL CHECK (length(route) BETWEEN 1 AND 64), \
+     action TEXT NOT NULL CHECK (length(action) BETWEEN 1 AND 64), \
+     outcome TEXT NOT NULL CHECK (outcome IN ('allowed','refused','unfinished')), \
+     reason TEXT CHECK (reason IS NULL OR (length(reason) BETWEEN 1 AND 32 \
+     AND reason NOT GLOB '*[^a-z_]*')), \
+     status INTEGER CHECK (status IS NULL OR status BETWEEN 100 AND 599), \
+     summary TEXT NOT NULL CHECK (length(summary) <= 512), \
+     CHECK ((outcome = 'refused') = (reason IS NOT NULL))) STRICT; \
+     CREATE INDEX audit_kind ON audit (action, outcome, (who IS NULL), id);",
 ];
 
 /// One row of the `snapshots` table.
@@ -130,7 +145,7 @@ impl Db {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 

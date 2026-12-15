@@ -1,0 +1,65 @@
+[Unit]
+Description=ninja-admin hub: one view of every repository, service and host
+Documentation=https://github.com/NinjaGoldfinch/ninja-admin
+# Differs from ninja-ingest.service: the admin listener binds the container's
+# tailnet address, so tailscaled must be started first. If the address is still
+# not up, the hub exits with status 2 and Restart=on-failure tries again every
+# 5 seconds. There is no StartLimit* line on purpose: the hub keeps retrying.
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+# Differs from ninja-ingest.service: the binary only exists after the first
+# deploy. Until then a boot skips this unit cleanly instead of looping on
+# status 203/EXEC. ninja-deploy's restart passes the condition once `current`
+# exists.
+ConditionPathExists=/srv/ninja-admin-hub/current/ninja-admin-hub
+
+[Service]
+Type=simple
+User=ninja-admin
+Group=ninja-admin
+# ninja-deploy keeps releases under /srv/ninja-admin-hub and points `current`
+# at the live one.
+ExecStart=/srv/ninja-admin-hub/current/ninja-admin-hub --config /etc/ninja-admin/hub.toml
+EnvironmentFile=/etc/ninja-admin/env
+# systemd creates /var/lib/ninja-admin, owned by the service user, and it is
+# the only place the hub may write. The database lives there.
+StateDirectory=ninja-admin
+StateDirectoryMode=0750
+Restart=on-failure
+RestartSec=5s
+# Differs from ninja-ingest.service (128M): the hub keeps GitHub ETag bodies of
+# up to 4 MiB each and holds open event streams. The container has 512 MiB.
+MemoryMax=256M
+
+# The hub listens on loopback (Tailscale Serve is in front) and on the tailnet
+# address (port 8481, not privileged, so no capability is needed). It makes
+# outbound HTTPS requests to GitHub, which AF_INET and AF_INET6 already allow,
+# and it uses compiled-in root certificates, so it reads nothing under /etc/ssl.
+# Nothing else, so the rest is the same as ninja-ingest.service.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

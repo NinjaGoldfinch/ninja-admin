@@ -59,6 +59,7 @@ web/                 Svelte 5, Vite, Tailwind 4, ninja-design tokens; built to w
 fixtures/            recorded GitHub, Cloudflare, ingest and contract responses
 config/              services.example.toml, hub.example.toml, hub.dev.toml
 scripts/             release-*.sh, called by the release workflow
+deploy/              proxmox-setup.sh, install-hub.sh and the hub's unit, config template and env example
 docs/                CONTRACT.md, ARCHITECTURE.md, DECISIONS.md, IMPLEMENTATION_PLAN.md
 .github/workflows/   ci.yml, release.yml, deploy.yml
 justfile  CLAUDE.md  README.md  rust-toolchain.toml

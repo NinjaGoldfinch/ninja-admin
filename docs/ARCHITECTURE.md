@@ -576,12 +576,17 @@ still compiles. The OpenAPI crate is not chosen.
   and that it serves the UI, and packages `ninja-admin-hub-x86_64-linux.tar.gz`
   (one top-level directory with the binary and `version.json`) with
   `SHA256SUMS`. A `v*` tag publishes both and then calls `deploy.yml` for
-  `staging`. `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`.
+  `prod`, which waits for the prod environment's required approval.
+  `deploy.yml` deploys through `NinjaGoldfinch/ninja-actions/deploy@v1`.
   `/readyz` is the health URL because it reports the version, so the host waits
-  until the new release answers. A healthy staging deploy sets `staging/smoke`,
-  which `prod` requires. A pull request that touches the release files, the
-  toolchain pin, the Cargo files, `crates/` or `web/` builds and checks the
-  release but publishes nothing.
+  until the new release answers. The hub has one host and no staging (O2), so
+  no status is required and a healthy deploy sets `prod/deployed`. A pull
+  request that touches the release files, the toolchain pin, the Cargo files,
+  `crates/` or `web/` builds and checks the release but publishes nothing.
+
+  `docs/DEPLOY.md` is the owner's runbook for the host: `deploy/proxmox-setup.sh`
+  makes the container and `deploy/install-hub.sh` sets up the hub's user, config
+  and unit, after which releases reach the host only through `deploy.yml`.
 - **Secrets.** systemd reads the root-owned environment file; the hub reads its
   own process environment and never opens that file. The first variable is
   `NINJA_ADMIN_HUB_READ_TOKEN_SHA256`, the SHA-256 digest of the hub's own

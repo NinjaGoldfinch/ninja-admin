@@ -39,8 +39,9 @@ These need the owner, an account, a host or a decision.
 - Creating the Cloudflare API token with analytics read only.
 - Joining hosts to the tailnet and writing the ACLs.
 - Registering the hub on its host with `infra/deploy-host-setup.sh` and
-  `infra/deploy-host-add.sh` from `ninja-actions`, and creating the `staging`
-  and `prod` environments with their variables and secrets.
+  `infra/deploy-host-add.sh` from `ninja-actions`, and creating the `prod`
+  environment with its variables and secrets (the hub has no staging; see
+  `docs/DEPLOY.md`).
 - Enrolling the first passkey.
 - A tag ruleset on each repository that limits who may create a `v*` tag.
 - Adding the repository to the factory as a project, with

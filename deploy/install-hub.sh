@@ -9,6 +9,7 @@
 # Usage:
 #   ./install-hub.sh --deploy-key '<ssh public key line>' [options]
 #   ./install-hub.sh --github-app
+#   ./install-hub.sh --domain <name> [--email <address>]
 #   ./install-hub.sh --uninstall
 #
 # Options:
@@ -24,6 +25,22 @@
 #                         changes only those three lines, and needs an
 #                         installed env file. The key is base64-encoded and
 #                         never kept anywhere else
+#   --domain <name>       use your own name for the hub instead of Tailscale Serve:
+#                         a lower-case DNS name of at least two labels, not under
+#                         ts.net, with a DNS A record (DNS only) pointing at this
+#                         machine's tailnet address. [auth] in a new hub.toml
+#                         then names it, and nginx on the tailnet address ends
+#                         TLS with a Let's Encrypt certificate from certbot's
+#                         Cloudflare DNS challenge and proxies to 127.0.0.1:8480.
+#                         Asks at a hidden prompt for a Cloudflare API token
+#                         (kept in /root/.secrets/cloudflare.ini), resets
+#                         Tailscale Serve if it is set, and never edits an
+#                         existing hub.toml: it prints the lines to change. On its
+#                         own it needs an installed hub.toml and changes nothing
+#                         else. Running it again is safe. Exit status 3 means the
+#                         hub is fine and the domain setup stopped
+#   --email <address>     the contact address of the Let's Encrypt account (only
+#                         with --domain; without it the account has none)
 #   --uninstall           stop and remove the unit, the sshd file and the user
 #                         (keeps /etc/ninja-admin and /var/lib/ninja-admin)
 #   -h, --help            show this text
@@ -31,7 +48,8 @@
 # For tests only: NINJA_ADMIN_INSTALL_ROOT names an existing directory. Every
 # path is then put under it, and the steps that change the real system (the
 # root check, apt, useradd and userdel, owners, sshd, the download and
-# ninja-actions' scripts) are skipped.
+# ninja-actions' scripts, and with --domain sysctl, certbot, nginx and Tailscale
+# Serve) are skipped, and the Cloudflare token is read from standard input.
 set -eu
 # Modes below do not depend on the caller's umask, nor do those of ninja-actions' scripts.
 umask 022
@@ -68,12 +86,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 hostname=ninja-admin deploy_key='' github_app=no uninstall=no
+domain='' domain_given=no email='' email_given=no
 need_value() { [ "$1" -ge 2 ] || usage_err "$2 needs a value"; }
 while [ $# -gt 0 ]; do
     case $1 in
         --hostname) need_value $# "$1"; shift; hostname=$1 ;;
         --deploy-key) need_value $# "$1"; shift; deploy_key=$1 ;;
         --github-app) github_app=yes ;;
+        --domain) need_value $# "$1"; shift; domain=$1 domain_given=yes ;;
+        --email) need_value $# "$1"; shift; email=$1 email_given=yes ;;
         --uninstall) uninstall=yes ;;
         -h | --help)
             awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
@@ -90,13 +111,60 @@ case $hostname in
 esac
 [ "${#hostname}" -le 63 ] || usage_err "--hostname is longer than 63 characters"
 
+# A lower-case DNS name: at least two labels, each 1 to 63 characters of a-z,
+# 0-9 and '-' that does not start or end with '-', at most 253 characters in
+# all, a last label that is not all digits (no IP address), and not under ts.net.
+check_domain() {
+    d=$1
+    case $d in
+        '' | *[!a-z0-9.-]* | .* | *. | *..*) return 1 ;;
+        ts.net | *.ts.net) return 1 ;;
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#d}" -le 253 ] || return 1
+    oldifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $d
+    IFS=$oldifs
+    for label in "$@"; do
+        case $label in
+            -* | *-) return 1 ;;
+        esac
+        [ "${#label}" -le 63 ] || return 1
+    done
+    case $label in
+        *[!0-9]*) return 0 ;;
+    esac
+    return 1
+}
+
+if [ "$domain_given" = yes ]; then
+    check_domain "$domain" || usage_err "--domain must be a lower-case DNS name of at least two labels, not under ts.net (for example admin.<DOMAIN>)"
+fi
+if [ "$email_given" = yes ]; then
+    [ "$domain_given" = yes ] || usage_err "--email only goes with --domain"
+    case $email in
+        '' | *[[:space:]]* | -*) usage_err "--email must be one address such as <EMAIL>, with no spaces" ;;
+    esac
+    printf '%s' "$email" | grep -Eqx '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]+' \
+        || usage_err "--email must be one address such as <EMAIL>"
+fi
+
 mode=install
 if [ "$uninstall" = yes ]; then
     [ "$github_app" = no ] || usage_err "--uninstall and --github-app do not go together"
+    [ "$domain_given" = no ] || usage_err "--uninstall and --domain do not go together"
     mode=uninstall
 elif [ -z "$deploy_key" ]; then
-    [ "$github_app" = yes ] || usage_err "--deploy-key '<ssh public key line>' is required"
-    mode=github
+    if [ "$domain_given" = yes ]; then
+        [ "$github_app" = no ] || usage_err "--domain on its own and --github-app do not go together; give --deploy-key to do both"
+        mode=domain
+    else
+        [ "$github_app" = yes ] || usage_err "--deploy-key '<ssh public key line>' is required"
+        mode=github
+    fi
 fi
 if [ "$mode" = install ]; then
     case $deploy_key in
@@ -117,6 +185,9 @@ fi
 etc=$root/etc/ninja-admin
 unit=$root/etc/systemd/system/$unit_name
 sshd_conf=$root/etc/ssh/sshd_config.d/ninja-admin.conf
+cf_dir=$root/root/.secrets
+cf_file=$cf_dir/cloudflare.ini
+nginx_site=$root/etc/nginx/sites-available/ninja-admin
 
 # Steps that change the real system are skipped under a test root.
 real() { [ "$test_root" = no ]; }
@@ -162,19 +233,36 @@ if [ "$mode" = uninstall ]; then
     say "    rm /etc/ninja-deploy/ninja-admin-hub.conf /etc/sudoers.d/ninja-deploy-ninja-admin-hub"
     say "    remove the ninja-admin-hub line from the deploy user's .ssh/authorized_keys"
     say "    rm -r /srv/ninja-admin-hub"
+    if [ -e "$nginx_site" ]; then
+        say "  the nginx site $nginx_site and the nginx package were kept; to remove the site:"
+        say "    rm /etc/nginx/sites-enabled/ninja-admin $nginx_site && systemctl reload nginx"
+    fi
+    if [ -d "$root/etc/letsencrypt/live" ]; then
+        say "  the certificate under /etc/letsencrypt was kept; to delete it: certbot delete --cert-name <DOMAIN>"
+    fi
+    if [ -e "$cf_file" ]; then
+        say "  $cf_file was kept: delete it, and revoke the token in Cloudflare"
+    fi
     exit 0
 fi
 
 # ---- the GitHub App prompts --------------------------------------------------
-# Reads one line from the terminal without echoing it, into $secret.
+# Reads one line from the terminal without echoing it, into $secret. Under a
+# test root it reads standard input instead, with no terminal handling.
 prompt_secret() {
-    printf '%s' "$1" > /dev/tty
-    stty -echo < /dev/tty
-    echo_off=yes
-    IFS= read -r secret < /dev/tty || secret=
-    stty echo < /dev/tty
-    echo_off=no
-    printf '\n' > /dev/tty
+    if real; then
+        printf '%s' "$1" > /dev/tty
+        stty -echo < /dev/tty
+        echo_off=yes
+        IFS= read -r secret < /dev/tty || secret=
+        stty echo < /dev/tty
+        echo_off=no
+        printf '\n' > /dev/tty
+    else
+        printf '%s' "$1" >&2
+        IFS= read -r secret || secret=
+        printf '\n' >&2
+    fi
 }
 
 # Sets or adds NAME=value in the env file. The value goes to awk through the
@@ -199,7 +287,9 @@ set_env() {
 
 github_app_prompts() {
     [ -f "$etc/env" ] || die "$etc/env does not exist; run install-hub.sh --deploy-key '...' first"
-    (: < /dev/tty) 2> /dev/null || die "--github-app needs a terminal for its hidden prompts"
+    if real; then
+        (: < /dev/tty) 2> /dev/null || die "--github-app needs a terminal for its hidden prompts"
+    fi
 
     prompt_secret "GitHub App client ID (input hidden): "
     case $secret in
@@ -242,7 +332,77 @@ if [ "$mode" = github ]; then
     exit 0
 fi
 
+# ---- the Cloudflare token for certbot ----------------------------------------
+# With --domain only. The value goes through read, shell variables and the
+# printf builtin into a 0600 file and nowhere else: never an argument or
+# environment variable of another program, and never printed.
+cloudflare_token() {
+    if [ -e "$cf_file" ]; then
+        # shellcheck disable=SC2086
+        install -d -m 0700 $own_root "$cf_dir"
+        chmod 0700 "$cf_dir"
+        chmod 0600 "$cf_file"
+        grep -q '^dns_cloudflare_api_token = ' "$cf_file" \
+            || die "$cf_file has no dns_cloudflare_api_token line; delete the file and run this again"
+        say "kept existing $cf_file (not asking for the token again)"
+        return 0
+    fi
+    if real; then
+        (: < /dev/tty) 2> /dev/null || die "--domain needs a terminal for the hidden Cloudflare token prompt"
+    fi
+    prompt_secret "Cloudflare API token (input hidden): "
+    secret=$(printf '%s' "$secret" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case $secret in
+        *[!A-Za-z0-9_-]*)
+            secret=''
+            die "the Cloudflare token is 20 to 200 letters, digits, '_' or '-'; nothing was written"
+            ;;
+    esac
+    if [ "${#secret}" -lt 20 ] || [ "${#secret}" -gt 200 ]; then
+        secret=''
+        die "the Cloudflare token is 20 to 200 letters, digits, '_' or '-'; nothing was written"
+    fi
+    # shellcheck disable=SC2086
+    install -d -m 0700 $own_root "$cf_dir"
+    chmod 0700 "$cf_dir"
+    tmp=$(mktemp "$cf_dir/.cloudflare.XXXXXX")
+    tmp_files="$tmp_files $tmp"
+    chmod 0600 "$tmp"
+    printf 'dns_cloudflare_api_token = %s\n' "$secret" > "$tmp"
+    secret=''
+    if real; then chown root:root "$tmp"; fi
+    mv -f "$tmp" "$cf_file"
+    say "wrote $cf_file (no value is shown)"
+}
+
+# An existing hub.toml is never edited. If its rp_id is not the --domain name,
+# say what to change by hand.
+auth_note() {
+    auth_differs=no
+    old=$(sed -n 's/^rp_id *= *"\([^"]*\)".*$/\1/p' "$etc/hub.toml" | head -n 1)
+    if [ "$old" = "$domain" ]; then
+        say "kept existing $etc/hub.toml (it already names $domain)"
+        return 0
+    fi
+    auth_differs=yes
+    say "kept existing $etc/hub.toml, which names ${old:-<no rp_id>}. To use $domain, change these three"
+    say "lines under [auth] by hand:"
+    say "  rp_id = \"$domain\""
+    say "  origin = \"https://$domain\""
+    say "  hosts = [\"$domain\"]"
+    say "then check the file:"
+    say "  /srv/ninja-admin-hub/current/ninja-admin-hub --check --config $etc/hub.toml"
+    say "A passkey is bound to its name, so the old one stops working and the hub accepts a setup"
+    say "code only while it holds no passkey. After the edit: systemctl stop ninja-admin-hub, then"
+    say "  runuser -u ninja-admin -- /srv/ninja-admin-hub/current/ninja-admin-hub --forget-passkeys --config $etc/hub.toml"
+    say "make a fresh setup code, start the hub and register again. docs/DEPLOY.md, \"Your own domain\","
+    say "has every step."
+}
+
 # ---- the tailnet address and name, read and checked --------------------------
+if [ "$mode" = domain ] && ! [ -f "$etc/hub.toml" ]; then
+    die "$etc/hub.toml does not exist; run install-hub.sh --deploy-key '...' first"
+fi
 command -v tailscale > /dev/null 2>&1 || die "tailscale not found; join the tailnet first"
 
 # A dotted quad in the tailnet's address range, nothing else.
@@ -270,18 +430,155 @@ ip_out=$(tailscale ip -4) || die "tailscale ip -4 failed; is the machine on the 
 tailnet_ip=$ip_out
 check_tailnet_ip "$tailnet_ip" || die "tailscale ip -4 gave something that is not a tailnet address"
 
-status_out=$(tailscale status --json --peers=false) || die "tailscale status failed"
-dns_lines=$(printf '%s\n' "$status_out" | grep -c '"DNSName"' || true)
-[ "$dns_lines" -eq 1 ] || die "expected exactly one DNSName in tailscale's status, found $dns_lines"
-tailnet_name=$(printf '%s\n' "$status_out" | sed -n 's/^ *"DNSName": *"\([^"]*\)",\{0,1\} *$/\1/p')
-tailnet_name=${tailnet_name%.}
-case $tailnet_name in
-    '' | .* | *..* | *[!a-z0-9.-]* | *-.* | -*) die "the tailnet name read from tailscale is not a lower-case DNS name" ;;
-    *.*.ts.net) ;;
-    *) die "the tailnet name read from tailscale does not end in ts.net; are MagicDNS and HTTPS certificates on?" ;;
-esac
-if [ "${tailnet_name%%.*}" != "$hostname" ]; then
-    err "warning: the machine is named ${tailnet_name%%.*} on the tailnet, not $hostname; using the name read from tailscale"
+if [ "$domain_given" = yes ]; then
+    [ -f "$here/nginx-ninja-admin.conf.template" ] \
+        || die "$here/nginx-ninja-admin.conf.template is missing; run this from a copy of the deploy/ folder"
+    auth_name=$domain
+    cloudflare_token
+else
+    status_out=$(tailscale status --json --peers=false) || die "tailscale status failed"
+    dns_lines=$(printf '%s\n' "$status_out" | grep -c '"DNSName"' || true)
+    [ "$dns_lines" -eq 1 ] || die "expected exactly one DNSName in tailscale's status, found $dns_lines"
+    tailnet_name=$(printf '%s\n' "$status_out" | sed -n 's/^ *"DNSName": *"\([^"]*\)",\{0,1\} *$/\1/p')
+    tailnet_name=${tailnet_name%.}
+    case $tailnet_name in
+        '' | .* | *..* | *[!a-z0-9.-]* | *-.* | -*) die "the tailnet name read from tailscale is not a lower-case DNS name" ;;
+        *.*.ts.net) ;;
+        *) die "the tailnet name read from tailscale does not end in ts.net; are MagicDNS and HTTPS certificates on?" ;;
+    esac
+    if [ "${tailnet_name%%.*}" != "$hostname" ]; then
+        err "warning: the machine is named ${tailnet_name%%.*} on the tailnet, not $hostname; using the name read from tailscale"
+    fi
+    auth_name=$tailnet_name
+fi
+
+# ---- your own domain: nginx, certbot and the renewal hook --------------------
+# Every failure here exits with status 3 and says how to go on: the hub itself
+# is not at fault, and running this again is safe.
+domain_fail() {
+    err "$1"
+    if [ "$mode" = domain ]; then
+        err "the hub itself is untouched."
+    else
+        err "the hub itself is installed; only the domain setup is unfinished."
+    fi
+    if [ "${2:-}" = certbot ]; then
+        err "Tailscale Serve and any earlier nginx site are unchanged. Likely causes: the Cloudflare token"
+        err "is not for this zone or lacks DNS edit, or DNSSEC is broken for the zone (Let's Encrypt checks it)."
+    fi
+    err "Running install-hub.sh --domain $domain again is safe, and asks for nothing that is already stored."
+    exit 3
+}
+
+domain_setup() {
+    site_link=$root/etc/nginx/sites-enabled/ninja-admin
+    sysctl_file=$root/etc/sysctl.d/60-ninja-admin.conf
+    hook_dir=$root/etc/letsencrypt/renewal-hooks/deploy
+    cert=$root/etc/letsencrypt/live/$domain/fullchain.pem
+
+    mkdir -p "$root/etc/sysctl.d" "$root/etc/nginx/sites-available" "$root/etc/nginx/sites-enabled"
+    # shellcheck disable=SC2086
+    install -d -m 0755 $own_root "$hook_dir"
+
+    # (a) packages
+    if real; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq || domain_fail "apt-get update failed"
+        apt-get install -y -qq nginx certbot python3-certbot-dns-cloudflare > /dev/null \
+            || domain_fail "installing nginx, certbot and python3-certbot-dns-cloudflare failed"
+    else
+        skipped "apt-get install of nginx, certbot and python3-certbot-dns-cloudflare"
+    fi
+
+    # (b) nothing may stay on port 80 whatever happens later
+    rm -f "$root/etc/nginx/sites-enabled/default"
+    if real; then
+        systemctl reload-or-restart nginx || domain_fail "nginx did not reload after the default site was removed"
+    else
+        skipped "reload of nginx"
+    fi
+
+    # (c) nginx may bind the tailnet address before Tailscale has it
+    printf 'net.ipv4.ip_nonlocal_bind = 1\n' > "$sysctl_file"
+    chmod 0644 "$sysctl_file"
+    if real; then
+        sysctl -p "$sysctl_file" > /dev/null \
+            || domain_fail "the container refused net.ipv4.ip_nonlocal_bind (sysctl -p $sysctl_file failed)"
+    else
+        skipped "sysctl -p"
+    fi
+
+    # (d) the renewal hook
+    printf '#!/bin/sh\nsystemctl reload nginx\n' > "$hook_dir/reload-nginx"
+    chmod 0755 "$hook_dir/reload-nginx"
+
+    # (e) the certificate
+    if [ -e "$cert" ]; then
+        say "kept the existing certificate for $domain"
+    elif real; then
+        if [ -n "$email" ]; then
+            set -- --email "$email"
+        else
+            set -- --register-unsafely-without-email
+            say "no --email given: the Let's Encrypt account is registered without an address"
+        fi
+        certbot certonly --non-interactive --agree-tos --no-eff-email \
+            --dns-cloudflare --dns-cloudflare-credentials /root/.secrets/cloudflare.ini \
+            --dns-cloudflare-propagation-seconds 30 "$@" -d "$domain" \
+            || domain_fail "certbot could not get a certificate for $domain" certbot
+        [ -e "$cert" ] || domain_fail "certbot finished but $cert is not there" certbot
+    else
+        skipped "certbot certonly for $domain"
+    fi
+
+    # (f) Tailscale Serve holds port 443 on the tailnet address: let go of it
+    if real; then
+        serve_reset=no
+        if serve_out=$(tailscale serve status --json 2> /dev/null); then
+            serve_out=$(printf '%s' "$serve_out" | tr -d '[:space:]')
+            case $serve_out in
+                '' | '{}') ;;
+                *) serve_reset=yes ;;
+            esac
+        else
+            serve_reset=yes
+        fi
+        if [ "$serve_reset" = yes ]; then
+            say "Tailscale Serve may hold port 443 on the tailnet address; resetting it"
+            tailscale serve reset || domain_fail "tailscale serve reset failed; run it by hand: tailscale serve reset"
+        fi
+    else
+        skipped "tailscale serve status and reset"
+    fi
+
+    # (g) the site, linked only now that its certificate is there
+    sed -e "s|@TAILNET_IPV4@|$tailnet_ip|g" -e "s|@DOMAIN@|$domain|g" \
+        "$here/nginx-ninja-admin.conf.template" > "$nginx_site"
+    chmod 0644 "$nginx_site"
+    ln -sfn /etc/nginx/sites-available/ninja-admin "$site_link"
+    if real; then
+        if ! nginx -t; then
+            rm -f "$site_link"
+            domain_fail "nginx rejected its configuration; removed the link $site_link"
+        fi
+        # (h)
+        systemctl enable nginx || domain_fail "nginx could not be enabled at boot"
+        systemctl restart nginx || domain_fail "nginx did not restart"
+    else
+        skipped "nginx -t and the nginx restart"
+    fi
+    say "nginx serves https://$domain on the tailnet address $tailnet_ip"
+}
+
+if [ "$mode" = domain ]; then
+    domain_setup
+    say
+    say "Create a DNS record $domain A $tailnet_ip, DNS only, before opening https://$domain."
+    auth_note
+    if [ "$auth_differs" = yes ]; then
+        say "The hub answers on the new name after the [auth] lines are edited and: systemctl restart ninja-admin-hub"
+    fi
+    exit 0
 fi
 
 # ---- packages, user and directories ------------------------------------------
@@ -305,9 +602,13 @@ for f in hub.toml.template env.example ninja-admin-hub.service; do
 done
 rendered=$(mktemp)
 tmp_files="$tmp_files $rendered"
-sed -e "s|@TAILNET_IPV4@|$tailnet_ip|g" -e "s|@TAILNET_NAME@|$tailnet_name|g" "$here/hub.toml.template" > "$rendered"
+sed -e "s|@TAILNET_IPV4@|$tailnet_ip|g" -e "s|@TAILNET_NAME@|$auth_name|g" "$here/hub.toml.template" > "$rendered"
 if [ -e "$etc/hub.toml" ]; then
-    say "kept existing $etc/hub.toml"
+    if [ "$domain_given" = yes ]; then
+        auth_note
+    else
+        say "kept existing $etc/hub.toml"
+    fi
 else
     # shellcheck disable=SC2086
     install -m 0640 $own_hub "$rendered" "$etc/hub.toml"
@@ -365,6 +666,10 @@ if [ "$github_app" = yes ]; then
     github_app_prompts
 fi
 
+if [ "$domain_given" = yes ]; then
+    domain_setup
+fi
+
 # ---- what to do next ---------------------------------------------------------
 say
 say "The hub is installed and enabled, and not started: the first deploy starts it."
@@ -382,6 +687,9 @@ say "  1. code=\$(head -c 20 /dev/urandom | base32); echo \"\$code\""
 say "  2. printf '%s' \"\$code\" | sha256sum       (the digest is the first field)"
 say "  3. put the digest in $etc/env as NINJA_ADMIN_HUB_SETUP_CODE_SHA256=<digest>"
 say "  4. systemctl restart ninja-admin-hub"
-say "  5. open https://$tailnet_name and register the passkey with the code"
+say "  5. open https://$auth_name and register the passkey with the code"
 say "  6. delete that line from $etc/env and run systemctl restart ninja-admin-hub"
 say "The code itself is never written to a file."
+if [ "$domain_given" = yes ]; then
+    say "Create a DNS record $domain A $tailnet_ip, DNS only, before opening it."
+fi

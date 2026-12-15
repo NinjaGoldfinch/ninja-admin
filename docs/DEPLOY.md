@@ -53,7 +53,8 @@ registered.
 ## 2. Tailscale
 
 1. In the admin console turn on MagicDNS and HTTPS certificates (DNS page). Do
-   this before step 3: `tailscale serve` cannot publish without them.
+   this before step 3: `tailscale serve` cannot publish without them. They are
+   needed only without `--domain` (see "Your own domain").
 2. Make an auth key: pre-approved, not reusable, tagged `tag:<HUB_TAG>`. A
    tagged machine has key expiry off. If the key has no tag, turn key expiry off
    for the machine, or the hub leaves the tailnet when its key expires.
@@ -79,7 +80,9 @@ run:
 
 Other options: `--id`, `--hostname` (default `ninja-admin`), `--storage`,
 `--template-storage`, `--bridge`, `--memory` (512) and `--disk` (8); see
-`--help`. It asks for the Tailscale auth key at a hidden prompt. It then creates
+`--help`. With `--domain <DOMAIN>` (and `--email <EMAIL>`) it sets up nginx under
+your own name instead of Tailscale Serve, and asks for a Cloudflare token (see
+"Your own domain"). It asks for the Tailscale auth key at a hidden prompt. It then creates
 the container, adds Tailscale's two lines for `/dev/net/tun` to
 `/etc/pve/lxc/<id>.conf` (from
 <https://tailscale.com/kb/1130/lxc-unprivileged>) before the first start,
@@ -160,8 +163,8 @@ Put the digest (the first field) in `/etc/ninja-admin/env` as
 `NINJA_ADMIN_HUB_SETUP_CODE_SHA256=<digest>` and run `systemctl restart
 ninja-admin-hub`. Open the address, enter the code and register the passkey.
 Then delete that line from the env file and restart again. The code is never
-written to a file. Tailscale Serve passes the browser's `Host` header through
-unchanged, which the hub's `[auth] hosts` check relies on; the hub ignores
+written to a file. Tailscale Serve, and nginx with `--domain`, pass the
+browser's `Host` header through unchanged, which the hub's `[auth] hosts` check relies on; the hub ignores
 `X-Forwarded-*` and `Tailscale-*` headers.
 
 To check the config by hand from a shell:
@@ -191,6 +194,100 @@ A rollback is the same command as in section 5 with an older version
 last five, so it only activates it. ninja-deploy also rolls back on its own when
 a new release fails its health check.
 
+## Your own domain
+
+By default the hub is reached at `https://<HUB_NAME>.<TAILNET>.ts.net` through
+Tailscale Serve. With `--domain <DOMAIN>` it is reached at a name of your own on
+the same tailnet address, and still only from the tailnet. A DNS A record
+(`<DOMAIN> A <TAILNET_IP>`, DNS only, not proxied) points at the container's
+tailnet address; nginx in the container ends TLS on that address with a Let's
+Encrypt certificate that certbot gets through Cloudflare's DNS challenge, and
+proxies to the hub on `127.0.0.1:8480`. Nothing listens on port 80 or on any
+other address, and Tailscale Serve is reset. The packages are Debian's `nginx`,
+`certbot` and `python3-certbot-dns-cloudflare`.
+
+What you need first:
+
+- A Cloudflare API token: the template "Edit zone DNS", limited to the one zone
+  `<ZONE>` that holds `<DOMAIN>`. It can change every DNS record of that zone,
+  which is also enough to get a certificate for any name in it. It is kept in
+  `/root/.secrets/cloudflare.ini` (root only, mode 0600) in the container and is
+  never shown or logged. Revoke it in Cloudflare if the container is retired or
+  you doubt it.
+- The DNS record `<DOMAIN> A <TAILNET_IP>`, DNS only. The script prints the
+  address (`tailscale ip -4` in the container). A router's DNS rebinding
+  protection can hide an answer that is a private address: if the name does not
+  resolve at home, allow it there or use a resolver without that protection.
+- The ACL to `tcp:443` of section 2 is unchanged. HTTPS certificates in the
+  tailnet are needed only without `--domain`.
+
+**A new container.** Add `--domain <DOMAIN>` (and `--email <EMAIL>`, the Let's
+Encrypt account's contact address; Let's Encrypt no longer sends expiry notices,
+so it brings none) to `proxmox-setup.sh`. It then asks for the Cloudflare token
+at a second hidden prompt, sets up nginx and the certificate inside the
+container, never runs `tailscale serve`, and prints the DNS record to create. If
+the certificate step fails it prints the summary, says that the certificate and
+nginx are NOT set up, and gives the two commands to finish.
+
+**A running hub.** `install-hub.sh` never edits an existing `hub.toml`, so move
+it by hand, in this order. In the container (`pct enter <ID>`):
+
+1. Make the DNS record and the token above.
+2. Back up the config: `cp -p /etc/ninja-admin/hub.toml /etc/ninja-admin/hub.toml.bak`
+3. Run `sh /root/ninja-admin-deploy/install-hub.sh --domain <DOMAIN> [--email <EMAIL>]`.
+   It sets up nginx, certbot and the renewal hook, asks for the token, and
+   resets Tailscale Serve. The old `<HUB_NAME>.<TAILNET>.ts.net` address stops
+   working when this succeeds. It changes nothing else and never touches
+   `hub.toml`; it prints the lines to edit.
+4. Edit the three lines under `[auth]` in `/etc/ninja-admin/hub.toml`:
+
+   ```toml
+   rp_id = "<DOMAIN>"
+   origin = "https://<DOMAIN>"
+   hosts = ["<DOMAIN>"]
+   ```
+
+5. Check it: `/srv/ninja-admin-hub/current/ninja-admin-hub --check --config /etc/ninja-admin/hub.toml`
+6. A passkey is bound to its name, and a setup code registers only while there
+   are no passkeys. Stop the hub and forget them, as the hub's own user so that
+   the database files keep their owner:
+
+   ```sh
+   systemctl stop ninja-admin-hub
+   runuser -u ninja-admin -- /srv/ninja-admin-hub/current/ninja-admin-hub --forget-passkeys --config /etc/ninja-admin/hub.toml
+   ```
+
+7. Make a fresh setup code as in section 6 (replace an old
+   `NINJA_ADMIN_HUB_SETUP_CODE_SHA256` line if one is left), then
+   `systemctl start ninja-admin-hub` and check `curl -s http://127.0.0.1:8480/readyz`.
+   The hub answers on the new name only after the `[auth]` edit and this start.
+8. Register the passkey at `https://<DOMAIN>`. Then delete the setup code line
+   from the env file, run `systemctl restart ninja-admin-hub`, and delete the old
+   passkey from your password manager.
+
+**If certbot fails,** Tailscale Serve and the hub's nginx site are unchanged (the
+packages, the sysctl and the hook are already in place), and the same command can be run again. Check that the token is for
+this zone and may edit DNS. A DNSSEC error means the zone's DS record at the
+registrar does not match the DNS host's key; fix that there first. Let's Encrypt
+limits failed attempts per hour, so fix the cause before you try again.
+
+**Renewal.** certbot's timer renews the certificate, and the hook
+`/etc/letsencrypt/renewal-hooks/deploy/reload-nginx` reloads nginx. Check with
+`systemctl list-timers certbot.timer` and `certbot renew --dry-run`.
+
+**Unchanged.** The health check, the deploy smoke and the admin listener use
+`127.0.0.1:8480` and the tailnet IP, so they work as before. `install-hub.sh
+--domain` writes the nginx site again on every run, so keep no hand edits in it.
+
+**To undo.** Restore the backup (`cp -p /etc/ninja-admin/hub.toml.bak
+/etc/ninja-admin/hub.toml`), stop the hub and run the `--forget-passkeys` command
+again, remove the nginx site (`rm /etc/nginx/sites-enabled/ninja-admin
+/etc/nginx/sites-available/ninja-admin`) and run `systemctl disable --now nginx`,
+then `tailscale serve --bg --https=443 http://127.0.0.1:8480`, make a setup code
+and register again as in section 6. Optionally run `certbot delete --cert-name
+<DOMAIN>`, remove `/root/.secrets/cloudflare.ini`, revoke the token in Cloudflare
+and delete the DNS record.
+
 ## Known limits
 
 - With no staging, the deploy board's "behind" mark (which needs
@@ -206,3 +303,7 @@ a new release fails its health check.
   environment limited to `main`, GitHub refuses that job.
 - Not run end to end: `pct`, `pveam`, apt, Tailscale, systemd, sshd and
   `ninja-actions`' host scripts were read but not run.
+- Also read but not run: nginx, certbot and its Cloudflare plugin, the sysctl
+  inside the container, the output of `tailscale serve status --json`, and
+  `pct exec` handing back the inner exit status (which `proxmox-setup.sh --domain`
+  relies on to tell an unfinished domain setup, status 3, from other failures).

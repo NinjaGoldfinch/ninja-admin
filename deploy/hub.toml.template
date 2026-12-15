@@ -4,7 +4,8 @@
 # exists, so edit it by hand from here on.
 
 [server]
-# The main listener, behind Tailscale Serve: /healthz, /readyz and the UI.
+# The main listener, behind Tailscale Serve or (with install-hub.sh --domain)
+# nginx on the tailnet address: /healthz, /readyz and the UI.
 listen = "127.0.0.1:8480"
 # The admin listener binds the container's own tailnet address.
 admin_listen = "@TAILNET_IPV4@:8481"
@@ -12,7 +13,8 @@ admin_listen = "@TAILNET_IPV4@:8481"
 [storage]
 database = "/var/lib/ninja-admin/hub.sqlite3"
 
-# Passkey sign-in. rp_id is the full MagicDNS name that the browser uses.
+# Passkey sign-in. rp_id is the full name that the browser uses: the MagicDNS name,
+# or the owner's own name with install-hub.sh --domain.
 [auth]
 rp_id = "@TAILNET_NAME@"
 origin = "https://@TAILNET_NAME@"

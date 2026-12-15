@@ -1,11 +1,13 @@
 #!/bin/sh
 # Creates the hub's unprivileged Debian LXC container on a Proxmox host, joins
 # it to your tailnet, installs the hub's user, config and unit inside it, and
-# publishes it over HTTPS with Tailscale Serve. Run it once, as root, on the
-# Proxmox host, from a copy of the repository's deploy/ folder.
+# publishes it over HTTPS with Tailscale Serve, or with --domain through nginx
+# under your own name. Run it once, as root, on the Proxmox host, from a copy of
+# the repository's deploy/ folder.
 #
 # Usage:
 #   ./proxmox-setup.sh --deploy-key '<ssh public key line>' [options]
+#   ./proxmox-setup.sh --deploy-key '<ssh public key line>' --domain <name> [--email <address>] [options]
 #
 # Options:
 #   --deploy-key <line>   the public half of the deploy key (required): one line
@@ -19,13 +21,22 @@
 #   --ip <cidr>,gw=<ip>   static address, for example 192.168.1.50/24,gw=192.168.1.1
 #                         (default: dhcp). The deploy host name in GitHub names
 #                         this address, so give it a fixed one
+#   --domain <name>       use your own name instead of Tailscale Serve: a lower-case
+#                         DNS name of at least two labels, not under ts.net. nginx
+#                         in the container ends TLS on the tailnet address with a
+#                         Let's Encrypt certificate (certbot, Cloudflare DNS
+#                         challenge). Asks at a second hidden prompt for a
+#                         Cloudflare API token, and prints the DNS record to
+#                         create (an A record, DNS only) at the end
+#   --email <address>     the contact address of the Let's Encrypt account (only
+#                         with --domain)
 #   --memory <MiB>        memory limit (default: 512)
 #   --disk <GiB>          root disk size (default: 8)
 #   -h, --help            show this text
 #
-# The Tailscale auth key is typed at a hidden prompt and reaches the container
-# through a root-only file that is removed straight after; it is never on a
-# command line or in the output. The single-quoted blocks below are scripts that
+# The Tailscale auth key, and with --domain the Cloudflare token, are typed at
+# hidden prompts and reach the container through root-only files that are
+# removed straight after; they are never on a command line or in the output. The single-quoted blocks below are scripts that
 # run inside the container.
 
 # shellcheck disable=SC2016
@@ -45,7 +56,7 @@ die() { err "$*"; exit 1; }
 # One clean-up for every exit path, set once and never reset. It turns echo
 # back on, removes the key file here, the throwaway files, and (best effort) the
 # key file in the container, and says what to do if a step failed.
-keyfile='' echo_off=no ctid='' created=no pushed=no finished=no step='checking the options'
+keyfile='' cffile='' echo_off=no ctid='' created=no pushed=no finished=no step='checking the options'
 cleanup() {
     rc=$?
     if [ "$echo_off" = yes ]; then
@@ -53,6 +64,9 @@ cleanup() {
     fi
     if [ -n "$keyfile" ]; then
         rm -f "$keyfile"
+    fi
+    if [ -n "$cffile" ]; then
+        rm -f "$cffile"
     fi
     if [ "$pushed" = yes ]; then
         pct exec "$ctid" -- rm -f /root/.ninja-admin-ts-key < /dev/null > /dev/null 2>&1 || true
@@ -76,7 +90,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 deploy_key='' hostname=ninja-admin storage=local-lvm tstorage=local bridge=vmbr0
-ip=dhcp memory=512 disk=8
+ip=dhcp memory=512 disk=8 domain='' domain_given=no email='' email_given=no
 need_value() { [ "$1" -ge 2 ] || usage_err "$2 needs a value"; }
 while [ $# -gt 0 ]; do
     case $1 in
@@ -89,6 +103,8 @@ while [ $# -gt 0 ]; do
         --ip) need_value $# "$1"; shift; ip=$1 ;;
         --memory) need_value $# "$1"; shift; memory=$1 ;;
         --disk) need_value $# "$1"; shift; disk=$1 ;;
+        --domain) need_value $# "$1"; shift; domain=$1 domain_given=yes ;;
+        --email) need_value $# "$1"; shift; email=$1 email_given=yes ;;
         -h | --help)
             awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
             exit 0
@@ -128,13 +144,53 @@ esac
 printf '%s' "$deploy_key" | grep -Eqx '(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com) [A-Za-z0-9+/]+=* ?[A-Za-z0-9@._+-]*' \
     || usage_err "--deploy-key must be one public key line, for example 'ssh-ed25519 AAAA... ci-ninja-admin-hub-prod'"
 
+# A lower-case DNS name: at least two labels, each 1 to 63 characters of a-z,
+# 0-9 and '-' that does not start or end with '-', at most 253 characters in
+# all, a last label that is not all digits (no IP address), and not under ts.net.
+check_domain() {
+    d=$1
+    case $d in
+        '' | *[!a-z0-9.-]* | .* | *. | *..*) return 1 ;;
+        ts.net | *.ts.net) return 1 ;;
+        *.*) ;;
+        *) return 1 ;;
+    esac
+    [ "${#d}" -le 253 ] || return 1
+    oldifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $d
+    IFS=$oldifs
+    for label in "$@"; do
+        case $label in
+            -* | *-) return 1 ;;
+        esac
+        [ "${#label}" -le 63 ] || return 1
+    done
+    case $label in
+        *[!0-9]*) return 0 ;;
+    esac
+    return 1
+}
+if [ "$domain_given" = yes ]; then
+    check_domain "$domain" || usage_err "--domain must be a lower-case DNS name of at least two labels, not under ts.net (for example admin.<DOMAIN>)"
+fi
+if [ "$email_given" = yes ]; then
+    [ "$domain_given" = yes ] || usage_err "--email only goes with --domain"
+    case $email in
+        '' | *[[:space:]]* | -*) usage_err "--email must be one address such as <EMAIL>, with no spaces" ;;
+    esac
+    printf '%s' "$email" | grep -Eqx '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]+' \
+        || usage_err "--email must be one address such as <EMAIL>"
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     die "run as root on the Proxmox host"
 fi
 for cmd in pct pveam pvesh; do
     command -v "$cmd" > /dev/null 2>&1 || die "$cmd not found; this runs on a Proxmox VE host"
 done
-for f in install-hub.sh hub.toml.template env.example ninja-admin-hub.service; do
+for f in install-hub.sh hub.toml.template env.example ninja-admin-hub.service nginx-ninja-admin.conf.template; do
     [ -f "$here/$f" ] || die "$here/$f is missing; run this from the repository's deploy/ folder"
 done
 if [ -z "$ctid" ]; then
@@ -169,6 +225,23 @@ keyfile=$(mktemp /root/.ninja-admin-ts-key.XXXXXX)
 printf '%s' "$secret" > "$keyfile"
 [ "$(stat -c %a "$keyfile")" = 600 ] || die "$keyfile is not mode 0600"
 secret=''
+
+# With --domain: the Cloudflare token for certbot, in its own root-only file.
+if [ "$domain_given" = yes ]; then
+    echo "Make a Cloudflare API token too: the template \"Edit zone DNS\", limited to the one zone"
+    echo "that holds the name (see docs/DEPLOY.md, \"Your own domain\")."
+    prompt_secret "Cloudflare API token (input hidden): "
+    case $secret in
+        *[!A-Za-z0-9_-]*) usage_err "that does not look like a Cloudflare API token (20 to 200 letters, digits, '_' or '-')" ;;
+    esac
+    if [ "${#secret}" -lt 20 ] || [ "${#secret}" -gt 200 ]; then
+        usage_err "that does not look like a Cloudflare API token (20 to 200 letters, digits, '_' or '-')"
+    fi
+    cffile=$(mktemp /root/.ninja-admin-cf.XXXXXX)
+    printf 'dns_cloudflare_api_token = %s\n' "$secret" > "$cffile"
+    [ "$(stat -c %a "$cffile")" = 600 ] || die "$cffile is not mode 0600"
+    secret=''
+fi
 
 # in_ct runs a fixed script inside the container with stdin closed. No value
 # and no secret is ever put into the script text: values are passed as
@@ -273,24 +346,53 @@ fi
 pct exec "$ctid" -- rm -f /root/.ninja-admin-ts-key < /dev/null
 pushed=no
 
+if [ -n "$cffile" ]; then
+    step="copying the Cloudflare token"
+    in_ct 'install -d -m 0700 /root/.secrets'
+    pct push "$ctid" "$cffile" /root/.secrets/cloudflare.ini --perms 0600 --user 0 --group 0
+    rm -f "$cffile"
+    cffile=''
+fi
+
 # ---- the hub's files ---------------------------------------------------------
 step="copying the deploy files"
 echo "Copying the deploy files and running install-hub.sh..."
 in_ct 'mkdir -p /root/ninja-admin-deploy'
 pct push "$ctid" "$here/install-hub.sh" /root/ninja-admin-deploy/install-hub.sh --perms 0755
-for f in hub.toml.template env.example ninja-admin-hub.service; do
+for f in hub.toml.template env.example ninja-admin-hub.service nginx-ninja-admin.conf.template; do
     pct push "$ctid" "$here/$f" "/root/ninja-admin-deploy/$f" --perms 0644
 done
 step="running install-hub.sh"
-pct exec "$ctid" -- sh /root/ninja-admin-deploy/install-hub.sh --hostname "$hostname" --deploy-key "$deploy_key" < /dev/null
+# The domain and the email travel as their own arguments, never inside a string.
+# Status 3 from install-hub.sh means the hub is installed and only the domain
+# setup (nginx, certbot) stopped: that is reported at the end.
+set --
+if [ "$domain_given" = yes ]; then
+    set -- --domain "$domain"
+    if [ "$email_given" = yes ]; then
+        set -- "$@" --email "$email"
+    fi
+fi
+install_rc=0
+pct exec "$ctid" -- sh /root/ninja-admin-deploy/install-hub.sh --hostname "$hostname" --deploy-key "$deploy_key" "$@" < /dev/null || install_rc=$?
+domain_unfinished=no
+if [ "$install_rc" -ne 0 ]; then
+    if [ "$domain_given" = yes ] && [ "$install_rc" -eq 3 ]; then
+        domain_unfinished=yes
+    else
+        exit "$install_rc"
+    fi
+fi
 
 # ---- Tailscale Serve ---------------------------------------------------------
-step="setting up Tailscale Serve"
-echo "Publishing the hub on the tailnet with Tailscale Serve..."
 serve_ok=yes
-pct exec "$ctid" -- timeout 60 tailscale serve --bg --https=443 http://127.0.0.1:8480 < /dev/null > /dev/null 2>&1 || serve_ok=no
-if [ "$serve_ok" = yes ]; then
-    pct exec "$ctid" -- tailscale serve status --json < /dev/null 2> /dev/null | grep -q '127.0.0.1:8480' || serve_ok=no
+if [ -z "$domain" ]; then
+    step="setting up Tailscale Serve"
+    echo "Publishing the hub on the tailnet with Tailscale Serve..."
+    pct exec "$ctid" -- timeout 60 tailscale serve --bg --https=443 http://127.0.0.1:8480 < /dev/null > /dev/null 2>&1 || serve_ok=no
+    if [ "$serve_ok" = yes ]; then
+        pct exec "$ctid" -- tailscale serve status --json < /dev/null 2> /dev/null | grep -q '127.0.0.1:8480' || serve_ok=no
+    fi
 fi
 
 # ---- the summary -------------------------------------------------------------
@@ -301,10 +403,19 @@ tailnet_name=${tailnet_name%.}
 lan_ip=$(pct exec "$ctid" -- ip -4 -o addr show eth0 < /dev/null 2> /dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
 hostkey=$(pct exec "$ctid" -- cat /etc/ssh/ssh_host_ed25519_key.pub < /dev/null 2> /dev/null | awk '{ print $1 " " $2; exit }')
 
+tailnet_ip=''
+if [ -n "$domain" ]; then
+    tailnet_ip=$(pct exec "$ctid" -- tailscale ip -4 < /dev/null 2> /dev/null | head -n 1)
+fi
+
 echo
 echo "Container:      $ctid"
 echo "Tailnet name:   ${tailnet_name:-<not read>}"
 echo "LAN address:    ${lan_ip:-<not read>}"
+if [ -n "$domain" ]; then
+    echo
+    echo "Create a DNS record $domain A ${tailnet_ip:-<tailnet IP>}, DNS only, before opening https://$domain."
+fi
 echo
 echo "Next steps (docs/DEPLOY.md has the detail):"
 echo "  1. In the GitHub repository's prod environment, set the variables:"
@@ -322,7 +433,22 @@ echo "  3. Push the first signed v* tag and approve the prod deploy."
 echo "  4. Register the first passkey: the steps are printed by install-hub.sh and are in"
 echo "     docs/DEPLOY.md."
 
-if [ "$serve_ok" = no ]; then
+if [ "$domain_unfinished" = yes ]; then
+    {
+        echo
+        echo "The certificate and nginx are NOT set up. The hub itself is installed. To finish:"
+        echo "  pct enter $ctid"
+        if [ "$email_given" = yes ]; then
+            echo "  sh /root/ninja-admin-deploy/install-hub.sh --domain $domain --email $email"
+        else
+            echo "  sh /root/ninja-admin-deploy/install-hub.sh --domain $domain"
+        fi
+        echo "(it is safe to run again, and does not ask for the Cloudflare token again)"
+    } >&2
+    finished=yes
+    exit 1
+fi
+if [ -z "$domain" ] && [ "$serve_ok" = no ]; then
     {
         echo
         echo "Tailscale Serve is NOT set up. Usually HTTPS certificates are off for the tailnet:"

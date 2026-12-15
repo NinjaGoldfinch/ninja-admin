@@ -123,6 +123,8 @@ Status: Answered. The hub runs in its own container on the owner's Proxmox box a
 
 2026-12-15: the repository is to be made private, where GitHub Pro does not enforce an environment's reviewers, so tags publish only and the owner starts each prod deploy by hand with `deploy.yml`.
 
+2026-12-15: the hub may use the owner's own name on its tailnet address (nginx and Let's Encrypt via Cloudflare DNS) instead of Tailscale Serve; it stays tailnet only.
+
 ### O3
 
 Confirm D8, the language.

@@ -1,9 +1,10 @@
 mod common;
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::Write;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::http::{Request, header};
@@ -17,16 +18,52 @@ use tower::ServiceExt;
 const TOKEN: &str = "read-token-placeholder";
 const WRONG: &str = "wrong-token-placeholder";
 
-struct Buf(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Appends to this thread's log buffer.
+struct Buf;
 
 impl Write for Buf {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
+        LOG.with_borrow_mut(|l| l.extend_from_slice(b));
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Installs one global TRACE subscriber, once. Under `cargo test` all tests of
+/// a file are threads of one process, and a test thread with no subscriber can
+/// register a callsite and make tracing cache its interest as off. A global
+/// subscriber means no callsite is ever cached as off. Its writer appends to a
+/// thread-local buffer, so each test's log stays its own and counts such as
+/// "warns once" stay exact. `#[tokio::test]` uses the current-thread runtime,
+/// so everything a test logs, spawned tasks included, is written on its own
+/// thread.
+fn install_log() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(|| Buf)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+    });
+}
+
+/// Installs the subscriber if needed and clears this thread's log.
+fn capture() {
+    install_log();
+    LOG.with_borrow_mut(Vec::clear);
+}
+
+/// This thread's log since `capture()`.
+fn captured() -> String {
+    LOG.with_borrow(|l| String::from_utf8(l.clone()).unwrap())
 }
 
 /// The binary with none of the GitHub App variables, so that a test never
@@ -61,14 +98,7 @@ async fn call(router: axum::Router, path: &str, token: Option<&str>) {
 
 #[tokio::test]
 async fn token_and_digest_never_reach_the_log() {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || Buf(writer.clone()))
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    capture();
 
     let dir = common::test_dir("secrets_log");
     let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
@@ -81,7 +111,7 @@ async fn token_and_digest_never_reach_the_log() {
     call(hub.admin.clone(), "/admin/v1/status", None).await;
     call(hub.public.clone(), "/readyz", None).await;
 
-    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let log = captured();
     assert!(log.contains("admin read token is set"), "{log}");
     for needle in [TOKEN, WRONG, digest.as_str(), &digest[..16], &digest[48..]] {
         assert!(!log.contains(needle), "log holds {needle}");
@@ -285,21 +315,14 @@ fn a_bad_value_is_an_error_naming_the_variable_and_never_the_value() {
 
 #[tokio::test]
 async fn startup_warns_once_without_an_app_and_runs_the_collector_with_one() {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || Buf(writer.clone()))
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    capture();
     let dir = common::test_dir("secrets_startup_app");
     let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
 
     let none = Secrets::from_lookup(|_| None).unwrap();
     let hub = hub::startup(&config, &none).unwrap();
     assert!(!hub.runs_github());
-    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let log = captured();
     let warnings: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("GitHub App is not set"))
@@ -317,7 +340,7 @@ async fn startup_warns_once_without_an_app_and_runs_the_collector_with_one() {
     let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
     let hub = hub::startup(&config, &set).unwrap();
     assert!(hub.runs_github());
-    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let log = captured();
     assert!(log.contains("GitHub collector runs"), "{log}");
     for secret in [CLIENT_ID, key.as_str()] {
         assert!(!log.contains(secret), "{log}");
@@ -543,6 +566,7 @@ fn binary_check_says_how_many_services_and_never_a_token() {
 
 #[tokio::test]
 async fn startup_gives_the_github_collector_the_services_and_builds_the_poller() {
+    install_log();
     let dir = common::test_dir("secrets_startup_services");
     let config = with_services(&dir);
     let key = common::key_b64();
@@ -564,6 +588,7 @@ async fn startup_gives_the_github_collector_the_services_and_builds_the_poller()
 
 #[tokio::test]
 async fn startup_with_an_admin_url_and_no_token_is_an_error_not_a_panic() {
+    install_log();
     let dir = common::test_dir("secrets_startup_no_token");
     let config = with_services(&dir);
     let secrets = Secrets::from_lookup(|_| None).unwrap();
@@ -574,6 +599,8 @@ async fn startup_with_an_admin_url_and_no_token_is_an_error_not_a_panic() {
 
 #[tokio::test]
 async fn startup_with_no_service_runs_no_poller_and_clears_old_rows() {
+    install_log();
+    install_log();
     let dir = common::test_dir("secrets_startup_no_services");
     let config = Config::parse(&common::config_text(&dir.join("hub.sqlite3")), "t").unwrap();
     {
@@ -594,19 +621,12 @@ async fn startup_with_no_service_runs_no_poller_and_clears_old_rows() {
 
 #[tokio::test]
 async fn startup_logs_counts_but_no_token_or_url() {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || Buf(writer.clone()))
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    capture();
     let dir = common::test_dir("secrets_startup_services_log");
     let config = with_services(&dir);
     let secrets = secrets_with(&config, Some(SERVICE_TOKEN)).unwrap();
     let _hub = hub::startup(&config, &secrets).unwrap();
-    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let log = captured();
     assert!(log.contains("contract poller runs"), "{log}");
     for secret in [SERVICE_TOKEN, "riot-proxy:9000", "admin/v1"] {
         assert!(!log.contains(secret), "{log}");

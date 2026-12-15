@@ -323,7 +323,7 @@ Read: `docs/ARCHITECTURE.md` (Security). After: P1-07. Checked by: the gate.
       or refused.
 - [x] A route marked step-up refuses a session whose last passkey check is
       older than ten minutes.
-- [ ] The Audit screen lists the rows, newest first. The hub's `GET /api/audit`
+- [x] The Audit screen lists the rows, newest first. The hub's `GET /api/audit`
       is done; the Audit screen is a follow-up task in `web/`.
 - [x] No secret value can reach an audit row; a test proves it.
 

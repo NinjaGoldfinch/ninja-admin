@@ -533,8 +533,9 @@ pub fn refusal_status(r: Refusal) -> StatusCode {
         Refusal::AlreadyLive
         | Refusal::UnderWay
         | Refusal::NotPassedStaging
-        | Refusal::StatusesUnknown
-        | Refusal::StepUpRequired => StatusCode::CONFLICT,
+        | Refusal::StatusesUnknown => StatusCode::CONFLICT,
+        // The handler answers this one with `auth::step_up_required()`.
+        Refusal::StepUpRequired => StatusCode::FORBIDDEN,
     }
 }
 
@@ -673,6 +674,14 @@ impl Dispatch {
         Ok((board, branch))
     }
 
+    fn attempt_allowed(&self, now_ms: u64) -> bool {
+        let list = lock(&self.attempts);
+        list.iter()
+            .filter(|t| now_ms.saturating_sub(**t) < 60_000)
+            .count()
+            < ATTEMPTS_PER_MINUTE
+    }
+
     fn take_attempt(&self, now_ms: u64) -> bool {
         let mut list = lock(&self.attempts);
         while list
@@ -781,11 +790,12 @@ impl Dispatch {
         if env_ok && is_release_tag(&b.version) {
             let (svc, env) = (service.clone(), b.env.clone());
             match self
-                .on_db(move |d| Self::read_inputs(d, &svc, &env, now).map_err(str::to_string))
+                .on_db(move |d| Ok(Self::read_inputs(d, &svc, &env, now)))
                 .await
             {
-                Ok(read) => (row, branch) = read,
-                Err(()) => {
+                Ok(Ok(read)) => (row, branch) = read,
+                Err(()) => return Self::unavailable(base).into_response(),
+                Ok(Err(_)) => {
                     return Answer::check_failed(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "board_stale",
@@ -851,7 +861,7 @@ impl Dispatch {
             }
             break_glass = Some(reason.as_str().to_string());
         }
-        if !self.take_attempt(now) {
+        if !self.attempt_allowed(now) {
             return Answer::refused(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error": "rate_limited"}),
@@ -872,7 +882,10 @@ impl Dispatch {
             .on_db(move |d| d.dispatch_insert(&rid, &svc, &env, &ver, who, now))
             .await;
         match inserted {
-            Ok(Inserted::New) => {}
+            Ok(Inserted::New) => {
+                // Only a request that goes on to ask for a token counts.
+                self.take_attempt(now);
+            }
             Ok(Inserted::Repeat(rec)) => return self.repeat(&rec, service, &b).into_response(),
             Ok(Inserted::Live) => {
                 return Answer::check_failed(StatusCode::CONFLICT, "under_way", summary)
@@ -1139,6 +1152,11 @@ impl Dispatch {
 
     async fn follow_one(&self, backend: &dyn Backend, row: &StoredDispatch, now_ms: u64) -> Step {
         let age = now_ms.saturating_sub(u64::try_from(row.created_at_ms).unwrap_or(0));
+        // A dispatch in flight belongs to its handler, which stores the answer;
+        // only `resume` turns a row left in `dispatching` by a stop into `lost`.
+        if row.state == RunState::Dispatching.as_str() {
+            return Step::Same;
+        }
         let (Some(repo), Some(run_id)) = (self.service_repo(row), row.run_id) else {
             return Step::To(RunState::Lost);
         };

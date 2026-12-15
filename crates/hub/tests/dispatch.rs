@@ -360,7 +360,16 @@ async fn every_refusal_has_a_fixed_status_and_a_check_failed_row() {
     // Every refusal of the checks has a fixed status.
     for refusal in Refusal::ALL {
         let s = hub::dispatch::refusal_status(refusal).as_u16();
-        assert!(s == 409 || s == 422, "{}", refusal.name());
+        let want = if refusal == Refusal::StepUpRequired {
+            403
+        } else {
+            0
+        };
+        assert!(
+            s == want || (want == 0 && (s == 409 || s == 422)),
+            "{}",
+            refusal.name()
+        );
     }
 }
 
@@ -1079,4 +1088,27 @@ async fn token_and_dispatch_answers_map_to_errors_and_nothing_is_sent_twice() {
     bad.workflow = "../x.yml";
     assert_eq!(t.dispatch(&bad).await.unwrap_err(), DispatchError::BadName);
     assert!(wire.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_follower_leaves_a_dispatch_in_flight_alone() {
+    let r = Rig::new("dispatch_follow_in_flight").await;
+    *r.backend.hold.lock().unwrap() = true;
+    let body = deploy_body("riot-proxy", "staging", "v1.4.0", 1);
+    let first = tokio::spawn({
+        let (router, cookie, body) = (r.hub.public.clone(), r.cookie.clone(), body.clone());
+        async move { common::post_as(&router, "/api/deploys", Some(&cookie), &body).await }
+    });
+    r.backend.entered.notified().await;
+    r.hub.dispatch.pass(now(&r) + 5_000).await;
+    r.hub.dispatch.pass(now(&r) + 10_000).await;
+    assert_eq!(r.state_of(&rid(1)).as_deref(), Some("dispatching"));
+    r.backend.release.notify_one();
+    let first = first.await.unwrap();
+    assert_eq!(first.status, StatusCode::ACCEPTED);
+    assert_eq!(r.state_of(&rid(1)).as_deref(), Some("queued"));
+    assert_eq!(count(&r, "SELECT run_id FROM dispatches"), 7000);
+    let again = r.post(&body).await;
+    assert_eq!((again.status, again.text()), (first.status, first.text()));
+    assert_eq!(r.backend.dispatches().len(), 1);
 }

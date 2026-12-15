@@ -674,14 +674,16 @@ impl Dispatch {
         Ok((board, branch))
     }
 
-    fn attempt_allowed(&self, now_ms: u64) -> bool {
-        let list = lock(&self.attempts);
-        list.iter()
-            .filter(|t| now_ms.saturating_sub(**t) < 60_000)
-            .count()
-            < ATTEMPTS_PER_MINUTE
+    /// Gives a reserved slot back (one timestamp equal to `now_ms`).
+    fn release_attempt(&self, now_ms: u64) {
+        let mut list = lock(&self.attempts);
+        if let Some(i) = list.iter().rposition(|t| *t == now_ms) {
+            list.remove(i);
+        }
     }
 
+    /// Checks the window and takes a slot in one step, so requests that run
+    /// at the same time cannot pass the limit together.
     fn take_attempt(&self, now_ms: u64) -> bool {
         let mut list = lock(&self.attempts);
         while list
@@ -861,7 +863,9 @@ impl Dispatch {
             }
             break_glass = Some(reason.as_str().to_string());
         }
-        if !self.attempt_allowed(now) {
+        // Reserve the slot before the insert; give it back when no token
+        // request follows.
+        if !self.take_attempt(now) {
             return Answer::refused(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error": "rate_limited"}),
@@ -882,16 +886,20 @@ impl Dispatch {
             .on_db(move |d| d.dispatch_insert(&rid, &svc, &env, &ver, who, now))
             .await;
         match inserted {
-            Ok(Inserted::New) => {
-                // Only a request that goes on to ask for a token counts.
-                self.take_attempt(now);
+            Ok(Inserted::New) => {}
+            Ok(Inserted::Repeat(rec)) => {
+                self.release_attempt(now);
+                return self.repeat(&rec, service, &b).into_response();
             }
-            Ok(Inserted::Repeat(rec)) => return self.repeat(&rec, service, &b).into_response(),
             Ok(Inserted::Live) => {
+                self.release_attempt(now);
                 return Answer::check_failed(StatusCode::CONFLICT, "under_way", summary)
                     .into_response();
             }
-            Err(()) => return Self::unavailable(summary).into_response(),
+            Err(()) => {
+                self.release_attempt(now);
+                return Self::unavailable(summary).into_response();
+            }
         }
 
         let job = Job {

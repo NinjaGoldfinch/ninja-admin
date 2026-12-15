@@ -360,16 +360,19 @@ async fn every_refusal_has_a_fixed_status_and_a_check_failed_row() {
     // Every refusal of the checks has a fixed status.
     for refusal in Refusal::ALL {
         let s = hub::dispatch::refusal_status(refusal).as_u16();
-        let want = if refusal == Refusal::StepUpRequired {
-            403
-        } else {
-            0
+        let want = match refusal {
+            Refusal::StepUpRequired => 403,
+            Refusal::AlreadyLive
+            | Refusal::UnderWay
+            | Refusal::NotPassedStaging
+            | Refusal::StatusesUnknown => 409,
+            Refusal::NoDeploy
+            | Refusal::Environment
+            | Refusal::Version
+            | Refusal::NoGate
+            | Refusal::BreakGlassReason => 422,
         };
-        assert!(
-            s == want || (want == 0 && (s == 409 || s == 422)),
-            "{}",
-            refusal.name()
-        );
+        assert_eq!(s, want, "{}", refusal.name());
     }
 }
 
@@ -746,6 +749,38 @@ async fn no_more_than_ten_token_requests_a_minute() {
         .post(&deploy_body("riot-proxy", "staging", "v1.4.0", 12))
         .await;
     assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn requests_across_pairs_at_the_limit_cannot_pass_it_together() {
+    let r = Rig::new("dispatch_attempt_race").await;
+    *r.backend.dispatch_answer.lock().unwrap() = Err(DispatchError::Refused(422));
+    for n in 1..=9 {
+        let res = r
+            .post(&deploy_body("riot-proxy", "staging", "v1.4.0", n))
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{n}");
+    }
+    *r.backend.hold.lock().unwrap() = true;
+    let spawn_post = |env: &'static str, n: u32| {
+        let (router, cookie) = (r.hub.public.clone(), r.cookie.clone());
+        tokio::spawn(async move {
+            let body = deploy_body("riot-proxy", env, "v1.4.0", n);
+            common::post_as(&router, "/api/deploys", Some(&cookie), &body).await
+        })
+    };
+    // Two different pairs at once with one slot left: one takes it and is
+    // held at GitHub, the other is refused without a call or a row.
+    let a = spawn_post("staging", 10);
+    let b = spawn_post("prod", 11);
+    r.backend.entered.notified().await;
+    r.backend.release.notify_one();
+    let (a, b) = (a.await.unwrap(), b.await.unwrap());
+    let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [429, 502]);
+    assert_eq!(r.backend.dispatches().len(), 10);
+    assert_eq!(count(&r, "SELECT count(*) FROM dispatches"), 10);
 }
 
 #[tokio::test]

@@ -5,12 +5,13 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::io::Write;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -58,12 +59,61 @@ struct Rig {
     path: std::path::PathBuf,
 }
 
+thread_local! {
+    static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Appends to this thread's log buffer.
+struct Buf;
+
+impl Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        LOG.with_borrow_mut(|l| l.extend_from_slice(b));
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Installs one global TRACE subscriber, once. Under `cargo test` all tests of
+/// a file are threads of one process, and a test thread with no subscriber can
+/// register a callsite and make tracing cache its interest as off. A global
+/// subscriber means no callsite is ever cached as off. Its writer appends to a
+/// thread-local buffer, so each test's log stays its own and counts such as
+/// "warns once" stay exact. `#[tokio::test]` uses the current-thread runtime,
+/// so everything a test logs, spawned tasks included, is written on its own
+/// thread.
+fn install_log() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(|| Buf)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+    });
+}
+
+/// Installs the subscriber if needed and clears this thread's log.
+fn capture() {
+    install_log();
+    LOG.with_borrow_mut(Vec::clear);
+}
+
+/// This thread's log since `capture()`.
+fn captured() -> String {
+    LOG.with_borrow(|l| String::from_utf8(l.clone()).unwrap())
+}
+
 fn rig_with(name: &str, intervals: Intervals, limits: Limits) -> Rig {
     let path = common::test_dir(name).join("hub.sqlite3");
     reopen(path, intervals, limits, T0)
 }
 
 fn reopen(path: std::path::PathBuf, intervals: Intervals, limits: Limits, now: u64) -> Rig {
+    install_log();
     let db = Db::open(&path).unwrap();
     let (feed, pump) = stream::open_with(db.clone(), intervals, now, limits).unwrap();
     let router = stream::router(feed.clone());
@@ -703,34 +753,15 @@ async fn commit_ids_of_forty_and_sixty_four_characters_pass_through() {
     assert_eq!(c.next().await.json()["body"]["sha"], sha256.as_str());
 }
 
-struct Buf(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Buf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn a_body_that_is_not_json_is_skipped_and_logged_without_its_text() {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || Buf(writer.clone()))
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    capture();
     let mut r = rig("stream_not_json");
     let mut c = connect(&r.router).await;
     c.next().await;
     write(&mut r, "repos", "not json BODY-TEXT", T0).await;
     assert!(c.quiet());
-    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let log = captured();
     assert!(log.contains("github") && log.contains("repos"), "{log}");
     assert!(!log.contains("BODY-TEXT"), "{log}");
 }
@@ -739,6 +770,7 @@ async fn a_body_that_is_not_json_is_skipped_and_logged_without_its_text() {
 
 #[tokio::test]
 async fn the_hub_streams_what_its_own_database_gets_and_stops_on_close() {
+    install_log();
     let dir = common::test_dir("stream_hub");
     let text = common::config_text(&dir.join("hub.sqlite3")) + &common::auth_config_text();
     let config = Config::parse(&text, "t").unwrap();

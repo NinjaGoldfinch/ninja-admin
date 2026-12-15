@@ -101,5 +101,5 @@ justfile  CLAUDE.md  README.md  rust-toolchain.toml
 - The hub never holds a token that can write code. The GitHub App has no
   `Contents: write` unless O5 is answered yes.
 - No network in tests.
-- Passkey sign-in and step-up are part of the design but rest on D6, which is
-  Proposed.
+- Passkey sign-in and step-up are part of the design (D6, Agreed on
+  2026-12-15).

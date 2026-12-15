@@ -20,6 +20,118 @@ pub struct Config {
     /// does not run.
     #[serde(default)]
     pub ingest: Option<IngestConfig>,
+    /// Passkey sign-in. Absent: the hub starts, and every `/api` request is
+    /// refused with 401.
+    #[serde(default)]
+    pub auth: Option<AuthConfig>,
+}
+
+/// The `[auth]` table. No field holds a secret.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    /// The WebAuthn relying party id: a lower-case DNS name that is not an IP
+    /// address, or `localhost`.
+    pub rp_id: String,
+    /// What the browser's address bar shows: `https://` and the `rp_id` with an
+    /// optional port that is not 443, or `http://localhost` with an optional
+    /// port that is not 80 when `rp_id` is `localhost`.
+    pub origin: String,
+    /// The `Host` values the hub answers on. Default: the origin's host and
+    /// port.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
+}
+
+fn valid_dns_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 || name.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    let label_ok = |l: &&str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    // A last label of digits only would read as an address.
+    labels.iter().all(label_ok)
+        && !labels
+            .last()
+            .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `host` or `host:port`, with a port in 1..=65535 and no leading zero.
+fn split_port(text: &str) -> Option<(&str, Option<u16>)> {
+    match text.split_once(':') {
+        None => Some((text, None)),
+        Some((host, port)) => {
+            let ok = !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && !port.starts_with('0');
+            let n: u16 = port.parse().ok().filter(|_| ok)?;
+            Some((host, Some(n)))
+        }
+    }
+}
+
+impl AuthConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.rp_id != "localhost" && !valid_dns_name(&self.rp_id) {
+            return Err("auth.rp_id is not a lower-case DNS name or localhost".into());
+        }
+        let bad_origin = || {
+            "auth.origin must be https:// and the rp_id with an optional port that is not 443, \
+             or http://localhost with an optional port that is not 80 when rp_id is localhost"
+                .to_string()
+        };
+        let (secure, rest) = match (
+            self.origin.strip_prefix("https://"),
+            self.origin.strip_prefix("http://"),
+        ) {
+            (Some(rest), _) => (true, rest),
+            (_, Some(rest)) => (false, rest),
+            _ => return Err(bad_origin()),
+        };
+        let (host, port) = split_port(rest).ok_or_else(bad_origin)?;
+        let default_port = if secure { 443 } else { 80 };
+        if host != self.rp_id || port == Some(default_port) {
+            return Err(bad_origin());
+        }
+        if !secure && self.rp_id != "localhost" {
+            return Err(bad_origin());
+        }
+        for h in self.hosts.iter().flatten() {
+            let ok = split_port(h).is_some_and(|(name, _)| {
+                name == "localhost"
+                    || valid_dns_name(name)
+                    || name
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_ipv4())
+            });
+            if !ok {
+                return Err("auth.hosts holds a value that is not a lower-case host[:port]".into());
+            }
+        }
+        if self.hosts.as_ref().is_some_and(Vec::is_empty) {
+            return Err("auth.hosts is empty".into());
+        }
+        Ok(())
+    }
+
+    /// The `Host` values to accept: `hosts`, or the origin's host and port.
+    pub fn accepted_hosts(&self) -> Vec<String> {
+        match &self.hosts {
+            Some(h) => h.clone(),
+            None => vec![
+                self.origin
+                    .split_once("://")
+                    .map_or(self.origin.as_str(), |(_, r)| r)
+                    .to_string(),
+            ],
+        }
+    }
 }
 
 /// The `[ingest]` table. ninja-ingest's read routes take no token, so there is
@@ -93,6 +205,9 @@ impl Config {
         }
         if self.storage.database.as_os_str().is_empty() {
             return Err("storage.database is empty".into());
+        }
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
         }
         registry::validate(&self.services)?;
         Ok(())

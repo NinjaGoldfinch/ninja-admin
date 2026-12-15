@@ -9,3 +9,8 @@ check signatures.
 
 They are read only by tests under `crates/hub/tests`, never by `src`. GitHub may
 raise a secret-scanning notice for them; it is safe to dismiss.
+
+`throwaway-p256-pkcs8.der` is a P-256 key (made with `openssl ecparam -name
+prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -outform DER`). The
+sign-in tests use it as the key of a made-up authenticator. It protects
+nothing: no passkey of the owner is, or was, this key.

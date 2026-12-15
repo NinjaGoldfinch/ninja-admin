@@ -21,7 +21,6 @@ use hub::board::{self, Deriver};
 use hub::config::Config;
 use hub::db::Db;
 use hub::registry::Service;
-use hub::secrets::Secrets;
 use hub::stream::{self, Clock, Intervals, Pump, topic};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -176,6 +175,17 @@ async fn get(router: &Router, path: &str) -> (StatusCode, axum::http::HeaderMap,
     (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
+/// `get` with the right Host and, when given, the session cookie.
+async fn get_as(
+    router: &Router,
+    path: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let r = common::get_as(router, path, cookie).await;
+    let text = r.text();
+    (r.status, r.headers, text)
+}
+
 struct Client(BodyDataStream);
 
 fn parse_event(chunk: &[u8]) -> (String, Value) {
@@ -220,14 +230,20 @@ impl Client {
 }
 
 async fn connect(router: &Router) -> Client {
+    connect_as(router, None).await
+}
+
+/// `/api/stream` with the right Host and, when given, the session cookie.
+async fn connect_as(router: &Router, cookie: Option<&str>) -> Client {
+    let mut req = Request::builder()
+        .uri("/api/stream")
+        .header("host", common::HOST);
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
     let res = router
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/stream")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req.body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -869,11 +885,16 @@ async fn startup_stores_the_rows_before_the_first_snapshot() {
     let text = format!(
         "[server]\nlisten = \"127.0.0.1:18480\"\nadmin_listen = \"127.0.0.1:18481\"\n[storage]\ndatabase = \"{}\"\n{OTHER}",
         dir.join("hub.sqlite3").display()
-    );
+    ) + &common::auth_config_text();
     let config = Config::parse(&text, "t").unwrap();
-    let secrets = Secrets::from_lookup(|_| None).unwrap();
+    let secrets = common::secrets_with_setup_code();
     let hub = hub::startup(&config, &secrets).unwrap();
-    let mut c = connect(&hub.public).await;
+    // Without a session the stream and the board are refused.
+    let (status, _, body) = get_as(&hub.public, "/api/deploys", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.is_empty());
+    let cookie = common::sign_in(&hub).await;
+    let mut c = connect_as(&hub.public, Some(&cookie)).await;
     let (name, snap) = c.next().await;
     assert_eq!(name, "snapshot");
     assert!(
@@ -883,7 +904,7 @@ async fn startup_stores_the_rows_before_the_first_snapshot() {
             .iter()
             .any(|i| i["key"] == "deploys/alpha" && i["topic"] == "deploys")
     );
-    let (status, _, body) = get(&hub.public, "/api/deploys").await;
+    let (status, _, body) = get_as(&hub.public, "/api/deploys", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"alpha\""));
     let (status, _, _) = get(&hub.admin, "/api/deploys").await;

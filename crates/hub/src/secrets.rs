@@ -12,6 +12,9 @@ use crate::sources::github_app::{AppKey, GitHubApp};
 /// The lowercase hex SHA-256 of the hub's own `read` token.
 pub const READ_TOKEN_VAR: &str = "NINJA_ADMIN_HUB_READ_TOKEN_SHA256";
 
+/// The lowercase or uppercase hex SHA-256 of the first-run setup code.
+pub const SETUP_CODE_VAR: &str = "NINJA_ADMIN_HUB_SETUP_CODE_SHA256";
+
 /// The GitHub App's client ID.
 pub const GITHUB_CLIENT_ID_VAR: &str = "NINJA_ADMIN_HUB_GITHUB_CLIENT_ID";
 /// The installation's ID, in digits.
@@ -30,6 +33,8 @@ const GITHUB_VARS: [&str; 3] = [
 pub struct Secrets {
     tokens: Tokens,
     read_token_set: bool,
+    /// The digest of the setup code. The code itself is never held.
+    setup_code: Option<[u8; 32]>,
     github_app: Option<GitHubApp>,
     /// One `read` token for each service that has an `admin_url`, by name.
     service_tokens: HashMap<String, ServiceToken>,
@@ -121,6 +126,8 @@ pub enum SecretsReason {
     NotDigits,
     /// Not a base64 line holding a usable RSA key in a PEM file.
     BadKey,
+    /// Not 64 hex characters.
+    BadDigest,
 }
 
 impl fmt::Display for SecretsReason {
@@ -134,6 +141,7 @@ impl fmt::Display for SecretsReason {
             SecretsReason::BadClientId => f.write_str("is not a valid client ID"),
             SecretsReason::NotDigits => f.write_str("is not a number above zero in digits"),
             SecretsReason::BadKey => f.write_str("is not a base64 line of a usable RSA key"),
+            SecretsReason::BadDigest => f.write_str("is not 64 hex characters"),
         }
     }
 }
@@ -164,13 +172,17 @@ impl Secrets {
         Ok(Secrets {
             tokens,
             read_token_set,
+            setup_code: setup_code(&lookup)?,
             github_app: github_app(&lookup)?,
             service_tokens: HashMap::new(),
         })
     }
 
     pub fn from_env() -> Result<Secrets, SecretsError> {
-        for variable in [READ_TOKEN_VAR].into_iter().chain(GITHUB_VARS) {
+        for variable in [READ_TOKEN_VAR, SETUP_CODE_VAR]
+            .into_iter()
+            .chain(GITHUB_VARS)
+        {
             if std::env::var_os(variable).is_some_and(|v| v.to_str().is_none()) {
                 return Err(SecretsError {
                     variable,
@@ -232,6 +244,15 @@ impl Secrets {
         self.service_tokens.len()
     }
 
+    /// The SHA-256 of the setup code, when the variable is set.
+    pub fn setup_code_digest(&self) -> Option<[u8; 32]> {
+        self.setup_code
+    }
+
+    pub fn setup_code_set(&self) -> bool {
+        self.setup_code.is_some()
+    }
+
     pub fn read_token_set(&self) -> bool {
         self.read_token_set
     }
@@ -264,6 +285,17 @@ impl fmt::Debug for Secrets {
         };
         f.debug_struct("Secrets")
             .field(READ_TOKEN_VAR, &format_args!("{state}"))
+            .field(
+                SETUP_CODE_VAR,
+                &format_args!(
+                    "{}",
+                    if self.setup_code.is_some() {
+                        "<set>"
+                    } else {
+                        "<unset>"
+                    }
+                ),
+            )
             .field("github_app", &format_args!("{app}"))
             .field(
                 "service_tokens",
@@ -314,4 +346,26 @@ fn github_app(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<GitHubA
         installation_id,
         key,
     }))
+}
+
+/// The setup code's digest: 64 hex characters of either case, or unset (blank
+/// is unset). No error holds the value.
+fn setup_code(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<[u8; 32]>, SecretsError> {
+    let Some(value) = lookup(SETUP_CODE_VAR).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let bad = || SecretsError {
+        variable: SETUP_CODE_VAR,
+        reason: SecretsReason::BadDigest,
+    };
+    let hex = value.trim().as_bytes();
+    if hex.len() != 64 {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(hex.chunks(2)) {
+        let nibble = |c: u8| char::from(c).to_digit(16).ok_or_else(bad);
+        *byte = u8::try_from(nibble(pair[0])? * 16 + nibble(pair[1])?).map_err(|_| bad())?;
+    }
+    Ok(Some(out))
 }

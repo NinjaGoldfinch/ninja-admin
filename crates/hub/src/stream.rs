@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -594,10 +594,44 @@ pub fn spawn(pump: Pump) {
     tokio::spawn(pump.run(SystemClock, rx));
 }
 
-async fn handler(State(feed): State<Feed>, headers: HeaderMap) -> Response {
-    let last = headers.get("last-event-id").and_then(|v| v.to_str().ok());
+/// A stream that ends when its session is gone. It polls the wait first, so an
+/// ended session stops the stream before another event is sent.
+struct SessionBound {
+    inner: ClientStream,
+    gone: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Stream for SessionBound {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = Pin::into_inner(self);
+        let Some(gone) = this.gone.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if gone.as_mut().poll(cx).is_ready() {
+            this.gone = None;
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut this.inner).poll_next(cx)
+    }
+}
+
+async fn handler(State(feed): State<Feed>, req: axum::extract::Request) -> Response {
+    let last = req
+        .headers()
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok());
+    let guard = req.extensions().get::<crate::auth::SessionGuard>().cloned();
     match feed.connect(last) {
-        Ok(stream) => Sse::new(stream).into_response(),
+        Ok(stream) => match guard {
+            Some(g) => Sse::new(SessionBound {
+                inner: stream,
+                gone: Some(g.until_gone()),
+            })
+            .into_response(),
+            None => Sse::new(stream).into_response(),
+        },
         Err(Refused::Closed) => {
             (StatusCode::SERVICE_UNAVAILABLE, "the hub is stopping").into_response()
         }

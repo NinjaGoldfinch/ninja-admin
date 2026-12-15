@@ -95,12 +95,15 @@ shown, and at most 64 hosts are read (the registry's first, then the list's).
 After a restart the last views come back from the rows, and rows of hosts no
 longer listed or named are removed.
 
-The other tables are still proposed:
+Migration 3 (P1-07) adds `passkeys` (credential id, the 65-byte public key, the
+signature counter and two times) and `sessions` (the SHA-256 of the session id
+as the key, the passkey, and the created, last-seen and step-up times). The
+user handle is in `meta` under `auth.user_handle`. The other tables are still
+proposed:
 
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
   for a limited time.
 - `audit`: one row for every action, refused or allowed.
-- `sessions` and `passkeys`.
 - `notifications`: an outbox for Discord lines, with a unique event key so that
   a retry never sends twice.
 
@@ -179,7 +182,9 @@ it and a gate step fails when they are out of date.
     request after the hub began to stop. A client that falls 1024 frames behind
     gets a snapshot and holds nobody else back. The response is
     `text/event-stream` with `Cache-Control: no-cache` and no CORS header.
-  - `/api/stream` is on `listen` and has no sign-in until P1-07.
+  - `/api/stream` is on `listen` and needs a session (P1-07). It ends when its
+    session is revoked or has expired, and the reconnect gets `401`. An open
+    stream does not slide its session.
 - Read routes: `/api/repos`, `/api/services`, `/api/services/{name}`,
   `/api/deploys`, `/api/hosts`, `/api/audit`.
 - Write routes arrive in P2 and P3 and each writes an audit row.
@@ -192,11 +197,11 @@ it and a gate step fails when they are out of date.
 - **Sign-in.** Passkey, then a server-side session in an `HttpOnly`, `Secure`,
   `SameSite=Strict` cookie. Thirty days of sliding expiry and an absolute cap.
   The SSE stream uses the same cookie. When the session ends the stream answers
-  `401` and the UI goes to sign-in and does not retry in a loop.
-  (Sign-in rests on D6, which is Proposed.)
+  `401` and the UI goes to sign-in and does not retry in a loop. (D6, Agreed on
+  2026-12-15. See "Sign-in (P1-07)" below.)
 - **Step-up.** Deploying to production, any `step_up` action and any change to
   the hub's own settings ask for a passkey check made in the last ten minutes.
-  (Step-up rests on D6, which is Proposed.)
+  (D6, Agreed on 2026-12-15. The helper exists since P1-07; the routes come in P2.)
 - **Service tokens.** One per service, hashed where the service stores it,
   rotated by hand.
 - **Secrets.** Read from a root-owned environment file into memory. Never in the
@@ -208,6 +213,136 @@ it and a gate step fails when they are out of date.
   does). The hub sends it no credential, so who may read ingest rests on the
   tailnet and on where ingest listens. The owner agreed on 2026-12-14 that the
   hub reads ingest over the tailnet with no token.
+
+### Sign-in (P1-07)
+
+The hub speaks plain HTTP and needs a proxy that ends TLS in front of it (for
+example `tailscale serve`), because WebAuthn works only in a secure context. The
+hub never reads `X-Forwarded-*`, `Forwarded` or `Tailscale-*` headers, for any
+purpose. No real authenticator has been tried: the owner's check with a real
+passkey on the tailnet comes after P1-08.
+
+**Config.** `[auth]` is optional. `rp_id` is a lower-case DNS name that is not
+an IP address, or `localhost`. `origin` is exactly `https://` and `rp_id`, with
+an optional port that is not 443, or `http://localhost` with an optional port
+that is not 80 when `rp_id` is `localhost`. `hosts` lists the `Host` values to
+answer on and defaults to the origin's host and port. Without `[auth]` the hub
+starts and warns, every `/api` request is `401` and every `/auth` request is
+`404`.
+
+**The guard.** One layer over the whole main router acts on `/api`, `/api/…` and
+`/auth/…`, and on nothing else (`/healthz`, `/readyz` and the UI are open, so
+the deploy's health check works on a loopback `Host`). The order is: `Host`
+(`421`), then the session (`401`), then CSRF (`403`). The `Host` header must be
+one header, equal to one of `hosts` ignoring ASCII case, and the request target
+must not be in absolute form; this stops a rebound DNS name reading `/api`. CSRF:
+on every request a `Sec-Fetch-Site` header, when present, must be `same-origin`
+(or `none` on `GET` and `HEAD`), because another machine of the tailnet is the
+same site and `SameSite=Strict` alone does not stop it; every method but `GET`
+and `HEAD` needs an `Origin` equal to `origin` and `Content-Type:
+application/json`. No CORS header is ever sent. A refusal has an empty body.
+Every `/auth` answer and every `/api` answer but the stream has `Cache-Control:
+no-store`. The admin listener (`/admin/v1`) has no sessions and none of these
+routes.
+
+**Cookie.** `__Host-ninja-admin-session=<43 characters>; Path=/; Secure;
+HttpOnly; SameSite=Strict; Max-Age=<seconds to the absolute cap>`, with no
+`Domain`. `Secure` is always there. Only a successful sign-in sets it, and
+sign-out clears it (`Max-Age=0`). The value is 32 random bytes in base64url.
+
+**Sessions.** A session is made in one place only: a sign-in whose signature
+verified. The table keeps `SHA-256(id)`, never the id. A session is valid while
+less than 30 days have passed since it was last used and less than 90 days since
+it was made. `last_seen` is written at most once a minute, and the database alone
+decides the idle limit (the cookie is not re-sent). At most 32 sessions are
+kept; the oldest goes. A clock that goes back does not end a session, and a
+step-up in the future is not fresh. A sweep every 60 seconds deletes expired
+rows. Revoking, signing out and the sweep wake each open stream, which re-checks
+its session and ends if it is gone; the browser then reconnects and gets `401`.
+A sign-in that sends a session cookie ends that session (no fixation). A new
+sign-in is also the step-up: `step_up_at_ms` is set to now, and
+`auth::require_step_up(&Session, now_ms)` refuses with `403` when it is ten
+minutes old or more. No destructive route exists yet; P2 routes will call it.
+
+**Routes** (bytes are base64url with no padding; every body is JSON; every POST
+needs `Origin`, `Content-Type: application/json` and the right `Host`; bodies
+are at most 32 KiB):
+
+| Route | Request | Answer |
+| --- | --- | --- |
+| `GET /auth/state` | none | `200 {"first_run": bool, "setup_code_set": bool}`. `first_run` is true while no passkey exists. Read from the database each time. |
+| `POST /auth/register/start` | `{"setup_code"?: string}` | `200` `PublicKeyCredentialCreationOptions` as JSON: `rp {id, name}`, `user {id, name, displayName}`, `challenge`, `pubKeyCredParams [{type:"public-key", alg:-7}]`, `authenticatorSelection {residentKey:"required", requireResidentKey:true, userVerification:"required"}`, `attestation:"none"`, `excludeCredentials [{type, id}]`, `timeout`. `403` when registration is not allowed. |
+| `POST /auth/register/finish` | `{"setup_code"?: string, "id", "rawId", "type":"public-key", "response": {"clientDataJSON", "attestationObject"}}` | `200 {"ok": true}` and no session; the owner then signs in. `403` for any failure. |
+| `POST /auth/login/start` | `{}` or empty | `200 {"challenge", "rpId", "userVerification":"required", "allowCredentials":[], "timeout"}` (discoverable credentials, so no id is published). |
+| `POST /auth/login/finish` | `{"id", "rawId", "type", "response": {"clientDataJSON", "authenticatorData", "signature", "userHandle"?}}` | `200 {"ok": true}` with `Set-Cookie`. `403` for any failure. |
+| `GET /api/session` | none | `200 {"signed_in": true}`; `401` when there is no valid session. The UI calls it after a stream error, because `EventSource` cannot see the status. |
+| `POST /api/sign-out` | `{}` | `200`, deletes this session, clears the cookie. |
+| `POST /api/sign-out-everywhere` | `{}` | `200`, deletes every session, clears the cookie. |
+
+Any route can also answer `421` (wrong `Host`), `403` (CSRF), `429` with
+`Retry-After` (rate limit) or `503` (the database or the random source failed;
+never a weaker id). The UI treats `401` on `/api/*` as "signed out".
+
+**Registration.** Algorithm: ES256 only (COSE -7). A later small task adds
+EdDSA or RS256 if a device of the owner's needs it. It is open (1) while no
+passkey exists and the request carries the setup code, or (2) from a valid
+session whose step-up is under ten minutes old at start and at finish, and the
+finish must come with the same session that started it. At most 8 passkeys. A
+refusal is the same answer whatever the reason. First run: the owner makes a
+code (for example `head -c 20 /dev/urandom | base32`), puts its SHA-256 as 64
+hex characters in `NINJA_ADMIN_HUB_SETUP_CODE_SHA256` in the root-owned
+environment file, restarts, types the code on the sign-in screen (trimmed of
+ASCII white space, at most 256 bytes, compared as digests over all 32 bytes),
+registers, signs in, then removes the variable. The code is checked at start and
+at finish, is never logged or stored (only its digest is held), and is ignored
+once any passkey exists. The passkey is stored with `INSERT … WHERE (SELECT
+count(*) …) < max` in one statement, so two racing first-run finishes make one
+passkey.
+
+**Checks.** The challenge is 32 bytes from the injected random source, kept in
+memory only, used once (removed whether the check passes or fails), valid for 5
+minutes, at most 16 at a time (a new one drops the oldest). `clientDataJSON` is
+at most 4 KiB, is verified as received and never re-serialised: `type` is
+`webauthn.create` or `webauthn.get`, the challenge is compared over every byte,
+`origin` equals `origin`, `crossOrigin` is absent or false, and `topOrigin` is
+refused; unknown fields are ignored. `authenticatorData`: `rpIdHash` equals
+`SHA-256(rp_id)`; UP and UV are required; BE, BS and the reserved bits are
+ignored; a registration needs AT and a sign-in refuses it; ED is allowed, and
+then exactly one well-formed CBOR map must follow and reach the end, otherwise
+nothing may follow. The credential id is 1 to 1023 bytes. The COSE key must hold
+1 = 2, 3 = -7, -1 = 1 and 32-byte x and y. The attestation object is one CBOR
+map with exactly `fmt` (`none` or `packed`), `attStmt` (a well-formed map, never
+read) and `authData`. The signature is checked by `ring` over `authenticatorData`
+and `SHA-256(clientDataJSON)` (`ECDSA_P256_SHA256_ASN1`) against the stored
+65-byte key. Signature counter: if the stored or the new counter is not zero,
+the new one must be greater, otherwise the sign-in is refused and logged as
+possible cloning; two zeros are allowed, because synced passkeys report 0. The
+CBOR reader (`auth/cbor.rs`) reads definite lengths only, refuses tags, floats,
+a repeated map key, nesting over 8 and input over 8 KiB, and checks each length
+against the bytes left before it allocates. Hand-written parsing is acceptable
+here because only two formats and one algorithm are accepted, the attestation
+statement is never trusted (trust comes from the setup code or a session, not
+from the maker), and the vectors of the W3C specification and byte-flipping
+tests pin it.
+
+**Limits.** One limiter for the whole hub, on the injected clock, never keyed on
+an address or a header (behind a proxy every request has one peer): 30 `/auth`
+POSTs per 10 minutes, and after 5 failed finishes or setup codes, finishes and
+setup codes are refused for 15 minutes. A refusal is `429` with `Retry-After`.
+Any device that can reach the hub can therefore hold sign-in closed for 15
+minutes; on a tailnet of the owner's devices that is acceptable.
+
+**Logging.** A fixed event name and an enum reason only. Never logged, returned
+or put in `Debug` output: a credential id, public key, challenge,
+`clientDataJSON`, cookie value, session id or its digest, setup code, or any
+header value.
+
+**Lost passkey.** On the box: `ninja-admin-hub --config <path>
+--forget-passkeys` deletes every session and every passkey in one transaction,
+prints `removed N passkeys and M sessions` and exits 0, with no listener and no
+logged value. Registration is then open again, with a setup code only. A running
+hub reads the passkey count from the database each time, so it sees this at
+once.
 
 ## Deploys and releases through the existing pipeline
 
@@ -279,7 +414,7 @@ GitHub call of its own.
   config gets a `removed` event.
 - **Route.** `GET /api/deploys` on the main listener returns
   `{"rows":[...]}`: the stored bodies, sorted by service name, each equal to the
-  body of that service's stream item. It has no sign-in until P1-07.
+  body of that service's stream item. It needs a session (P1-07).
 - **Limits.** "Behind" is judged against the latest release only: when it has
   not passed staging there is no mark, even if an older release did, and a
   production tag newer than `releases/latest` (a prerelease) shows as behind. A
@@ -318,6 +453,11 @@ asked for first.
   `axum::http`. There is no JWT, base64 or date crate: the base64 functions are
   written by hand. `aws-lc-rs`, `aws-lc-sys`, `openssl` and `native-tls` are
   excluded, and `crates/hub/tests/no_network.rs` fails if `Cargo.lock` holds them.
+- For the hub, P1-07 adds no crate and changes no feature. CBOR and the
+  WebAuthn checks are written by hand on `ring` (ES256 verification, SHA-256 and
+  random bytes), `serde_json` and the existing base64url functions.
+  `webauthn-rs` needs `openssl`, and the RustCrypto passkey crates are outside
+  this list, so none is used. `Cargo.lock` does not change.
 - For the hub, P1-04 adds no crate and changes no feature. The contract client
   uses the agreed `hyper-util` and `hyper-rustls` for a second peer, through
   `https_or_http()`, which is a builder method and not a feature.
@@ -345,6 +485,11 @@ still compiles. The OpenAPI crate is not chosen.
   Unknown keys are errors. No key holds a secret, and an error names the key and the
   line but never prints the file's text. Examples: `config/hub.example.toml`
   and `config/hub.dev.toml`.
+- **Sign-in.** An optional `[auth]` table: `rp_id`, `origin` and `hosts` (see
+  "Sign-in (P1-07)"). The environment variable `NINJA_ADMIN_HUB_SETUP_CODE_SHA256`
+  holds the SHA-256 of the first-run setup code. `--check` says `sign-in
+  configured` or `not configured`, and `setup code set` or `unset`, and never a
+  value. `--forget-passkeys` recovers a lost passkey.
 - **Two listeners.** `listen` serves `/healthz` and `/readyz` and nothing under
   `/admin/v1`. It also serves the embedded UI at `/` and `/assets/…`. The UI
   uses hash routes and there is no `index.html` fallback, so any other path is
@@ -353,8 +498,8 @@ still compiles. The OpenAPI crate is not chosen.
   (D4). The two must differ, and neither may be `0.0.0.0` or `::`: at deploy
   the admin listener binds the tailnet address, so the unit must start after
   Tailscale.
-- **Stream.** `listen` also serves `GET /api/stream`, with no sign-in until
-  P1-07. The hub starts its pump and a one-second ticker at start, and ends the
+- **Stream.** `listen` also serves `GET /api/stream`, which needs a session
+  (P1-07). The hub starts its pump and a one-second ticker at start, and ends the
   streams when it is told to stop, so open clients do not hold shutdown. The
   GitHub collector is started too when the GitHub App is set: one sweep at once
   and then every 60 seconds, or later when a rate-limit pause says so, stopping

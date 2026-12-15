@@ -17,6 +17,17 @@ pub const MIGRATIONS: &[&str] = &[
      CHECK ((body IS NULL) = (fetched_at_ms IS NULL)), \
      CHECK ((error IS NULL) = (error_at_ms IS NULL)), \
      CHECK (body IS NOT NULL OR error IS NOT NULL)) STRICT;",
+    // Sign-in (P1-07). A passkey holds the public half only. A session row holds
+    // the SHA-256 of the session id, never the id. Times are milliseconds.
+    "CREATE TABLE passkeys (id INTEGER PRIMARY KEY, \
+     credential_id BLOB NOT NULL UNIQUE CHECK (length(credential_id) BETWEEN 1 AND 1023), \
+     public_key BLOB NOT NULL CHECK (length(public_key) = 65), \
+     sign_count INTEGER NOT NULL CHECK (sign_count >= 0), \
+     created_at_ms INTEGER NOT NULL, last_used_at_ms INTEGER) STRICT; \
+     CREATE TABLE sessions (id_hash BLOB PRIMARY KEY CHECK (length(id_hash) = 32), \
+     passkey_id INTEGER NOT NULL REFERENCES passkeys (id) ON DELETE CASCADE, \
+     created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, \
+     step_up_at_ms INTEGER NOT NULL) STRICT;",
 ];
 
 /// One row of the `snapshots` table.
@@ -71,6 +82,25 @@ pub struct Db {
     started_at: String,
     /// A counter bumped after each real change to `snapshots`, for the stream.
     changes: Arc<watch::Sender<u64>>,
+    /// A counter bumped when a session is revoked or swept, for open streams.
+    sessions_changed: Arc<watch::Sender<u64>>,
+}
+
+/// One row of `sessions`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SessionRow {
+    pub passkey_id: i64,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub step_up_at_ms: i64,
+}
+
+/// One row of `passkeys`, without its times.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PasskeyRow {
+    pub id: i64,
+    pub public_key: Vec<u8>,
+    pub sign_count: i64,
 }
 
 /// The `meta` key that holds the last event id the stream handed out.
@@ -96,6 +126,7 @@ impl Db {
             conn: Arc::new(Mutex::new(conn)),
             started_at,
             changes: Arc::new(watch::channel(0).0),
+            sessions_changed: Arc::new(watch::channel(0).0),
         })
     }
 
@@ -313,6 +344,218 @@ impl Db {
     pub fn schema_version(&self) -> Result<i64, String> {
         self.lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    // ---- sign-in: passkeys, sessions and the user handle ----
+
+    /// A receiver that wakes after a session is revoked or swept.
+    pub fn subscribe_sessions(&self) -> watch::Receiver<u64> {
+        self.sessions_changed.subscribe()
+    }
+
+    pub fn bump_sessions(&self) {
+        self.sessions_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Read from the database each time, never cached.
+    pub fn passkey_count(&self) -> Result<i64, String> {
+        self.lock()
+            .query_row("SELECT count(*) FROM passkeys", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn passkey_credential_ids(&self) -> Result<Vec<Vec<u8>>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT credential_id FROM passkeys ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], |r| r.get(0))
+            .and_then(|rows| rows.collect())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stores a passkey when fewer than `max` exist (`max` is 1 for the first
+    /// run), in one statement, so two racing callers cannot both succeed. A
+    /// repeated credential id is a failure too.
+    pub fn insert_passkey(
+        &self,
+        credential_id: &[u8],
+        public_key: &[u8],
+        sign_count: i64,
+        now_ms: i64,
+        max: i64,
+    ) -> Result<bool, String> {
+        let conn = self.lock();
+        match conn.execute(
+            "INSERT INTO passkeys (credential_id, public_key, sign_count, created_at_ms) \
+             SELECT ?1, ?2, ?3, ?4 WHERE (SELECT count(*) FROM passkeys) < ?5",
+            (credential_id, public_key, sign_count, now_ms, max),
+        ) {
+            Ok(n) => Ok(n == 1),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn passkey_by_credential(
+        &self,
+        credential_id: &[u8],
+    ) -> Result<Option<PasskeyRow>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, public_key, sign_count FROM passkeys WHERE credential_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map([credential_id], |r| {
+                Ok(PasskeyRow {
+                    id: r.get(0)?,
+                    public_key: r.get(1)?,
+                    sign_count: r.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.next().transpose().map_err(|e| e.to_string())
+    }
+
+    /// Stores the counter and the time of a good sign-in, and a new session
+    /// that is deleted from the oldest when `max_sessions` would be passed. It
+    /// is one transaction.
+    pub fn sign_in(
+        &self,
+        passkey_id: i64,
+        sign_count: i64,
+        id_hash: &[u8],
+        now_ms: i64,
+        max_sessions: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE passkeys SET sign_count = ?2, last_used_at_ms = ?3 WHERE id = ?1",
+            (passkey_id, sign_count, now_ms),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM sessions WHERE id_hash IN (SELECT id_hash FROM sessions \
+             ORDER BY created_at_ms DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+            [max_sessions - 1],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO sessions (id_hash, passkey_id, created_at_ms, last_seen_at_ms, \
+             step_up_at_ms) VALUES (?1, ?2, ?3, ?3, ?3)",
+            (id_hash, passkey_id, now_ms),
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn session(&self, id_hash: &[u8]) -> Result<Option<SessionRow>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT passkey_id, created_at_ms, last_seen_at_ms, step_up_at_ms \
+                 FROM sessions WHERE id_hash = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map([id_hash], |r| {
+                Ok(SessionRow {
+                    passkey_id: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                    last_seen_at_ms: r.get(2)?,
+                    step_up_at_ms: r.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.next().transpose().map_err(|e| e.to_string())
+    }
+
+    /// Moves `last_seen_at_ms` forward, never back.
+    pub fn touch_session(&self, id_hash: &[u8], now_ms: i64) -> Result<(), String> {
+        self.lock()
+            .execute(
+                "UPDATE sessions SET last_seen_at_ms = max(last_seen_at_ms, ?2) WHERE id_hash = ?1",
+                (id_hash, now_ms),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Deletes one session and wakes the open streams.
+    pub fn delete_session(&self, id_hash: &[u8]) -> Result<bool, String> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM sessions WHERE id_hash = ?1", [id_hash])
+            .map_err(|e| e.to_string())?;
+        self.bump_sessions();
+        Ok(n > 0)
+    }
+
+    pub fn delete_all_sessions(&self) -> Result<usize, String> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM sessions", [])
+            .map_err(|e| e.to_string())?;
+        self.bump_sessions();
+        Ok(n)
+    }
+
+    /// Deletes the sessions past the idle limit or the absolute cap, and wakes
+    /// the open streams whether or not it deleted any.
+    pub fn sweep_sessions(&self, now_ms: i64, idle_ms: i64, cap_ms: i64) -> Result<usize, String> {
+        let n = self
+            .lock()
+            .execute(
+                "DELETE FROM sessions WHERE ?1 >= last_seen_at_ms + ?2 OR ?1 >= created_at_ms + ?3",
+                (now_ms, idle_ms, cap_ms),
+            )
+            .map_err(|e| e.to_string())?;
+        self.bump_sessions();
+        Ok(n)
+    }
+
+    /// Deletes every session and every passkey in one transaction. It returns
+    /// how many passkeys and sessions there were.
+    pub fn forget_passkeys(&self) -> Result<(usize, usize), String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let sessions = tx
+            .execute("DELETE FROM sessions", [])
+            .map_err(|e| e.to_string())?;
+        let passkeys = tx
+            .execute("DELETE FROM passkeys", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((passkeys, sessions))
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>, String> {
+        self.lock()
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Sets `key` only when it has no value. It returns the value then stored.
+    pub fn meta_init(&self, key: &str, value: &str) -> Result<String, String> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+            (key, value),
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .map_err(|e| e.to_string())
     }
 }

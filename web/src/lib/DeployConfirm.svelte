@@ -10,6 +10,9 @@ let {
 	service,
 	version,
 	breakGlass,
+	environment = "prod",
+	rollback = false,
+	live = null,
 	reason,
 	onreason,
 	onconfirm,
@@ -18,6 +21,12 @@ let {
 	service: string;
 	version: string;
 	breakGlass: boolean;
+	environment?: "staging" | "prod";
+	// An earlier version chosen from the list, which replaces the live one. The
+	// panel opens for staging too.
+	rollback?: boolean;
+	// The version live now in that environment, when the hub says.
+	live?: string | null;
 	reason: string;
 	onreason: (v: string) => void;
 	onconfirm: () => void;
@@ -25,6 +34,7 @@ let {
 } = $props();
 
 const valid = $derived(!breakGlass || checkReason(reason) !== null);
+const envName = $derived(environment === "prod" ? "production" : "staging");
 </script>
 
 <div
@@ -58,12 +68,19 @@ const valid = $derived(!breakGlass || checkReason(reason) !== null);
 				class="h-8 w-full max-w-xl rounded-md border border-border bg-raised px-3 text-13 text-text"
 			/>
 		</label>
+	{:else if rollback}
+		<p class="font-medium">Deploy {version} of {service} to {envName}?</p>
+		<p class="mt-2 text-2">
+			This replaces the live version{live !== null ? ` (${live})` : ""} in {envName}.
+		</p>
 	{:else}
 		<p class="font-medium">Deploy {version} of {service} to production?</p>
 	{/if}
 	<div class="mt-3 flex gap-2">
 		<button type="button" class={BUTTON_CLASS} disabled={!valid} onclick={onconfirm}>
-			{breakGlass ? "Deploy with break-glass" : "Deploy to production"}
+			{breakGlass
+				? "Deploy with break-glass"
+				: `Deploy to ${rollback ? envName : "production"}`}
 		</button>
 		<button type="button" class={BUTTON_CLASS} onclick={oncancel}>Cancel</button>
 	</div>

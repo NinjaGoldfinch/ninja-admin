@@ -8,8 +8,11 @@ import {
 	type DeployRow,
 	deployRows,
 	LIVE_RUN_STATES,
+	NONE,
 	type Offer,
 	REFUSAL_TEXT,
+	ROLLBACK_NOTE,
+	type RollbackVersion,
 	type Run,
 	reasonText,
 	runKey,
@@ -44,6 +47,10 @@ type Attempt = {
 	repo: string | null;
 	version: string;
 	breakGlass: boolean;
+	// An earlier version chosen from the list. It is fixed when the panel opens.
+	rollback: boolean;
+	// The version live in that environment when the panel opened, if known.
+	live: string | null;
 	phase: "panel" | "sending" | "started" | "no_answer" | "ended";
 	reason: string;
 	requestId: string | null;
@@ -57,6 +64,9 @@ const NO_ANSWER_TEXT =
 
 let view = $state<StreamState>({ status: "connecting", items: new Map() });
 let attempts = $state<Record<string, Attempt>>({});
+// The version picked in each rollback select, by `runKey`. What the select
+// shows and what the button opens both come from `chosenVersion`.
+let picked = $state<Record<string, string>>({});
 let disposed = false;
 
 $effect(() => {
@@ -124,24 +134,73 @@ function blocked(r: DeployRow, o: Offer, ignoreRefusal = false): string | null {
 	if (r.stale) return REFUSAL_TEXT.get("board_stale") ?? "board_stale";
 	if (!ignoreRefusal && o.refusal !== null) return reasonText(o.refusal);
 	if (o.version === null) return reasonText("version");
+	return held(key);
+}
+
+// What holds an environment whatever is offered: an open attempt, or a run.
+function held(key: string): string | null {
 	if (busy(key)) return "A deploy request is open for this environment.";
 	if (runLive(runs.get(key))) return "A run is under way on GitHub.";
 	return null;
+}
+
+// The versions the hub lists for one environment of a row.
+function listed(r: DeployRow, env: Offer["environment"]): RollbackVersion[] {
+	return r.rollback.find((x) => x.environment === env)?.versions ?? [];
+}
+
+// The version the select shows and the button opens: the stored pick if it is
+// still in the list, else the first version with no refusal, else the first.
+function chosenVersion(
+	r: DeployRow,
+	env: Offer["environment"],
+): RollbackVersion | null {
+	const versions = listed(r, env);
+	const kept = versions.find(
+		(v) => v.version === picked[runKey(r.service, env)],
+	);
+	return (
+		kept ?? versions.find((v) => v.refusal === null) ?? versions[0] ?? null
+	);
+}
+
+// The reason the rollback button is off, or null. The same screen rules as the
+// deploy buttons, and the version's own refusal.
+function rollbackBlocked(
+	r: DeployRow,
+	env: Offer["environment"],
+	v: RollbackVersion | null,
+): string | null {
+	if (view.status !== "live") return "Waiting for the connection to the hub.";
+	if (r.stale) return REFUSAL_TEXT.get("board_stale") ?? "board_stale";
+	if (v === null) return reasonText("version");
+	if (v.refusal !== null) return reasonText(v.refusal);
+	return held(runKey(r.service, env));
 }
 
 function put(key: string, a: Attempt) {
 	attempts[key] = a;
 }
 
-function begin(r: DeployRow, o: Offer, breakGlass: boolean): Attempt | null {
-	const key = runKey(r.service, o.environment);
-	if (busy(key) || o.version === null) return null;
+// The version is given, so a panel names exactly what it will send.
+function begin(
+	r: DeployRow,
+	env: Offer["environment"],
+	version: string,
+	breakGlass: boolean,
+	rollback: boolean,
+): Attempt | null {
+	const key = runKey(r.service, env);
+	if (busy(key)) return null;
+	const live = env === "prod" ? r.production : r.staging;
 	return {
 		service: r.service,
-		env: o.environment,
+		env,
 		repo: r.repo,
-		version: o.version,
+		version,
 		breakGlass,
+		rollback,
+		live: live === NONE ? null : live,
 		phase: "panel",
 		reason: "",
 		requestId: null,
@@ -152,8 +211,8 @@ function begin(r: DeployRow, o: Offer, breakGlass: boolean): Attempt | null {
 }
 
 function deployStaging(r: DeployRow, o: Offer) {
-	if (blocked(r, o) !== null) return;
-	const a = begin(r, o, false);
+	if (blocked(r, o) !== null || o.version === null) return;
+	const a = begin(r, o.environment, o.version, false, false);
 	if (a === null) return;
 	const key = runKey(r.service, o.environment);
 	put(key, a);
@@ -161,9 +220,18 @@ function deployStaging(r: DeployRow, o: Offer) {
 }
 
 function openPanel(r: DeployRow, o: Offer, breakGlass: boolean) {
-	if (blocked(r, o, breakGlass) !== null) return;
-	const a = begin(r, o, breakGlass);
+	if (blocked(r, o, breakGlass) !== null || o.version === null) return;
+	const a = begin(r, o.environment, o.version, breakGlass, false);
 	if (a !== null) put(runKey(r.service, o.environment), a);
+}
+
+// Opens the confirm panel for the chosen earlier version, for staging too. It
+// checks the same rules as the button shows, itself.
+function openRollback(r: DeployRow, env: Offer["environment"]) {
+	const v = chosenVersion(r, env);
+	if (v === null || rollbackBlocked(r, env, v) !== null) return;
+	const a = begin(r, env, v.version, false, true);
+	if (a !== null) put(runKey(r.service, env), a);
 }
 
 function setReason(key: string, v: string) {
@@ -347,11 +415,54 @@ const label = (env: Offer["environment"]) =>
 													</button>
 												{/if}
 											</div>
+											{#if listed(r, o.environment).length > 0}
+												{@const chosen = chosenVersion(r, o.environment)}
+												{@const rbOff = rollbackBlocked(r, o.environment, chosen)}
+												<div class="mt-2" data-rollback={o.environment}>
+													<div class="flex flex-wrap items-center gap-3">
+														<label class="flex items-center gap-2 text-13 text-text-2">
+															Earlier version
+															<select
+																class="h-8 max-w-xs rounded-md border border-border bg-raised px-2 text-13 text-text"
+																aria-label="Earlier version of {r.service} for {o.environment === 'prod' ? 'production' : 'staging'}"
+																onchange={(e) => {
+																	picked[key] = e.currentTarget.value;
+																}}
+															>
+																{#each listed(r, o.environment) as v (v.version)}
+																	<option
+																		value={v.version}
+																		selected={v.version === chosen?.version}
+																		disabled={v.refusal !== null}
+																	>
+																		{v.version}{v.refusal !== null ? ` (${reasonText(v.refusal)})` : ""}
+																	</option>
+																{/each}
+															</select>
+														</label>
+														<button
+															type="button"
+															class={BUTTON_CLASS}
+															disabled={rbOff !== null}
+															onclick={() => openRollback(r, o.environment)}
+														>
+															Deploy selected version
+														</button>
+														{#if rbOff !== null}
+															<span class="text-xs text-muted" data-rollback-reason>{rbOff}</span>
+														{/if}
+													</div>
+													<p class="mt-1 text-xs text-muted" data-rollback-note>{ROLLBACK_NOTE}</p>
+												</div>
+											{/if}
 											{#if a !== undefined && a.phase === "panel"}
 												<DeployConfirm
 													service={a.service}
 													version={a.version}
 													breakGlass={a.breakGlass}
+													environment={a.env}
+													rollback={a.rollback}
+													live={a.live}
 													reason={a.reason}
 													onreason={(v) => setReason(key, v)}
 													onconfirm={() => confirm(key)}

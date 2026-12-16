@@ -234,26 +234,30 @@ pub fn job_id(url: &str) -> Option<u64> {
     rest[..digits].parse().ok()
 }
 
-/// Which entry of `views` (newest first) is live, as `ngf-deploy` decides.
+/// Whether one entry reached live, as `ngf-deploy` decides.
 ///
-/// The newest entry that has a version in its job name and a newest status of
-/// `success` or `inactive` is live. `failure` and `error` count only when the
-/// job's `ninja-actions/deploy` step succeeded. An entry with no version, no
-/// status or any other state is skipped.
+/// An entry that has a version in its job name and a newest status of
+/// `success` or `inactive` reached live. `failure` and `error` count only when
+/// the job's `ninja-actions/deploy` step succeeded. An entry with no version,
+/// no status or any other state did not.
+pub fn reached_live(v: &DeploymentView) -> bool {
+    let (Some(status), Some(job)) = (&v.status, &v.job) else {
+        return false;
+    };
+    if job.version.is_none() {
+        return false;
+    }
+    match status.state {
+        DeploymentState::Success | DeploymentState::Inactive => true,
+        DeploymentState::Failure | DeploymentState::Error => job.deploy_step_ok,
+        _ => false,
+    }
+}
+
+/// Which entry of `views` (newest first) is live, as `ngf-deploy` decides: the
+/// newest one for which [`reached_live`] holds. Any other entry is skipped.
 pub fn live_entry(views: &[DeploymentView]) -> Option<usize> {
-    views.iter().position(|v| {
-        let (Some(status), Some(job)) = (&v.status, &v.job) else {
-            return false;
-        };
-        if job.version.is_none() {
-            return false;
-        }
-        match status.state {
-            DeploymentState::Success | DeploymentState::Inactive => true,
-            DeploymentState::Failure | DeploymentState::Error => job.deploy_step_ok,
-            _ => false,
-        }
-    })
+    views.iter().position(reached_live)
 }
 
 // The wire shapes below mirror GitHub's JSON. Unknown fields are ignored.

@@ -440,3 +440,86 @@ describe("checkReason", () => {
 		expect(checkReason("hello\ud800world again")).toBeNull();
 	});
 });
+
+describe("rollback", () => {
+	const entry = (
+		environment: unknown,
+		versions: unknown,
+	): Record<string, unknown> => ({ environment, versions });
+	const v = (version: unknown, refusal: unknown = null) => ({
+		version,
+		refusal,
+	});
+	const rb = (list: unknown) => one(body("a", { rollback: list }))?.rollback;
+
+	test("a well-formed list is read as given, in order", () => {
+		expect(
+			rb([
+				entry("staging", [v("v1.2.0"), v("v1.1.0", "under_way")]),
+				entry("prod", [v("v1.0.0-rc.1")]),
+			]),
+		).toEqual([
+			{
+				environment: "staging",
+				versions: [
+					{ version: "v1.2.0", refusal: null },
+					{ version: "v1.1.0", refusal: "under_way" },
+				],
+			},
+			{
+				environment: "prod",
+				versions: [{ version: "v1.0.0-rc.1", refusal: null }],
+			},
+		]);
+	});
+
+	test("a missing field or a field that is not a list gives none", () => {
+		expect(one(body("a"))?.rollback).toEqual([]);
+		for (const bad of [null, "x", 3, {}, true]) expect(rb(bad)).toEqual([]);
+	});
+
+	test("a malformed entry gives no list, and the others are kept", () => {
+		const good = entry("prod", [v("v1.0.0")]);
+		const bads = [
+			entry("dev", [v("v1.0.0")]),
+			entry(1, [v("v1.0.0")]),
+			entry("staging", "v1.0.0"),
+			entry("staging", null),
+			entry("staging", [v("v1.0.0"), v("v1.0.0")]),
+			entry("staging", [v("")]),
+			entry("staging", [v(3)]),
+			entry("staging", [v("1.0.0")]),
+			entry("staging", [v("v1.0")]),
+			entry("staging", [v("latest")]),
+			entry("staging", [v("v1.0.0 ")]),
+			entry("staging", [v(`v1.0.0-${"a".repeat(64)}`)]),
+			entry("staging", [v("v1.0.0", "")]),
+			entry("staging", [v("v1.0.0", 3)]),
+			entry("staging", [v("v1.0.0"), "x"]),
+			entry("staging", [
+				v("v1.0.0"),
+				v("v1.0.1"),
+				v("v1.0.2"),
+				v("v1.0.3"),
+				v("v1.0.4"),
+			]),
+			"staging",
+			null,
+		];
+		for (const bad of bads) {
+			expect(rb([bad, good]), JSON.stringify(bad)).toEqual([
+				{
+					environment: "prod",
+					versions: [{ version: "v1.0.0", refusal: null }],
+				},
+			]);
+		}
+	});
+
+	test("one entry for an environment: the second is ignored; four versions are allowed", () => {
+		const four = [v("v1.0.0"), v("v1.0.1"), v("v1.0.2"), v("v1.0.3")];
+		const got = rb([entry("prod", four), entry("prod", [v("v0.9.0")])]);
+		expect(got).toHaveLength(1);
+		expect(got?.[0].versions).toHaveLength(4);
+	});
+});

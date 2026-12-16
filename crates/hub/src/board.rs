@@ -22,6 +22,26 @@
 //! text, so it makes no GitHub call and holds no time. It is a preview: the
 //! `POST /api/deploys` stays the real check, and reads the tag's statuses live.
 //!
+//! It also holds `rollback` (P2-04): for each configured environment among
+//! `staging` and `prod`, in that order, the earlier versions the hub knows of,
+//! newest first. They come from `history/{repo}/{env}` of `github`, which the
+//! collector writes: the live view first, then the older entries of the same
+//! deployments page. A version is listed when its entry reached live
+//! ([`reached_live`]), it has the shape of a release tag, it is not the live
+//! version of that environment and it was not listed before; at most
+//! [`ROLLBACK_MAX`] are kept. The list is the hub's best knowledge of what is
+//! still on the host, and it is no limit: the POST accepts any release tag.
+//! Each version carries the refusal of [`deploy_checks::check`] for it, with
+//! the step-up treated as fresh and no break-glass text, except that
+//! `statuses_unknown` is shown as no refusal: `statuses/{repo}` holds only the
+//! latest release and the live versions, so it knows nothing of an older one,
+//! and the POST reads that tag's statuses itself (a version once live in
+//! production has `prod/deployed`). When the live version is not known, the
+//! list is empty. The history is read without counting its fetch time, so an
+//! old, failed or missing `history/` row changes neither the row's time nor
+//! any other field, and its views never reach `in_progress`, `staging`,
+//! `production`, `behind`, `mismatch` or `offers`.
+//!
 //! Every rule needs all of its inputs. Anything unknown gives no mark, never a
 //! false one. The board never reads the `error` column, and no URL, error
 //! text, header or token reaches a body or a log line.
@@ -44,7 +64,9 @@ use crate::collectors::github::{self, ReleaseStatuses};
 use crate::db::{Db, Snapshot};
 use crate::deploy_checks::{self, Refusal};
 use crate::registry::Service;
-use crate::sources::github::{DeploymentState, DeploymentView, Release, StatusState, live_entry};
+use crate::sources::github::{
+    DeploymentState, DeploymentView, Release, StatusState, live_entry, reached_live,
+};
 use crate::stream::Clock;
 
 /// The `source` column of the board's rows.
@@ -124,13 +146,33 @@ pub struct Offer {
     pub refusal: Option<Refusal>,
 }
 
-/// The stored body of one board row: the row and what each environment offers.
-/// `DeployRow` is flattened, so a reader of `DeployRow` ignores `offers`.
+/// The most earlier versions one environment lists for a rollback. The
+/// collector reads for one more, because the live version takes a place.
+pub const ROLLBACK_MAX: usize = 4;
+
+/// One earlier version, and why a deploy of it would be refused now, if so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RollbackVersion {
+    pub version: String,
+    pub refusal: Option<Refusal>,
+}
+
+/// The earlier versions of one environment, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rollback {
+    pub environment: String,
+    pub versions: Vec<RollbackVersion>,
+}
+
+/// The stored body of one board row: the row, what each environment offers and
+/// the earlier versions each lists. `DeployRow` is flattened, so a reader of
+/// `DeployRow` ignores `offers` and `rollback`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BoardRow {
     #[serde(flatten)]
     pub row: DeployRow,
     pub offers: Vec<Offer>,
+    pub rollback: Vec<Rollback>,
 }
 
 /// The stored rows the board reads, by source and key. Only rows with a body
@@ -173,10 +215,24 @@ impl Reader<'_> {
         if source == github::SOURCE {
             self.oldest = Some(self.oldest.map_or(*at, |o| o.min(*at)));
         }
+        self.parse(source, key, body)
+    }
+
+    /// Like [`Reader::read`], but the fetch time is not counted toward the
+    /// row's time.
+    fn read_untimed<T: DeserializeOwned>(&mut self, source: &str, key: &str) -> Option<T> {
+        let (body, _) = self
+            .inputs
+            .rows
+            .get(&(source.to_string(), key.to_string()))?;
+        self.parse(source, key, body)
+    }
+
+    fn parse<T: DeserializeOwned>(&mut self, source: &str, key: &str, body: &str) -> Option<T> {
         match serde_json::from_str(body) {
             Ok(v) => Some(v),
             Err(_) => {
-                self.bad.push((format!("{source}/{key}"), body.clone()));
+                self.bad.push((format!("{source}/{key}"), body.to_string()));
                 None
             }
         }
@@ -238,6 +294,14 @@ pub fn derive_row(
         .collect();
     let view: Option<ServiceView> = r.read(contract::SOURCE, &format!("service/{}", service.name));
     let oldest = r.oldest;
+    // Read after `oldest` is taken, and never counted into it.
+    let histories: Vec<(&String, Vec<DeploymentView>)> = envs
+        .iter()
+        .map(|e| {
+            let h = r.read_untimed(github::SOURCE, &format!("history/{repo}/{e}"));
+            (e, h.unwrap_or_default())
+        })
+        .collect();
 
     let smoke_of = |tag: &str| -> Option<StatusState> {
         statuses
@@ -331,7 +395,80 @@ pub fn derive_row(
         mismatch,
     };
     let offers = offers(service, &row, &statuses);
-    (BoardRow { row, offers }, oldest)
+    let rollback = rollback(service, &row, &statuses, &histories);
+    (
+        BoardRow {
+            row,
+            offers,
+            rollback,
+        },
+        oldest,
+    )
+}
+
+/// One entry for each configured environment among `staging` and `prod`: the
+/// earlier versions, newest first, each with its refusal.
+fn rollback(
+    service: &Service,
+    row: &DeployRow,
+    statuses: &[ReleaseStatuses],
+    histories: &[(&String, Vec<DeploymentView>)],
+) -> Vec<Rollback> {
+    let Some(deploy) = service.deploy.as_ref() else {
+        return Vec::new();
+    };
+    [STAGING, PROD]
+        .into_iter()
+        .filter(|e| deploy.environments.iter().any(|c| c == e))
+        .map(|environment| {
+            let live = if environment == STAGING {
+                row.staging.as_ref().map(|s| s.version.as_str())
+            } else {
+                row.production.as_ref().map(|p| p.version.as_str())
+            };
+            let mut seen: Vec<&str> = Vec::new();
+            if let Some(live) = live {
+                seen.push(live);
+            }
+            let views = live.map_or(&[][..], |_| {
+                histories
+                    .iter()
+                    .find(|(e, _)| e.as_str() == environment)
+                    .map_or(&[][..], |(_, v)| v.as_slice())
+            });
+            let mut versions = Vec::new();
+            for v in views.iter().filter(|v| reached_live(v)) {
+                let Some(version) = v.job.as_ref().and_then(|j| j.version.as_deref()) else {
+                    continue;
+                };
+                if versions.len() >= ROLLBACK_MAX {
+                    break;
+                }
+                if !deploy_checks::is_release_tag(version) || seen.contains(&version) {
+                    continue;
+                }
+                seen.push(version);
+                let req = deploy_checks::Request {
+                    environment,
+                    version,
+                    step_up_fresh: true,
+                    break_glass: None,
+                };
+                let refusal = match deploy_checks::check(service, row, statuses, &req).err() {
+                    Some(Refusal::StatusesUnknown) => None,
+                    other => other,
+                };
+                versions.push(RollbackVersion {
+                    version: version.to_string(),
+                    refusal,
+                });
+            }
+            Rollback {
+                environment: environment.to_string(),
+                versions,
+            }
+        })
+        .collect()
 }
 
 /// One offer for each configured environment among `staging` and `prod`.

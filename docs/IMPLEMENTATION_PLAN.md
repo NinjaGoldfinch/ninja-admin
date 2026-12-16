@@ -367,9 +367,7 @@ step-up is the approval). Checked by: the gate.
 - [x] Each row offers Deploy to staging and Deploy to production where the
       checks allow, and says why where they do not.
 - [x] A run waiting for approval shows a link to it on GitHub.
-- [ ] A rollback offers the versions still on the host.
-      Not done here: the collector stops at the live deployment, so the versions
-      come with a follow-up task.
+- [x] A rollback offers the versions still on the host.
 - [x] Screenshot tests cover a row in each state.
 
 ## P2-05 Discord lines

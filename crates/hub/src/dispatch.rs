@@ -227,6 +227,15 @@ pub struct StoredDispatch {
     pub created_at_ms: i64,
 }
 
+/// What `dispatch_set_final` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetFinal {
+    /// The row changed state.
+    pub changed: bool,
+    /// The row changed, but its line could not be queued.
+    pub line_failed: bool,
+}
+
 /// What `dispatch_insert` found.
 #[derive(Debug)]
 pub enum Inserted {
@@ -393,6 +402,45 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
+    /// [`dispatch_set_state`](Self::dispatch_set_state) for a final state with
+    /// a Discord line: one transaction holds the guarded UPDATE and, only when
+    /// exactly one row changed, the outbox INSERT, keyed by request id and
+    /// state (a conflict adds nothing). The state change wins: when the INSERT
+    /// fails the UPDATE is still committed and the result says so.
+    pub fn dispatch_set_final(
+        &self,
+        request_id: &str,
+        state: RunState,
+        now_ms: u64,
+        line: &str,
+    ) -> Result<SetFinal, String> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let n = tx
+            .execute(
+                &format!(
+                    "UPDATE dispatches SET state = ?2, updated_at_ms = ?3, finished_at_ms = ?3 \
+                     WHERE request_id = ?1 AND state IN {LIVE_SQL}"
+                ),
+                params![request_id, state.as_str(), ms(now_ms)],
+            )
+            .map_err(|e| e.to_string())?;
+        let line_failed = n == 1
+            && tx
+                .execute(
+                    "INSERT INTO discord_outbox (request_id, state, body, queued_at_ms, \
+                     next_at_ms) VALUES (?1, ?2, ?3, ?4, ?4) \
+                     ON CONFLICT (request_id, state) DO NOTHING",
+                    params![request_id, state.as_str(), line, ms(now_ms)],
+                )
+                .is_err();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(SetFinal {
+            changed: n == 1,
+            line_failed,
+        })
+    }
+
     /// Every row that is not final, oldest first.
     pub fn dispatch_live(&self) -> Result<Vec<StoredDispatch>, String> {
         let conn = self.lock();
@@ -488,7 +536,7 @@ fn unknown_body(no_id: bool) -> Value {
     json!({"error": "dispatch_unknown", "message": message})
 }
 
-fn run_url(repo: &str, run_id: u64) -> String {
+pub(crate) fn run_url(repo: &str, run_id: u64) -> String {
     format!("https://github.com/{repo}/actions/runs/{run_id}")
 }
 
@@ -563,6 +611,8 @@ pub struct Dispatch {
     notify: Notify,
     attempts: Mutex<VecDeque<u64>>,
     follow: Mutex<FollowState>,
+    /// Woken after a Discord line is queued. `None`: no webhook, no lines.
+    lines: Option<Arc<Notify>>,
 }
 
 #[derive(Deserialize)]
@@ -609,6 +659,18 @@ impl Dispatch {
         services: Vec<Service>,
         backend: Option<Arc<dyn Backend>>,
     ) -> Arc<Dispatch> {
+        Dispatch::with_lines(db, clock, services, backend, None)
+    }
+
+    /// [`new`](Self::new) with the Discord sender's wake. With it, a run that
+    /// reaches `live`, `failed` or `rolled_back` queues one line.
+    pub fn with_lines(
+        db: Db,
+        clock: Arc<dyn Clock>,
+        services: Vec<Service>,
+        backend: Option<Arc<dyn Backend>>,
+        lines: Option<Arc<Notify>>,
+    ) -> Arc<Dispatch> {
         Arc::new(Dispatch {
             db,
             clock,
@@ -617,6 +679,7 @@ impl Dispatch {
             notify: Notify::new(),
             attempts: Mutex::new(VecDeque::new()),
             follow: Mutex::new(FollowState::default()),
+            lines,
         })
     }
 
@@ -1176,10 +1239,22 @@ impl Dispatch {
             let next = self.follow_one(&*backend, &row, now_ms).await;
             if let Step::To(state) = next {
                 let rid = row.request_id.clone();
+                let line = self.line_for(&row, state);
+                let queued = line.is_some();
                 let stored = self
-                    .on_db(move |d| d.dispatch_set_state(&rid, state, now_ms))
+                    .on_db(move |d| match line {
+                        Some(text) => d
+                            .dispatch_set_final(&rid, state, now_ms, &text)
+                            .map(|r| r.line_failed),
+                        None => d.dispatch_set_state(&rid, state, now_ms).map(|()| false),
+                    })
                     .await;
-                if stored.is_ok() {
+                if let Ok(line_failed) = stored {
+                    if line_failed {
+                        tracing::error!("a Discord line cannot be queued");
+                    } else if queued && let Some(wake) = &self.lines {
+                        wake.notify_one();
+                    }
                     changed = true;
                     if state.is_final() {
                         let mut f = lock(&self.follow);
@@ -1194,6 +1269,20 @@ impl Dispatch {
             }
         }
         self.publish(now_ms, changed).await;
+    }
+
+    /// The Discord line for a row that reaches `state`, when lines are on, the
+    /// state is `live`, `failed` or `rolled_back`, and every part checks.
+    fn line_for(&self, row: &StoredDispatch, state: RunState) -> Option<String> {
+        self.lines.as_ref()?;
+        let service = self.services.iter().find(|s| {
+            s.name == row.service
+                && s.deploy
+                    .as_ref()
+                    .is_some_and(|d| d.environments.contains(&row.env))
+        })?;
+        let url = run_url(&service.repo, row.run_id?);
+        crate::notify::line(&service.name, &row.env, &row.version, state, &url)
     }
 
     fn service_repo(&self, row: &StoredDispatch) -> Option<&str> {

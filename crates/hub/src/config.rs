@@ -1,5 +1,6 @@
 //! The config file. Every struct refuses unknown keys. No field holds a
-//! secret (a service's token comes from the environment), and an error never prints the file's text.
+//! secret (a service's token and the Discord webhook URL come from the environment
+//! only), and an error never prints the file's text.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

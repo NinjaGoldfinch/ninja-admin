@@ -560,6 +560,200 @@ async fn a_dispatch_outlives_a_request_that_goes_away() {
     assert_eq!(r.state_of(&rid(1)).as_deref(), Some("deploying"));
 }
 
+/// `n` refused token requests for riot-proxy/staging, filling the window.
+async fn fill_window(r: &Rig, n: u32) {
+    *r.backend.dispatch_answer.lock().unwrap() = Err(DispatchError::Refused(422));
+    for i in 1..=n {
+        let res = r
+            .post(&deploy_body("riot-proxy", "staging", "v1.4.0", i))
+            .await;
+        assert_eq!(res.status, StatusCode::BAD_GATEWAY, "{i}");
+    }
+}
+
+#[tokio::test]
+async fn a_live_pair_at_the_insert_gives_the_slot_back() {
+    let r = Rig::new("dispatch_live_gives_back").await;
+    fill_window(&r, 9).await;
+    r.hub
+        .db
+        .dispatch_insert(&rid(50), "riot-proxy", "staging", "v1.4.0", None, now(&r))
+        .unwrap();
+    r.hub
+        .db
+        .dispatch_set_state(&rid(50), hub::dispatch::RunState::Queued, now(&r))
+        .unwrap();
+    let res = r
+        .post(&deploy_body("riot-proxy", "staging", "v1.4.0", 10))
+        .await;
+    assert_eq!(
+        (res.status.as_u16(), res.text()),
+        (409, r#"{"error":"under_way"}"#.to_string())
+    );
+    assert_eq!(r.backend.dispatches().len(), 9, "no POST for the live pair");
+    let last = r.deploy_rows().pop().unwrap();
+    assert_eq!(last.0, "refused");
+    assert_eq!(last.1.as_deref(), Some("check_failed"));
+    assert_eq!(
+        last.3,
+        json!({"service": "riot-proxy", "env": "staging", "version": "v1.4.0",
+               "check": "under_way", "gate": "no_gate"})
+    );
+    // The slot came back: a free pair still gets a token, not a 429.
+    let res = r
+        .post(&deploy_body("riot-proxy", "prod", "v1.4.0", 11))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.json()["error"], "dispatch_refused");
+    assert_eq!(r.backend.dispatches().len(), 10);
+}
+
+#[tokio::test]
+async fn two_requests_with_one_id_start_one_dispatch_and_give_the_slot_back() {
+    let r = Rig::new("dispatch_same_id").await;
+    fill_window(&r, 8).await;
+    *r.backend.hold.lock().unwrap() = true;
+    let spawn_post = |n: u32| {
+        let (router, cookie) = (r.hub.public.clone(), r.cookie.clone());
+        tokio::spawn(async move {
+            let body = deploy_body("riot-proxy", "staging", "v1.4.0", n);
+            common::post_as(&router, "/api/deploys", Some(&cookie), &body).await
+        })
+    };
+    // Which of the two is held is not fixed: the one that is not answers
+    // 409 under_way, at the lookup or at the insert.
+    let (mut a, mut b) = (spawn_post(10), spawn_post(10));
+    r.backend.entered.notified().await;
+    let (loser, winner) = tokio::select! {
+        res = &mut a => (res.unwrap(), b),
+        res = &mut b => (res.unwrap(), a),
+    };
+    assert_eq!(
+        (loser.status.as_u16(), loser.json()["error"].clone()),
+        (409, json!("under_way"))
+    );
+    r.backend.release.notify_one();
+    let winner = winner.await.unwrap();
+    assert_eq!(winner.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(winner.json()["error"], "dispatch_refused");
+    assert_eq!(r.backend.dispatches().len(), 9, "one POST for the pair");
+    // The slot of the second request is back: a free pair gets a token.
+    *r.backend.hold.lock().unwrap() = false;
+    let res = r
+        .post(&deploy_body("riot-proxy", "prod", "v1.4.0", 11))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.json()["error"], "dispatch_refused");
+    assert_eq!(r.backend.dispatches().len(), 10);
+    let res = r
+        .post(&deploy_body("ninja-admin", "prod", "v1.4.0", 12))
+        .await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn dispatch_insert_answers_repeat_and_live_at_the_table() {
+    use hub::dispatch::Inserted;
+    let r = Rig::new("dispatch_insert_table").await;
+    let db = &r.hub.db;
+    let insert = |n: u32| {
+        db.dispatch_insert(&rid(n), "riot-proxy", "staging", "v1.4.0", None, common::T0)
+            .unwrap()
+    };
+    assert!(matches!(insert(1), Inserted::New));
+    match insert(1) {
+        Inserted::Repeat(row) => {
+            assert_eq!(row.request_id, rid(1));
+            assert_eq!(row.state, "dispatching");
+        }
+        other => panic!("expected a repeat, got {other:?}"),
+    }
+    assert!(matches!(insert(2), Inserted::Live));
+}
+
+#[tokio::test]
+async fn a_request_dropped_after_the_hand_off_leaves_a_queued_row() {
+    let r = Rig::new("dispatch_dropped_hand_off").await;
+    *r.backend.hold.lock().unwrap() = true;
+    let task = tokio::spawn({
+        let (router, cookie) = (r.hub.public.clone(), r.cookie.clone());
+        async move {
+            let body = deploy_body("riot-proxy", "staging", "v1.4.0", 1);
+            common::post_as(&router, "/api/deploys", Some(&cookie), &body).await
+        }
+    });
+    r.backend.entered.notified().await;
+    task.abort();
+    let _ = task.await;
+    r.backend.release.notify_one();
+    for _ in 0..300 {
+        if r.state_of(&rid(1)).as_deref() == Some("queued") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(r.state_of(&rid(1)).as_deref(), Some("queued"));
+    assert_eq!(count(&r, "SELECT run_id FROM dispatches"), 7000);
+    r.backend.set_run("in_progress", None);
+    r.hub.dispatch.pass(common::T0).await;
+    assert_eq!(r.state_of(&rid(1)).as_deref(), Some("deploying"));
+    *r.backend.hold.lock().unwrap() = false;
+    let again = r
+        .post(&deploy_body("riot-proxy", "staging", "v1.4.0", 1))
+        .await;
+    assert_eq!(again.status, StatusCode::ACCEPTED);
+    assert_eq!(again.json()["run_id"], 7000);
+    assert_eq!(r.backend.dispatches().len(), 1);
+}
+
+#[tokio::test]
+async fn a_dispatch_task_that_panics_leaves_the_row_lost() {
+    let r = Rig::new("dispatch_panics").await;
+    *r.backend.panic.lock().unwrap() = true;
+    let res = r
+        .post(&deploy_body("riot-proxy", "staging", "v1.4.0", 1))
+        .await;
+    let unknown = json!({
+        "error": "dispatch_unknown",
+        "message": "GitHub did not answer; check Actions before trying again",
+    });
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(res.json(), unknown);
+    let last = r.deploy_rows().pop().unwrap();
+    assert_eq!(last.0, "refused");
+    assert_eq!(last.1.as_deref(), Some("unavailable"));
+    assert_eq!(last.2, 502);
+    assert_eq!(last.3["maybe_started"], json!(true));
+    assert_eq!(r.state_of(&rid(1)).as_deref(), Some("lost"));
+    assert_eq!(
+        count(
+            &r,
+            "SELECT count(*) FROM dispatches WHERE state = 'dispatching'"
+        ),
+        0
+    );
+    assert_eq!(count(&r, "SELECT answer_status FROM dispatches"), 502);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text_of(&r, "SELECT answer_body FROM dispatches")).unwrap(),
+        unknown
+    );
+    // A repeat answers the stored 502 and sends nothing.
+    let again = r
+        .post(&deploy_body("riot-proxy", "staging", "v1.4.0", 1))
+        .await;
+    assert_eq!(
+        (again.status, again.json()),
+        (StatusCode::BAD_GATEWAY, unknown)
+    );
+    assert_eq!(r.backend.dispatches().len(), 1);
+    // The pair is free: a new request id is not under way.
+    *r.backend.panic.lock().unwrap() = false;
+    let next = r
+        .post(&deploy_body("riot-proxy", "staging", "v1.4.0", 2))
+        .await;
+    assert_eq!(next.status, StatusCode::ACCEPTED);
+}
+
 #[tokio::test]
 async fn a_row_left_in_dispatching_is_lost_after_a_restart_and_nothing_is_sent_for_it() {
     let r = Rig::new("dispatch_recover").await;

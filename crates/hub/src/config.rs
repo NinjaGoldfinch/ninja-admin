@@ -29,6 +29,45 @@ pub struct Config {
     /// also needs the token variable.
     #[serde(default)]
     pub cloudflare: Option<CloudflareConfig>,
+    /// Who a release tag says made it (P3-03). Absent: no release is made.
+    #[serde(default)]
+    pub release_signing: Option<ReleaseSigningConfig>,
+}
+
+/// The `[release_signing]` table: the tagger written into each tag. The key
+/// itself is in the environment only. The key names and the rules are
+/// **Proposed**. An error names the key, never the value.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSigningConfig {
+    pub tagger_name: String,
+    pub tagger_email: String,
+}
+
+// By hand: the name and the email are not printed.
+impl std::fmt::Debug for ReleaseSigningConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReleaseSigningConfig(<set>)")
+    }
+}
+
+impl ReleaseSigningConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !crate::signing::valid_tagger_name(&self.tagger_name) {
+            return Err("release_signing.tagger_name is not valid".into());
+        }
+        if !crate::signing::valid_tagger_email(&self.tagger_email) {
+            return Err("release_signing.tagger_email is not valid".into());
+        }
+        Ok(())
+    }
+
+    pub fn tagger(&self) -> crate::signing::Tagger {
+        crate::signing::Tagger {
+            name: self.tagger_name.clone(),
+            email: self.tagger_email.clone(),
+        }
+    }
 }
 
 /// The `[cloudflare]` table. The account id and the zone ids are not secrets,
@@ -274,6 +313,9 @@ impl Config {
         }
         if let Some(cloudflare) = &self.cloudflare {
             cloudflare.validate()?;
+        }
+        if let Some(release_signing) = &self.release_signing {
+            release_signing.validate()?;
         }
         registry::validate(&self.services)?;
         Ok(())

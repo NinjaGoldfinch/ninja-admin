@@ -13,9 +13,11 @@ pub mod deploy_checks;
 pub mod dispatch;
 pub mod notify;
 pub mod registry;
+pub mod release;
 pub mod release_rules;
 pub mod routes;
 pub mod secrets;
+pub mod signing;
 pub mod sources;
 pub mod storage;
 pub mod stream;
@@ -65,6 +67,7 @@ pub struct Hub {
     pub feed: stream::Feed,
     /// The dispatcher and the follower of deploy runs.
     pub dispatch: Arc<dispatch::Dispatch>,
+    pub release: Arc<release::Release>,
     /// The sign-in state, when `[auth]` is set.
     pub auth: Option<Arc<auth::Auth>>,
     discord: Option<notify::Sender>,
@@ -137,6 +140,9 @@ impl Hub {
         if self.dispatch.has_backend() {
             tokio::spawn(dispatch::run_follower(self.dispatch.clone(), stop.clone()));
         }
+        if self.release.has_backend() {
+            tokio::spawn(release::run_follower(self.release.clone(), stop.clone()));
+        }
         if let Some(deriver) = self.board.take() {
             tokio::spawn(board::run_loop(deriver, stream::SystemClock, stop.clone()));
         }
@@ -198,6 +204,12 @@ pub fn startup_with(
     startup_with_backend(config, secrets, clock, random, backend)
 }
 
+fn real_release_backend(secrets: &Secrets) -> Option<Arc<dyn release::Backend>> {
+    secrets
+        .github_app()
+        .map(|app| Arc::new(release::RealBackend::new(app.clone())) as Arc<dyn release::Backend>)
+}
+
 /// [`startup_with`] with the GitHub backend of the dispatcher given (`None`
 /// for none), so a test needs no network. The collector is still built from
 /// the secrets alone.
@@ -207,6 +219,19 @@ pub fn startup_with_backend(
     clock: Arc<dyn stream::Clock>,
     random: Arc<dyn auth::random::Random>,
     backend: Option<Arc<dyn dispatch::Backend>>,
+) -> Result<Hub, String> {
+    let release_backend = real_release_backend(secrets);
+    startup_with_backends(config, secrets, clock, random, backend, release_backend)
+}
+
+/// [`startup_with_backend`] with the release backend given too.
+pub fn startup_with_backends(
+    config: &Config,
+    secrets: &Secrets,
+    clock: Arc<dyn stream::Clock>,
+    random: Arc<dyn auth::random::Random>,
+    backend: Option<Arc<dyn dispatch::Backend>>,
+    release_backend: Option<Arc<dyn release::Backend>>,
 ) -> Result<Hub, String> {
     let db = Db::open(&config.storage.database)?;
     let schema = db.schema_version()?;
@@ -359,6 +384,22 @@ pub fn startup_with_backend(
     if live > 0 {
         tracing::info!(live, "following deploy runs left from before the stop");
     }
+    let tagger = config.release_signing.as_ref().map(|c| c.tagger());
+    if secrets.signing_key_set() != tagger.is_some() {
+        tracing::warn!("releases need both the signing key variable and [release_signing]");
+    }
+    let release = release::Release::new(
+        db.clone(),
+        clock.clone(),
+        config.services.clone(),
+        release_backend,
+        secrets.signing_key(),
+        tagger,
+    );
+    let unsure = release.resume(now_ms)?;
+    if unsure > 0 {
+        tracing::info!(unsure, "looking for tags left unsure by the stop");
+    }
     let auth = match &config.auth {
         Some(cfg) => {
             let a = Arc::new(auth::Auth::new(
@@ -389,6 +430,9 @@ pub fn startup_with_backend(
         let (routes, declared) = dispatch::router(dispatch.clone());
         public = public.merge(routes);
         writes.merge(declared);
+        let (routes, declared) = release::router(release.clone());
+        public = public.merge(routes);
+        writes.merge(declared);
     }
     // The last layer, over everything merged, so no later route escapes it.
     let public = public.layer(axum::middleware::from_fn_with_state(
@@ -402,6 +446,7 @@ pub fn startup_with_backend(
         db,
         feed,
         dispatch,
+        release,
         discord,
         board: Some(board),
         pump: Some(pump),

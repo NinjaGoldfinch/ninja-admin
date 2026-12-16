@@ -45,3 +45,14 @@ database = "/var/lib/ninja-admin/hub.sqlite3"
 # Request summaries (P4-03): up to 10 zone ids, each the "Zone ID" on the zone's
 # Overview page (32 lower-case hex). The token needs Zone > Analytics > Read.
 # zones = ["<ZONE_ID>"]
+
+# Releases from the panel (P3-03). The tagger is written into each release tag
+# and is public in a public repository. The email must be a verified email of
+# the GitHub account that holds the signing key. The signing key itself is NOT
+# here: it comes from NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64 in the environment
+# file only. Name: letters, digits, spaces, ".", "_" and "-". Without both the
+# table and the variable no release is made. The key names are proposed, not
+# agreed.
+# [release_signing]
+# tagger_name = "ninja-admin-hub"
+# tagger_email = "<YOUR_GITHUB_VERIFIED_EMAIL>"

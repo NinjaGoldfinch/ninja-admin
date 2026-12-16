@@ -139,6 +139,38 @@ impl Checked {
             .then(|| Checked(service.name.clone()))
     }
 
+    /// A full commit id (40 or 64 characters of `0-9a-f`).
+    pub fn commit(commit: &str) -> Option<Checked> {
+        crate::sources::github::is_full_commit_id(commit).then(|| Checked(commit.to_string()))
+    }
+
+    /// The tag of a release the rules let through.
+    pub fn allowed_tag(allowed: &crate::release_rules::Allowed) -> Option<Checked> {
+        Self::tag_text(allowed.tag())
+    }
+
+    /// The tag of a matched release.
+    pub fn matched_tag(matched: &crate::version_file::Matched) -> Option<Checked> {
+        Self::tag_text(matched.tag())
+    }
+
+    /// A tag the service's pattern accepts, as written.
+    pub fn pattern_tag(pattern: &crate::release_rules::TagPattern, tag: &str) -> Option<Checked> {
+        pattern
+            .stable_version(tag)
+            .filter(|v| pattern.tag_for(v) == tag)
+            .and_then(|_| Self::tag_text(tag))
+    }
+
+    fn tag_text(tag: &str) -> Option<Checked> {
+        (!tag.is_empty()
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        .then(|| Checked(tag.to_string()))
+    }
+
     /// A version that passes [`is_release_tag`].
     pub fn version(version: &str) -> Option<Checked> {
         is_release_tag(version).then(|| Checked(version.to_string()))

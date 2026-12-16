@@ -838,3 +838,33 @@ fn the_setup_code_digest_is_64_hex_characters_of_either_case() {
         "{shown}"
     );
 }
+
+#[test]
+fn the_release_signing_key_is_unset_blank_or_held_and_never_shown() {
+    use hub::secrets::{RELEASE_SIGNING_KEY_VAR, SecretsReason};
+    assert_eq!(
+        RELEASE_SIGNING_KEY_VAR,
+        "NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64"
+    );
+    let value = hub::base64::encode_std(include_bytes!("keys/throwaway-ed25519-openssh"));
+    let lookup = |v: String| move |k: &str| (k == RELEASE_SIGNING_KEY_VAR).then(|| v.clone());
+    let none = Secrets::from_lookup(|_| None).unwrap();
+    assert!(!none.signing_key_set() && none.signing_key().is_none());
+    assert!(
+        !Secrets::from_lookup(lookup("  \n".into()))
+            .unwrap()
+            .signing_key_set()
+    );
+    let set = Secrets::from_lookup(lookup(value.clone())).unwrap();
+    assert!(set.signing_key_set());
+    let shown = format!("{set:?} {:?}", set.signing_key().unwrap());
+    assert!(!shown.contains(&value[..40]), "{shown}");
+    assert!(shown.contains("release_signing_key: <set>"), "{shown}");
+    assert!(format!("{none:?}").contains("release_signing_key: <unset>"));
+    let err = Secrets::from_lookup(lookup("bm90IGEga2V5".into())).unwrap_err();
+    assert_eq!(err.variable, RELEASE_SIGNING_KEY_VAR);
+    assert_eq!(err.reason, SecretsReason::BadSigningKey);
+    let text = format!("{err} {err:?}");
+    assert!(text.contains("is not a base64 line of an unencrypted OpenSSH ed25519 private key"));
+    assert!(!text.contains("bm90IGEga2V5"), "{text}");
+}

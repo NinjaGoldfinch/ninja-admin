@@ -1,0 +1,1152 @@
+//! The release handlers and follower (P3-03) over a scripted GitHub: the
+//! preview, `POST /api/releases`, the audit rows and the notes follower. No
+//! network and no real key.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use common::{
+    DAY, FakeRandom, SETUP_CODE, TestClock, auth_config_text, config_text, get_as, post_as,
+    sha256_hex, sign_in, test_dir,
+};
+use hub::config::Config;
+use hub::release::{Backend, Fut};
+use hub::secrets::{RELEASE_SIGNING_KEY_VAR, SETUP_CODE_VAR, Secrets};
+use hub::signing::SignedTag;
+use hub::sources::SourceError;
+use hub::sources::github::{
+    BranchHead, CheckRun, CommitLine, CommitStatus, CommitsSince, CompareStatus, Comparison,
+    FileAt, GhRelease, RefStatuses, StatusState, Tag, TagRef,
+};
+use hub::sources::github_rest::{TagMade, WriteError};
+use serde_json::{Value, json};
+
+const T0: u64 = 1_797_411_600_000;
+const MIN: u64 = 60_000;
+const KEY_FILE: &[u8] = include_bytes!("keys/throwaway-ed25519-openssh");
+const SERVICES: &str = "\n[release_signing]\ntagger_name = \"ninja-admin-hub\"\ntagger_email = \"tagger@example.com\"\n\
+\n[[service]]\nname = \"svc\"\nrepo = \"NinjaGoldfinch/svc\"\nrelease = { required_checks = [\"check\"] }\n\
+\n[[service]]\nname = \"norel\"\nrepo = \"NinjaGoldfinch/norel\"\n";
+const NOTES_MARK: &str = "marker-notes-text-0001";
+
+fn head() -> String {
+    "a1".repeat(32)
+}
+
+fn rid(n: u32) -> String {
+    format!("req-{n:016}")
+}
+
+fn cargo(version: &str) -> FileAt {
+    FileAt::Found(format!("[package]\nname = \"x\"\nversion = \"{version}\"\n").into_bytes())
+}
+
+struct Fake {
+    calls: Mutex<Vec<String>>,
+    files: Mutex<Vec<(String, String, String)>>,
+    tags: Mutex<Vec<Tag>>,
+    compare: Mutex<Comparison>,
+    runs: Mutex<Vec<CheckRun>>,
+    statuses: Mutex<Option<RefStatuses>>,
+    file: Mutex<Result<FileAt, SourceError>>,
+    read_error: Mutex<bool>,
+    release: Mutex<Option<GhRelease>>,
+    tag_ref: Mutex<Option<TagRef>>,
+    create: Mutex<Result<TagMade, WriteError>>,
+    patch: Mutex<Result<(), WriteError>>,
+    patches: Mutex<Vec<(u64, String)>>,
+    signed: Mutex<Vec<SignedTag>>,
+}
+
+impl Fake {
+    fn new() -> Arc<Fake> {
+        Arc::new(Fake {
+            calls: Mutex::new(vec![]),
+            files: Mutex::new(vec![]),
+            tags: Mutex::new(vec![Tag {
+                name: "v1.0.0".into(),
+                sha: "b2".repeat(32),
+            }]),
+            compare: Mutex::new(Comparison {
+                status: CompareStatus::Identical,
+                ahead_by: 0,
+                behind_by: 0,
+            }),
+            runs: Mutex::new(vec![CheckRun {
+                name: "check".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+            }]),
+            statuses: Mutex::new(None),
+            file: Mutex::new(Ok(cargo("1.1.0"))),
+            read_error: Mutex::new(false),
+            release: Mutex::new(None),
+            tag_ref: Mutex::new(None),
+            create: Mutex::new(Ok(TagMade {
+                tag_object: "e5".repeat(32),
+            })),
+            patch: Mutex::new(Ok(())),
+            patches: Mutex::new(vec![]),
+            signed: Mutex::new(vec![]),
+        })
+    }
+    fn log(&self, what: &str) {
+        self.calls.lock().unwrap().push(what.to_string());
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn count(&self, name: &str) -> usize {
+        self.calls().iter().filter(|c| c.as_str() == name).count()
+    }
+    fn read_ok(&self) -> Result<(), SourceError> {
+        if *self.read_error.lock().unwrap() {
+            Err(SourceError::Unavailable("down".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn ready<'a, T: Send + 'a>(v: T) -> Fut<'a, T> {
+    Box::pin(async move { v })
+}
+
+impl Backend for Fake {
+    fn default_head<'a>(&'a self, _: &'a str) -> Fut<'a, Result<BranchHead, SourceError>> {
+        self.log("default_head");
+        ready(self.read_ok().map(|()| BranchHead {
+            branch: "main".into(),
+            commit: head(),
+        }))
+    }
+    fn tags<'a>(&'a self, _: &'a str) -> Fut<'a, Result<Vec<Tag>, SourceError>> {
+        self.log("tags");
+        ready(Ok(self.tags.lock().unwrap().clone()))
+    }
+    fn compare<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<Comparison, SourceError>> {
+        self.log("compare");
+        ready(Ok(*self.compare.lock().unwrap()))
+    }
+    fn check_runs<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<Vec<CheckRun>, SourceError>> {
+        self.log("check_runs");
+        ready(Ok(self.runs.lock().unwrap().clone()))
+    }
+    fn ref_statuses<'a>(
+        &'a self,
+        _: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<RefStatuses, SourceError>> {
+        self.log("ref_statuses");
+        let s = self
+            .statuses
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(RefStatuses {
+                sha: commit.to_string(),
+                statuses: vec![],
+            });
+        ready(Ok(s))
+    }
+    fn file_at<'a>(
+        &'a self,
+        _: &'a str,
+        path: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<FileAt, SourceError>> {
+        self.log("file_at");
+        self.files
+            .lock()
+            .unwrap()
+            .push(("r".into(), path.into(), commit.into()));
+        ready(match &*self.file.lock().unwrap() {
+            Ok(FileAt::Found(b)) => Ok(FileAt::Found(b.clone())),
+            Ok(FileAt::Missing) => Ok(FileAt::Missing),
+            Ok(FileAt::TooLarge) => Ok(FileAt::TooLarge),
+            Err(e) => Err(e.clone()),
+        })
+    }
+    fn commits_since<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<CommitsSince, SourceError>> {
+        self.log("commits_since");
+        ready(Ok(CommitsSince {
+            total: 150,
+            commits: vec![CommitLine {
+                sha: "c1".repeat(32),
+                title: "Add a thing".into(),
+            }],
+        }))
+    }
+    fn release_by_tag<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<Option<GhRelease>, SourceError>> {
+        self.log("release_by_tag");
+        ready(Ok(self.release.lock().unwrap().clone()))
+    }
+    fn tag_ref<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<Option<TagRef>, SourceError>> {
+        self.log("tag_ref");
+        ready(Ok(self.tag_ref.lock().unwrap().clone()))
+    }
+    fn create_signed_tag<'a>(
+        &'a self,
+        _: &'a str,
+        signed: &'a SignedTag,
+    ) -> Fut<'a, Result<TagMade, WriteError>> {
+        self.log("create_signed_tag");
+        self.signed.lock().unwrap().push(signed.clone());
+        ready(self.create.lock().unwrap().clone())
+    }
+    fn patch_release_body<'a>(
+        &'a self,
+        _: &'a str,
+        id: u64,
+        body: &'a str,
+    ) -> Fut<'a, Result<(), WriteError>> {
+        self.log("patch_release_body");
+        self.patches.lock().unwrap().push((id, body.to_string()));
+        ready(self.patch.lock().unwrap().clone())
+    }
+}
+
+struct Rig {
+    hub: hub::Hub,
+    clock: Arc<TestClock>,
+    fake: Arc<Fake>,
+    cookie: String,
+    path: std::path::PathBuf,
+}
+
+fn secrets(with_key: bool) -> Secrets {
+    Secrets::from_lookup(|k| {
+        if k == SETUP_CODE_VAR {
+            Some(sha256_hex(SETUP_CODE))
+        } else if k == RELEASE_SIGNING_KEY_VAR && with_key {
+            Some(hub::base64::encode_std(KEY_FILE))
+        } else {
+            None
+        }
+    })
+    .unwrap()
+}
+
+fn start(
+    path: &std::path::Path,
+    clock: &Arc<TestClock>,
+    fake: &Arc<Fake>,
+    with_key: bool,
+    services: &str,
+) -> hub::Hub {
+    let text = config_text(path) + &auth_config_text() + services;
+    let config = Config::parse(&text, "t").unwrap();
+    let b: Arc<dyn Backend> = fake.clone();
+    hub::startup_with_backends(
+        &config,
+        &secrets(with_key),
+        clock.clone(),
+        FakeRandom::new(),
+        None,
+        Some(b),
+    )
+    .unwrap()
+}
+
+impl Rig {
+    async fn new(name: &str) -> Rig {
+        Rig::with(name, true, SERVICES).await
+    }
+    async fn with(name: &str, with_key: bool, services: &str) -> Rig {
+        let path = test_dir(name).join("hub.sqlite3");
+        let clock = TestClock::new(T0);
+        let fake = Fake::new();
+        let hub = start(&path, &clock, &fake, with_key, services);
+        let cookie = sign_in(&hub).await;
+        Rig {
+            hub,
+            clock,
+            fake,
+            cookie,
+            path,
+        }
+    }
+    fn reopen(&self) -> Rig {
+        let fake = Fake::new();
+        Rig {
+            hub: start(&self.path, &self.clock, &fake, true, SERVICES),
+            clock: self.clock.clone(),
+            fake,
+            cookie: self.cookie.clone(),
+            path: self.path.clone(),
+        }
+    }
+    async fn get(&self, query: &str) -> common::Reply {
+        get_as(
+            &self.hub.public,
+            &format!("/api/releases{query}"),
+            Some(&self.cookie),
+        )
+        .await
+    }
+    async fn post(&self, body: &Value) -> common::Reply {
+        post_as(&self.hub.public, "/api/releases", Some(&self.cookie), body).await
+    }
+    fn conn(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.path).unwrap()
+    }
+    fn rows(&self) -> i64 {
+        self.conn()
+            .query_row("SELECT count(*) FROM releases", [], |r| r.get(0))
+            .unwrap()
+    }
+    fn state(&self, n: u32) -> Option<String> {
+        self.conn()
+            .query_row(
+                "SELECT state FROM releases WHERE request_id = ?1",
+                [rid(n)],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+    fn notes_state(&self, n: u32) -> String {
+        self.conn()
+            .query_row(
+                "SELECT notes_state FROM releases WHERE request_id = ?1",
+                [rid(n)],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    fn audit(&self) -> Vec<(String, String, Option<String>, i64, Value)> {
+        let c = self.conn();
+        let mut stmt = c
+            .prepare("SELECT action, outcome, reason, status, summary FROM audit WHERE action = 'release' ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let s: String = r.get(4)?;
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                serde_json::from_str(&s).unwrap(),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+    fn now(&self) -> u64 {
+        hub::stream::Clock::now_ms(&*self.clock)
+    }
+}
+
+fn body(n: u32, version: &str) -> Value {
+    json!({"service": "svc", "version": version, "commit": head(), "request_id": rid(n)})
+}
+
+// ---- the preview ----
+
+#[tokio::test]
+async fn the_preview_reads_and_returns_what_the_page_needs_and_audits_nothing() {
+    let r = Rig::new("rel_preview").await;
+    *r.fake.runs.lock().unwrap() = vec![
+        CheckRun {
+            name: "check".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+        },
+        CheckRun {
+            name: "lint".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+        },
+        CheckRun {
+            name: "é".repeat(150),
+            status: "in_progress".into(),
+            conclusion: None,
+        },
+    ];
+    *r.fake.statuses.lock().unwrap() = Some(RefStatuses {
+        sha: head(),
+        statuses: vec![CommitStatus {
+            context: "ci/x".into(),
+            state: StatusState::Pending,
+            updated_at: "t".into(),
+        }],
+    });
+    let res = r.get("?service=svc").await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.headers.get("cache-control").unwrap(), "no-store");
+    let v = res.json();
+    assert_eq!(v["service"], "svc");
+    assert_eq!(v["default_branch"], "main");
+    assert_eq!(v["commit"], head());
+    assert_eq!(v["latest_stable"], "v1.0.0");
+    assert_eq!(v["signing_set"], true);
+    assert_eq!(v["commits_total"], 150);
+    assert_eq!(v["commits_cut"], true);
+    assert_eq!(v["commits"][0]["title"], "Add a thing");
+    assert_eq!(
+        v["proposals"],
+        json!({"patch": "v1.0.1", "minor": "v1.1.0", "major": "v2.0.0"})
+    );
+    assert_eq!(v["version_file"]["value"], "1.1.0");
+    assert_eq!(v["version_file"]["refusal"], Value::Null);
+    let green = v["checks"]["not_green"].as_array().unwrap();
+    assert_eq!(green.len(), 3);
+    assert_eq!(
+        green[0],
+        json!({"name": "lint", "kind": "check_run", "state": "failed"})
+    );
+    assert_eq!(green[1]["name"].as_str().unwrap().chars().count(), 100);
+    assert_eq!(
+        green[2],
+        json!({"name": "ci/x", "kind": "status", "state": "pending"})
+    );
+    let outcomes: Vec<(&str, &str)> = v["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["version"].as_str().unwrap(),
+                x["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(outcomes[0].0, "v1.0.1");
+    // Checks are red or pending, so the rules refuse first.
+    assert_eq!(outcomes[0].1, "checks_failed");
+    assert!(r.audit().is_empty());
+    for c in r.fake.calls() {
+        assert!(!c.contains("create") && !c.contains("patch"), "{c}");
+    }
+}
+
+#[tokio::test]
+async fn the_preview_for_one_version_says_allowed_or_the_version_file_refusal() {
+    let r = Rig::new("rel_preview_one").await;
+    let v = r.get("?service=svc&version=v1.1.0").await.json();
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["outcome"], "allowed");
+    assert_eq!(v["results"][0]["file_matches"], true);
+    let v = r.get("?service=svc&version=v1.0.1").await.json();
+    assert_eq!(v["results"][0]["outcome"], "version_mismatch");
+    *r.fake.file.lock().unwrap() = Ok(FileAt::Missing);
+    let v = r.get("?service=svc&version=v1.1.0").await.json();
+    assert_eq!(v["results"][0]["outcome"], "version_file_missing");
+    assert_eq!(v["version_file"]["refusal"], "version_file_missing");
+    assert_eq!(v["version_file"]["value"], Value::Null);
+    *r.fake.file.lock().unwrap() = Ok(cargo(&"9".repeat(80)));
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(v["version_file"]["value"].as_str().unwrap().len(), 64);
+    assert_eq!(v["version_file"]["value_cut"], true);
+    r.fake.tags.lock().unwrap().clear();
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(v["latest_stable"], Value::Null);
+    assert_eq!(v["commits"], Value::Null);
+    assert_eq!(v["proposals"]["patch"], "v0.0.1");
+}
+
+#[tokio::test]
+async fn the_preview_refuses_bad_queries_and_unknown_services() {
+    let r = Rig::new("rel_preview_bad").await;
+    for q in [
+        "",
+        "?",
+        "?version=v1.0.0",
+        "?service=svc&x=1",
+        "?service=svc&version=v1%2E0",
+        "?service=svc&version=",
+        &format!("?service=svc&version={}", "a".repeat(65)),
+        "?service=svc&service=svc",
+        "?service=sv%20c",
+    ] {
+        assert_eq!(r.get(q).await.status, StatusCode::BAD_REQUEST, "{q}");
+    }
+    assert_eq!(r.get("?service=nope").await.status, StatusCode::NOT_FOUND);
+    let res = r.get("?service=norel").await;
+    assert_eq!(
+        (res.status, res.json()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "no_release"})
+        )
+    );
+    *r.fake.read_error.lock().unwrap() = true;
+    assert_eq!(r.get("?service=svc").await.status, StatusCode::BAD_GATEWAY);
+    let res = get_as(&r.hub.public, "/api/releases?service=svc", None).await;
+    assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_preview_is_limited_to_thirty_a_minute() {
+    let r = Rig::new("rel_preview_limit").await;
+    for _ in 0..30 {
+        assert_eq!(r.get("?service=svc").await.status, StatusCode::OK);
+    }
+    assert_eq!(
+        r.get("?service=svc").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    r.clock.advance(MIN);
+    assert_eq!(r.get("?service=svc").await.status, StatusCode::OK);
+}
+
+// ---- the tag ----
+
+#[tokio::test]
+async fn a_release_reads_checks_signs_and_records_one_audit_row() {
+    let r = Rig::new("rel_ok").await;
+    let res = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(res.status, StatusCode::CREATED, "{}", res.text());
+    assert_eq!(
+        res.json(),
+        json!({
+            "request_id": rid(1), "service": "svc", "tag": "v1.1.0", "commit": head(),
+            "state": "tagged", "tag_url": "https://github.com/NinjaGoldfinch/svc/releases/tag/v1.1.0",
+        })
+    );
+    assert_eq!(r.state(1).as_deref(), Some("tagged"));
+    // The order: reads, then the file at the commit the rules passed, then the tag.
+    let calls = r.fake.calls();
+    let at = |n: &str| calls.iter().position(|c| c == n).unwrap();
+    assert!(at("compare") < at("file_at") && at("file_at") < at("create_signed_tag"));
+    assert_eq!(r.fake.files.lock().unwrap()[0].1, "Cargo.toml");
+    assert_eq!(r.fake.files.lock().unwrap()[0].2, head());
+    let signed = r.fake.signed.lock().unwrap();
+    assert_eq!(
+        (signed[0].tag(), signed[0].commit()),
+        ("v1.1.0", head().as_str())
+    );
+    let rows = r.audit();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].1.as_str(), rows[0].3), ("allowed", 201));
+    assert_eq!(rows[0].4["service"], "svc");
+    assert_eq!(rows[0].4["tag"], "v1.1.0");
+    assert_eq!(rows[0].4["commit"], head());
+}
+
+#[tokio::test]
+async fn a_release_needs_a_fresh_step_up() {
+    let r = Rig::new("rel_stepup").await;
+    r.clock.advance(11 * MIN);
+    let res = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.text(), r#"{"error":"step_up_required"}"#);
+    assert_eq!(r.fake.count("create_signed_tag"), 0);
+    assert!(r.fake.calls().is_empty());
+    assert_eq!(r.rows(), 0);
+    assert_eq!(r.audit()[0].2.as_deref(), Some("step_up_required"));
+}
+
+#[tokio::test]
+async fn a_bad_body_is_refused_before_anything_else() {
+    let r = Rig::new("rel_body").await;
+    let mut cases = vec![
+        json!({"service": "svc", "version": "v1.1.0", "request_id": rid(1)}),
+        json!({"service": "svc", "version": "v1.1.0", "commit": "main", "request_id": rid(1)}),
+        json!({"service": "svc", "version": "v1.1.0", "commit": "A".repeat(40), "request_id": rid(1)}),
+        json!({"service": "svc", "version": "v1.1.0", "commit": head(), "request_id": "short"}),
+    ];
+    let mut extra = body(1, "v1.1.0");
+    extra["force"] = json!(true);
+    cases.push(extra);
+    for c in cases {
+        let res = r.post(&c).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{c}");
+    }
+    assert!(r.fake.calls().is_empty());
+    assert_eq!(r.rows(), 0);
+}
+
+#[tokio::test]
+async fn no_key_or_no_tagger_answers_signing_not_set_and_a_service_with_no_table_cannot_be_released()
+ {
+    let r = Rig::with("rel_nokey", false, SERVICES).await;
+    let res = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(
+        (res.status, res.json()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "signing_not_set"})
+        )
+    );
+    assert_eq!(r.audit()[0].1, "refused");
+    assert!(r.fake.calls().is_empty());
+    let r = Rig::with(
+        "rel_notagger",
+        true,
+        "\n[[service]]\nname = \"svc\"\nrepo = \"NinjaGoldfinch/svc\"\nrelease = {}\n",
+    )
+    .await;
+    assert_eq!(
+        r.post(&body(1, "v1.1.0")).await.json()["error"],
+        "signing_not_set"
+    );
+    assert_eq!(r.get("?service=svc").await.json()["signing_set"], false);
+    let r = Rig::new("rel_norel").await;
+    let mut b = body(1, "v1.1.0");
+    b["service"] = json!("norel");
+    let res = r.post(&b).await;
+    assert_eq!(
+        (res.status, res.json()["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("no_release"))
+    );
+    b["service"] = json!("nope");
+    assert_eq!(r.post(&b).await.json()["error"], "unknown_service");
+    assert!(r.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn each_failed_check_asks_for_no_token_and_stores_no_row() {
+    let r = Rig::new("rel_checks").await;
+    let refuse = |status: StatusCode, name: &str, res: common::Reply| {
+        assert_eq!(res.status, status, "{name}: {}", res.text());
+        assert_eq!(res.json()["error"], name);
+    };
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "version",
+        r.post(&body(1, "1.1.0")).await,
+    );
+    refuse(
+        StatusCode::CONFLICT,
+        "tag_exists",
+        r.post(&body(2, "v1.0.0")).await,
+    );
+    refuse(
+        StatusCode::CONFLICT,
+        "not_higher",
+        r.post(&body(3, "v0.9.0")).await,
+    );
+    *r.fake.compare.lock().unwrap() = Comparison {
+        status: CompareStatus::Diverged,
+        ahead_by: 1,
+        behind_by: 1,
+    };
+    refuse(
+        StatusCode::CONFLICT,
+        "not_on_default_branch",
+        r.post(&body(4, "v1.1.0")).await,
+    );
+    *r.fake.compare.lock().unwrap() = Comparison {
+        status: CompareStatus::Identical,
+        ahead_by: 0,
+        behind_by: 0,
+    };
+    *r.fake.statuses.lock().unwrap() = Some(RefStatuses {
+        sha: "b2".repeat(32),
+        statuses: vec![],
+    });
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "commit",
+        r.post(&body(5, "v1.1.0")).await,
+    );
+    *r.fake.statuses.lock().unwrap() = None;
+    *r.fake.runs.lock().unwrap() = vec![CheckRun {
+        name: "check".into(),
+        status: "queued".into(),
+        conclusion: None,
+    }];
+    refuse(
+        StatusCode::CONFLICT,
+        "checks_pending",
+        r.post(&body(6, "v1.1.0")).await,
+    );
+    *r.fake.runs.lock().unwrap() = vec![CheckRun {
+        name: "check".into(),
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+    }];
+    refuse(
+        StatusCode::CONFLICT,
+        "checks_failed",
+        r.post(&body(7, "v1.1.0")).await,
+    );
+    *r.fake.runs.lock().unwrap() = vec![CheckRun {
+        name: "other".into(),
+        status: "completed".into(),
+        conclusion: Some("success".into()),
+    }];
+    refuse(
+        StatusCode::CONFLICT,
+        "checks_missing",
+        r.post(&body(8, "v1.1.0")).await,
+    );
+    *r.fake.runs.lock().unwrap() = vec![CheckRun {
+        name: "check".into(),
+        status: "completed".into(),
+        conclusion: Some("success".into()),
+    }];
+    // The version file.
+    *r.fake.file.lock().unwrap() = Ok(cargo("1.0.9"));
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "version_mismatch",
+        r.post(&body(9, "v1.1.0")).await,
+    );
+    *r.fake.file.lock().unwrap() = Ok(FileAt::Missing);
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "version_file_missing",
+        r.post(&body(10, "v1.1.0")).await,
+    );
+    *r.fake.file.lock().unwrap() = Ok(FileAt::TooLarge);
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "version_file_too_large",
+        r.post(&body(11, "v1.1.0")).await,
+    );
+    *r.fake.file.lock().unwrap() = Ok(FileAt::Found(b"[package".to_vec()));
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "version_file_unparseable",
+        r.post(&body(12, "v1.1.0")).await,
+    );
+    *r.fake.file.lock().unwrap() = Ok(FileAt::Found(vec![0xff, 0xfe]));
+    refuse(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "version_file_not_utf8",
+        r.post(&body(13, "v1.1.0")).await,
+    );
+    *r.fake.file.lock().unwrap() = Err(SourceError::Unavailable("down".into()));
+    refuse(
+        StatusCode::BAD_GATEWAY,
+        "version_file_unread",
+        r.post(&body(14, "v1.1.0")).await,
+    );
+    *r.fake.file.lock().unwrap() = Ok(cargo("1.1.0"));
+    *r.fake.read_error.lock().unwrap() = true;
+    refuse(
+        StatusCode::BAD_GATEWAY,
+        "github_unavailable",
+        r.post(&body(15, "v1.1.0")).await,
+    );
+    assert_eq!(
+        r.fake.count("create_signed_tag"),
+        0,
+        "no signature, no token"
+    );
+    assert_eq!(r.rows(), 0);
+    assert!(r.audit().iter().all(|a| a.1 == "refused"));
+    assert_eq!(r.audit().len(), 15);
+}
+
+#[tokio::test]
+async fn each_refusal_by_github_has_its_fixed_answer_and_row() {
+    let cases: Vec<(WriteError, StatusCode, &str, &str, &str)> = vec![
+        (
+            WriteError::AppCannotTag(403),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "app_cannot_tag",
+            "refused",
+            "token",
+        ),
+        (
+            WriteError::TokenTooWide,
+            StatusCode::BAD_GATEWAY,
+            "token_refused",
+            "refused",
+            "token_scope",
+        ),
+        (
+            WriteError::TokenUnavailable(Some(500)),
+            StatusCode::BAD_GATEWAY,
+            "github_unavailable",
+            "refused",
+            "token",
+        ),
+        (
+            WriteError::Refused(422),
+            StatusCode::BAD_GATEWAY,
+            "tag_refused",
+            "refused",
+            "tag",
+        ),
+        (
+            WriteError::NotVerified("unknown_key"),
+            StatusCode::BAD_GATEWAY,
+            "tag_not_verified",
+            "refused",
+            "verify",
+        ),
+        (
+            WriteError::RefExists,
+            StatusCode::CONFLICT,
+            "tag_exists",
+            "refused",
+            "ref",
+        ),
+        (
+            WriteError::RefRefused(403),
+            StatusCode::BAD_GATEWAY,
+            "ref_refused",
+            "refused",
+            "ref",
+        ),
+        (
+            WriteError::Unconfirmed {
+                tag_object: "e5".repeat(32),
+                status: Some(500),
+            },
+            StatusCode::BAD_GATEWAY,
+            "ref_unknown",
+            "unconfirmed",
+            "ref",
+        ),
+    ];
+    for (i, (err, status, name, state, step)) in cases.into_iter().enumerate() {
+        let r = Rig::new(&format!("rel_gh_{i}")).await;
+        *r.fake.create.lock().unwrap() = Err(err);
+        let res = r.post(&body(1, "v1.1.0")).await;
+        assert_eq!(
+            (res.status, res.json()["error"].as_str()),
+            (status, Some(name)),
+            "{name}"
+        );
+        assert_eq!(r.state(1).as_deref(), Some(state), "{name}");
+        let a = &r.audit()[0];
+        assert_eq!(a.4["step"], step, "{name}");
+        assert_eq!(
+            a.2.as_deref(),
+            Some(if name == "ref_unknown" || name == "github_unavailable" {
+                "unavailable"
+            } else {
+                "github_refused"
+            }),
+            "{name}"
+        );
+        if name == "app_cannot_tag" {
+            assert_eq!(
+                res.json()["message"],
+                "the GitHub App cannot create tags yet"
+            );
+        }
+        if name == "tag_not_verified" {
+            assert_eq!(a.4["reason"], "unknown_key");
+            assert!(
+                res.json()["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not registered")
+            );
+        }
+        if name == "ref_unknown" {
+            assert_eq!(res.json()["maybe_created"], true);
+            let obj: String = r
+                .conn()
+                .query_row("SELECT tag_object FROM releases", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(obj, "e5".repeat(32));
+        }
+        assert!(serde_json::to_string(&a.4).unwrap().len() < 512);
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_makes_nothing_new_and_other_fields_are_request_id_reused() {
+    let r = Rig::new("rel_repeat").await;
+    let first = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    let again = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(
+        (again.status, again.json()),
+        (StatusCode::CREATED, first.json())
+    );
+    assert_eq!(r.fake.count("create_signed_tag"), 1);
+    assert_eq!(r.rows(), 1);
+    let mut other = body(1, "v1.2.0");
+    other["commit"] = json!(head());
+    let res = r.post(&other).await;
+    assert_eq!(
+        (res.status, res.json()["error"].as_str()),
+        (StatusCode::CONFLICT, Some("request_id_reused"))
+    );
+    assert_eq!(r.fake.count("create_signed_tag"), 1);
+}
+
+#[tokio::test]
+async fn one_live_row_for_a_service_and_the_attempt_limit_is_five_a_minute() {
+    let r = Rig::new("rel_live").await;
+    *r.fake.create.lock().unwrap() = Err(WriteError::Unconfirmed {
+        tag_object: "e5".repeat(32),
+        status: None,
+    });
+    assert_eq!(
+        r.post(&body(1, "v1.1.0")).await.status,
+        StatusCode::BAD_GATEWAY
+    );
+    let res = r.post(&body(2, "v1.1.0")).await;
+    assert_eq!(
+        (res.status, res.json()["error"].as_str()),
+        (StatusCode::CONFLICT, Some("under_way"))
+    );
+    assert_eq!(
+        r.fake.count("create_signed_tag"),
+        1,
+        "the slot was given back and nothing was signed"
+    );
+    // A repeat of the unsure request gives its stored answer.
+    assert_eq!(
+        r.post(&body(1, "v1.1.0")).await.json()["error"],
+        "ref_unknown"
+    );
+
+    let r = Rig::new("rel_limit").await;
+    *r.fake.create.lock().unwrap() = Err(WriteError::AppCannotTag(403));
+    for n in 1..=5 {
+        assert_eq!(
+            r.post(&body(n, "v1.1.0")).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(
+        r.post(&body(6, "v1.1.0")).await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(r.fake.count("create_signed_tag"), 5);
+    r.clock.advance(MIN);
+    assert_eq!(
+        r.post(&body(7, "v1.1.0")).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+// ---- notes ----
+
+#[tokio::test]
+async fn notes_are_kept_trimmed_capped_and_never_audited() {
+    let r = Rig::new("rel_notes_rules").await;
+    let mut b = body(1, "v1.1.0");
+    b["notes"] = json!(format!("{NOTES_MARK}\nline two  \n\n"));
+    assert_eq!(r.post(&b).await.status, StatusCode::CREATED);
+    let notes: String = r
+        .conn()
+        .query_row("SELECT notes FROM releases", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(notes, format!("{NOTES_MARK}\nline two"));
+    assert_eq!(r.notes_state(1), "pending");
+    let audit = serde_json::to_string(&r.audit()).unwrap();
+    assert!(!audit.contains(NOTES_MARK));
+    assert_eq!(r.audit()[0].4["notes_len"], notes.chars().count());
+
+    let r = Rig::new("rel_notes_cap").await;
+    let bad = |n: u32, text: String| {
+        let mut b = body(n, "v1.1.0");
+        b["notes"] = json!(text);
+        b
+    };
+    for (n, text) in [
+        (1, "x".repeat(8001)),
+        (2, "a\rb".into()),
+        (3, "a\u{0}b".into()),
+        (4, format!("{NOTES_MARK}\u{1b}")),
+    ] {
+        assert_eq!(
+            r.post(&bad(n, text)).await.status,
+            StatusCode::BAD_REQUEST,
+            "{n}"
+        );
+    }
+    assert!(
+        !serde_json::to_string(&r.audit())
+            .unwrap()
+            .contains(NOTES_MARK)
+    );
+    assert!(r.fake.calls().is_empty());
+    // 8,000 four-byte characters fit the body cap.
+    assert_eq!(
+        r.post(&bad(5, "😀".repeat(8000))).await.status,
+        StatusCode::CREATED
+    );
+    let r2 = Rig::new("rel_notes_empty").await;
+    let mut b = body(1, "v1.1.0");
+    b["notes"] = json!(" \n\t ");
+    assert_eq!(r2.post(&b).await.status, StatusCode::CREATED);
+    assert_eq!(r2.notes_state(1), "none");
+}
+
+async fn tagged_with_notes(name: &str) -> Rig {
+    let r = Rig::new(name).await;
+    let mut b = body(1, "v1.1.0");
+    b["notes"] = json!(NOTES_MARK);
+    assert_eq!(r.post(&b).await.status, StatusCode::CREATED);
+    r
+}
+
+fn gh(tag: &str, body: &str, draft: bool) -> Option<GhRelease> {
+    Some(GhRelease {
+        id: 77,
+        tag_name: tag.into(),
+        draft,
+        body: body.into(),
+    })
+}
+
+#[tokio::test]
+async fn the_follower_adds_the_notes_once_the_release_exists() {
+    let r = tagged_with_notes("rel_follow_add").await;
+    r.hub.release.pass(r.now()).await;
+    assert!(r.fake.patches.lock().unwrap().is_empty(), "no release yet");
+    assert_eq!(r.notes_state(1), "pending");
+    *r.fake.release.lock().unwrap() = gh("v9.9.9", "x", false);
+    r.hub.release.pass(r.now()).await;
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", "x", true);
+    r.hub.release.pass(r.now()).await;
+    assert!(
+        r.fake.patches.lock().unwrap().is_empty(),
+        "a draft or another tag is not yet"
+    );
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", "Generated", false);
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(
+        *r.fake.patches.lock().unwrap(),
+        vec![(77, format!("{NOTES_MARK}\n\nGenerated"))]
+    );
+    assert_eq!(r.notes_state(1), "added");
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.fake.patches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn notes_already_in_the_body_are_added_with_no_request() {
+    let r = tagged_with_notes("rel_follow_present").await;
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", &format!("{NOTES_MARK}\n\nGenerated"), false);
+    r.hub.release.pass(r.now()).await;
+    assert!(r.fake.patches.lock().unwrap().is_empty());
+    assert_eq!(r.notes_state(1), "added");
+}
+
+#[tokio::test]
+async fn five_failed_patches_or_a_day_gives_up() {
+    let r = tagged_with_notes("rel_follow_fail").await;
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", "Generated", false);
+    *r.fake.patch.lock().unwrap() = Err(WriteError::Unavailable(Some(500)));
+    for _ in 0..8 {
+        r.clock.advance(20 * MIN);
+        r.hub.release.pass(r.now()).await;
+        r.clock.advance(MIN);
+    }
+    assert_eq!(r.fake.patches.lock().unwrap().len(), 5);
+    assert_eq!(r.notes_state(1), "given_up");
+    let r = tagged_with_notes("rel_follow_day").await;
+    r.clock.advance(DAY + MIN);
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.notes_state(1), "given_up");
+    assert!(r.fake.patches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn patches_share_the_attempt_window_with_tags() {
+    let r = tagged_with_notes("rel_follow_window").await;
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", "Generated", false);
+    for _ in 0..4 {
+        r.clock.advance(1_000);
+    }
+    // The tag took one slot; four more are free.
+    *r.fake.patch.lock().unwrap() = Err(WriteError::Unavailable(None));
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.fake.patches.lock().unwrap().len(), 1);
+}
+
+// ---- unsure tags ----
+
+async fn unsure(name: &str) -> Rig {
+    let r = Rig::new(name).await;
+    *r.fake.create.lock().unwrap() = Err(WriteError::Unconfirmed {
+        tag_object: "e5".repeat(32),
+        status: None,
+    });
+    let mut b = body(1, "v1.1.0");
+    b["notes"] = json!(NOTES_MARK);
+    assert_eq!(r.post(&b).await.status, StatusCode::BAD_GATEWAY);
+    r
+}
+
+#[tokio::test]
+async fn an_unsure_tag_becomes_tagged_when_its_ref_appears() {
+    let r = unsure("rel_unsure_ok").await;
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.state(1).as_deref(), Some("unconfirmed"));
+    *r.fake.tag_ref.lock().unwrap() = Some(TagRef {
+        sha: "e5".repeat(32),
+        kind: "tag".into(),
+    });
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.state(1).as_deref(), Some("tagged"));
+    assert_eq!(r.notes_state(1), "pending");
+    let again = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(
+        (again.status, again.json()["state"].as_str()),
+        (StatusCode::CREATED, Some("tagged"))
+    );
+}
+
+#[tokio::test]
+async fn an_unsure_tag_is_lost_when_the_ref_is_elsewhere_or_missing_for_three_passes() {
+    let r = unsure("rel_unsure_else").await;
+    *r.fake.tag_ref.lock().unwrap() = Some(TagRef {
+        sha: "f6".repeat(32),
+        kind: "tag".into(),
+    });
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.state(1).as_deref(), Some("lost"));
+    let r = unsure("rel_unsure_light").await;
+    *r.fake.tag_ref.lock().unwrap() = Some(TagRef {
+        sha: "e5".repeat(32),
+        kind: "commit".into(),
+    });
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.state(1).as_deref(), Some("lost"));
+    let r = unsure("rel_unsure_none").await;
+    for _ in 0..2 {
+        r.hub.release.pass(r.now()).await;
+        assert_eq!(r.state(1).as_deref(), Some("unconfirmed"));
+    }
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.state(1).as_deref(), Some("lost"));
+    // A lost row frees the service.
+    assert_eq!(
+        r.post(&body(2, "v1.1.0")).await.status,
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[tokio::test]
+async fn a_row_left_in_tagging_is_unconfirmed_after_a_restart_and_lost_with_no_stored_id() {
+    let r = Rig::new("rel_restart").await;
+    let n = r
+        .hub
+        .db
+        .release_insert(&rid(1), "svc", "v1.1.0", &head(), None, None, T0)
+        .unwrap();
+    assert!(matches!(n, hub::release::Inserted::New));
+    let r2 = r.reopen();
+    assert_eq!(r2.state(1).as_deref(), Some("unconfirmed"));
+    r2.hub.release.pass(r2.now()).await;
+    assert_eq!(r2.state(1).as_deref(), Some("lost"));
+    assert_eq!(r2.fake.count("tag_ref"), 1);
+}

@@ -21,6 +21,10 @@ use contract::{Manifest, Metrics, Status};
 use super::SourceError;
 use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
 use super::github::{
+    BranchHead, CommitsSince, GhRelease, TagRef, parse_branch_commit, parse_commits_since,
+    parse_default_branch, parse_gh_release, parse_tag_ref,
+};
+use super::github::{
     CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
     RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, is_repo_path,
     parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments,
@@ -230,6 +234,59 @@ impl ReleaseReads for FakeGitHub {
         match self.source.body(&rel)? {
             Some(body) => parse_file_contents(&body),
             None => Ok(FileAt::Missing),
+        }
+    }
+
+    async fn default_head(&self, repo: &str) -> Result<BranchHead, SourceError> {
+        check_repo(repo)?;
+        let branch =
+            parse_default_branch(&self.source.required(&format!("repos/{repo}/repo.json"))?)?;
+        check_ref(&branch)?;
+        let rel = format!("repos/{repo}/branches/{branch}.json");
+        let commit = parse_branch_commit(&self.source.required(&rel)?)?;
+        Ok(BranchHead { branch, commit })
+    }
+
+    async fn commits_since(
+        &self,
+        repo: &str,
+        base_tag: &str,
+        commit: &str,
+    ) -> Result<CommitsSince, SourceError> {
+        check_repo(repo)?;
+        check_ref(base_tag)?;
+        if base_tag.contains("..") || !is_full_commit_id(commit) {
+            return Err(SourceError::Refused("bad name".into()));
+        }
+        let rel = format!("repos/{repo}/commits-since/{base_tag}...{commit}.json");
+        parse_commits_since(&self.source.required(&rel)?)
+    }
+
+    async fn release_by_tag(
+        &self,
+        repo: &str,
+        tag: &str,
+    ) -> Result<Option<GhRelease>, SourceError> {
+        check_repo(repo)?;
+        check_ref(tag)?;
+        match self
+            .source
+            .body(&format!("repos/{repo}/releases/tags/{tag}.json"))?
+        {
+            Some(body) => parse_gh_release(&body).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn tag_ref(&self, repo: &str, tag: &str) -> Result<Option<TagRef>, SourceError> {
+        check_repo(repo)?;
+        check_ref(tag)?;
+        match self
+            .source
+            .body(&format!("repos/{repo}/git/ref/tags/{tag}.json"))?
+        {
+            Some(body) => parse_tag_ref(&body).map(Some),
+            None => Ok(None),
         }
     }
 }

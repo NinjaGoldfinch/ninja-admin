@@ -1,0 +1,16 @@
+{
+  "token": "<INSTALLATION_TOKEN>",
+  "expires_at": "2026-12-16T10:00:00Z",
+  "permissions": {
+    "contents": "write",
+    "metadata": "read"
+  },
+  "repository_selection": "selected",
+  "repositories": [
+    {
+      "id": 1,
+      "name": "riot-proxy",
+      "full_name": "NinjaGoldfinch/riot-proxy"
+    }
+  ]
+}

@@ -147,8 +147,17 @@ fn main() -> ExitCode {
             "unset"
         };
         let cloudflare_zones = config.cloudflare.as_ref().map_or(0, |c| c.zones.len());
+        let signing_key = match secrets.signing_key() {
+            Some(k) => format!("set ({})", k.fingerprint()),
+            None => "unset".to_string(),
+        };
+        let tagger = if config.release_signing.is_some() {
+            "set"
+        } else {
+            "unset"
+        };
         println!(
-            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}; Cloudflare token {cloudflare_token}; Cloudflare account {cloudflare_account}; Cloudflare zones {cloudflare_zones}",
+            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}; Cloudflare token {cloudflare_token}; Cloudflare account {cloudflare_account}; Cloudflare zones {cloudflare_zones}; release signing key {signing_key}; release tagger {tagger}",
             config.services.len()
         );
         return ExitCode::SUCCESS;

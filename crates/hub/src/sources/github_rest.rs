@@ -20,12 +20,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SourceError;
 use super::github::{
+    BranchHead, CommitsSince, GhRelease, TagRef, parse_branch_commit, parse_commits_since,
+    parse_default_branch, parse_gh_release, parse_tag_ref,
+};
+use super::github::{
     CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
     RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, is_repo_path,
     parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments,
     parse_file_contents, parse_job, parse_pulls, parse_ref_statuses, parse_release,
     parse_repositories, parse_tags, rate_limit,
 };
+use crate::signing::SignedTag;
 
 /// The most pages one list may take. Reaching it is an error, not a short list.
 pub const MAX_PAGES: usize = 20;
@@ -350,6 +355,63 @@ impl<T: Transport + Sync> ReleaseReads for RestGitHub<T> {
             None => Ok(FileAt::Missing),
         }
     }
+    async fn default_head(&self, repo: &str) -> Result<BranchHead, SourceError> {
+        self.default_head_impl(repo).await
+    }
+
+    async fn commits_since(
+        &self,
+        repo: &str,
+        base_tag: &str,
+        commit: &str,
+    ) -> Result<CommitsSince, SourceError> {
+        check_repo(repo)?;
+        check_ref(base_tag)?;
+        if base_tag.contains("..") || !is_full_commit_id(commit) {
+            return Err(bad_name());
+        }
+        let path = format!("/repos/{repo}/compare/{base_tag}...{commit}?per_page=100");
+        parse_commits_since(&self.get(&path, "comparison").await?.body)
+    }
+
+    async fn release_by_tag(
+        &self,
+        repo: &str,
+        tag: &str,
+    ) -> Result<Option<GhRelease>, SourceError> {
+        check_repo(repo)?;
+        check_ref(tag)?;
+        let path = format!("/repos/{repo}/releases/tags/{tag}");
+        match self.fetch(&path, "release", true).await? {
+            Some(a) => parse_gh_release(&a.body).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn tag_ref(&self, repo: &str, tag: &str) -> Result<Option<TagRef>, SourceError> {
+        check_repo(repo)?;
+        check_ref(tag)?;
+        let path = format!("/repos/{repo}/git/ref/tags/{tag}");
+        match self.fetch(&path, "ref", true).await? {
+            Some(a) => parse_tag_ref(&a.body).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+impl<T: Transport + Sync> RestGitHub<T> {
+    async fn default_head_impl(&self, repo: &str) -> Result<BranchHead, SourceError> {
+        check_repo(repo)?;
+        let branch = parse_default_branch(
+            &self
+                .get(&format!("/repos/{repo}"), "repository")
+                .await?
+                .body,
+        )?;
+        check_ref(&branch)?;
+        let path = format!("/repos/{repo}/branches/{branch}");
+        let commit = parse_branch_commit(&self.get(&path, "branch").await?.body)?;
+        Ok(BranchHead { branch, commit })
+    }
 }
 
 // ---- dispatch and follow (P2-03) ----
@@ -583,4 +645,147 @@ impl<T: Transport + Sync> Runs for RestGitHub<T> {
         let path = format!("/repos/{repo}/check-runs/{check_run_id}/annotations?per_page=100");
         parse_annotations(&self.get(&path, "annotations").await?.body)
     }
+}
+
+// ---- release writes (P3-03) ----
+
+/// Why a release write did not complete. Each variant says whether anything may
+/// be visible on GitHub. None holds a token, a header, a body or a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// The token request was answered 403, 404 or 422: the App has no
+    /// Contents write yet. Nothing was made.
+    AppCannotTag(u16),
+    /// The token answer granted more (or other) than was asked for.
+    TokenTooWide,
+    /// No usable token answer. Nothing was made.
+    TokenUnavailable(Option<u16>),
+    /// GitHub refused a write with a 4xx, or did not answer it with a 2xx.
+    /// Nothing visible was made.
+    Refused(u16),
+    /// No answer, or a 3xx or 5xx, for a step that makes nothing visible.
+    Unavailable(Option<u16>),
+    /// The tag object was made but GitHub did not verify it, or did not answer
+    /// as asked. No ref was asked for. The text is one fixed reason name.
+    NotVerified(&'static str),
+    /// The ref exists already.
+    RefExists,
+    /// GitHub refused the ref with a 4xx.
+    RefRefused(u16),
+    /// The ref may or may not exist; the tag object's id is kept so that a
+    /// later pass can look.
+    Unconfirmed {
+        tag_object: String,
+        status: Option<u16>,
+    },
+    /// A name that cannot be put in a path. Nothing was sent.
+    BadName,
+}
+
+/// A tag that exists: the id of its tag object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagMade {
+    pub tag_object: String,
+}
+
+/// GitHub's documented `verification.reason` values other than `valid`.
+const REASONS: [&str; 12] = [
+    "expired_key",
+    "not_signing_key",
+    "gpgverify_error",
+    "gpgverify_unavailable",
+    "unsigned",
+    "unknown_signature_type",
+    "no_user",
+    "unverified_email",
+    "bad_email",
+    "unknown_key",
+    "malformed_signature",
+    "invalid",
+];
+
+fn text(x: Option<&serde_json::Value>) -> Option<&str> {
+    x.and_then(serde_json::Value::as_str)
+}
+
+/// The body of the tag object request: `tag`, `message`, `object`, `type` and
+/// `tagger`, and nothing else.
+pub fn tag_body(signed: &SignedTag) -> String {
+    serde_json::json!({
+        "tag": signed.tag(),
+        "message": signed.message(),
+        "object": signed.commit(),
+        "type": "commit",
+        "tagger": {
+            "name": signed.tagger().name,
+            "email": signed.tagger().email,
+            "date": signed.date(),
+        },
+    })
+    .to_string()
+}
+
+/// The body of the ref request: `ref` and `sha`, and nothing else.
+pub fn ref_body(tag: &str, tag_object: &str) -> String {
+    serde_json::json!({"ref": format!("refs/tags/{tag}"), "sha": tag_object}).to_string()
+}
+
+/// The body of the release notes request: `body` and nothing else.
+pub fn notes_body(text: &str) -> String {
+    serde_json::json!({"body": text}).to_string()
+}
+
+/// Judges GitHub's answer to the tag object request. `Ok` is the tag
+/// object's id; `Err` is one fixed reason name. The answer is read as a
+/// `Value`, never into a derived struct.
+pub fn judge_tag_answer(body: &[u8], signed: &SignedTag) -> Result<String, &'static str> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Err("other");
+    };
+    let sha = text(v.get("sha"));
+    let object = v.get("object");
+    let as_asked = text(v.get("tag")) == Some(signed.tag())
+        && text(object.and_then(|o| o.get("sha"))) == Some(signed.commit())
+        && text(object.and_then(|o| o.get("type"))) == Some("commit")
+        && sha.is_some_and(|s| is_full_commit_id(s) && s.len() == signed.commit().len());
+    if !as_asked {
+        return Err("answer_differs");
+    }
+    let verification = v.get("verification");
+    let verified =
+        verification.and_then(|x| x.get("verified")) == Some(&serde_json::Value::Bool(true));
+    let reason = text(verification.and_then(|x| x.get("reason")));
+    if !verified && let Some(r) = reason.and_then(|r| REASONS.iter().find(|k| **k == r)) {
+        return Err(r);
+    }
+    let payload = text(verification.and_then(|x| x.get("payload")));
+    if payload != Some(signed.payload()) {
+        return Err("payload_differs");
+    }
+    if !verified || reason != Some("valid") {
+        return Err("other");
+    }
+    Ok(sha.unwrap_or_default().to_string())
+}
+
+/// Whether a 201 answer to the ref request says what was asked.
+pub fn ref_answer_matches(body: &[u8], tag: &str, tag_object: &str) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    text(v.get("ref")) == Some(&format!("refs/tags/{tag}"))
+        && text(v.get("object").and_then(|o| o.get("sha"))) == Some(tag_object)
+        && text(v.get("object").and_then(|o| o.get("type"))) == Some("tag")
+}
+
+/// Whether a 422 answer to the ref request is the one for an existing ref.
+pub fn ref_exists_answer(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(|m| m == "Reference already exists")
+        })
+        .unwrap_or(false)
 }

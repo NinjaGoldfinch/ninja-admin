@@ -27,7 +27,8 @@
 //! newest first. They come from `history/{repo}/{env}` of `github`, which the
 //! collector writes: the live view first, then the older entries of the same
 //! deployments page. A version is listed when its entry reached live
-//! ([`reached_live`]), it has the shape of a release tag, it is not the live
+//! ([`reached_live`]), it has the shape of a release tag, it is not a main build
+//! ([`deploy_checks::is_main_build`], `v<semver>-main.<hex>`), it is not the live
 //! version of that environment and it was not listed before; at most
 //! [`ROLLBACK_MAX`] are kept. The list is the hub's best knowledge of what is
 //! still on the host, and it is no limit: the POST accepts any release tag.
@@ -444,7 +445,10 @@ fn rollback(
                 if versions.len() >= ROLLBACK_MAX {
                     break;
                 }
-                if !deploy_checks::is_release_tag(version) || seen.contains(&version) {
+                if !deploy_checks::is_release_tag(version)
+                    || deploy_checks::is_main_build(version)
+                    || seen.contains(&version)
+                {
                     continue;
                 }
                 seen.push(version);

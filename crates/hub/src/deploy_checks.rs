@@ -222,6 +222,21 @@ pub fn is_release_tag(v: &str) -> bool {
     !rest.is_empty() && rest.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'.')
 }
 
+/// Whether `v` is a main build's label: a release tag whose part after the
+/// first `-` is `main.` and one or more hex digits, as in
+/// `v0.5.0-main.0123456789ab`. kage-api's `staging-main.yml` names its deploy
+/// job "Deploy v<version>-main.<12 hex> to staging (main)". The rollback list
+/// and the collector's history count use this to keep such labels out. Only
+/// lower-case hex is accepted, as kage-api writes it.
+pub fn is_main_build(v: &str) -> bool {
+    is_release_tag(v)
+        && v.split_once('-')
+            .and_then(|(_, r)| r.strip_prefix("main."))
+            .is_some_and(|h| {
+                !h.is_empty() && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
 fn invisible(c: char) -> bool {
     matches!(c,
         '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'

@@ -1111,3 +1111,56 @@ async fn with_nothing_live_the_history_is_empty() {
         serde_json::json!([])
     );
 }
+
+#[tokio::test]
+async fn main_builds_do_not_count_towards_the_five_versions() {
+    let mains = [
+        "v2.13.0-main.000000000001",
+        "v2.13.0-main.000000000002",
+        "v2.13.0-main.000000000003",
+        "v2.13.0-main.000000000004",
+        "v2.13.0-main.000000000005",
+        "v2.13.0-main.000000000006",
+    ];
+    let mut staging = vec![entry(100, "v2.13.0", "success")];
+    for (i, m) in mains.iter().enumerate() {
+        staging.push(entry(101 + i as u64, m, "inactive"));
+    }
+    staging.push(entry(107, "v2.12.0", "inactive"));
+    staging.push(entry(108, "v2.11.0", "inactive"));
+    staging.push(entry(109, "v2.10.0", "inactive"));
+    staging.push(entry(110, "v2.9.0", "inactive"));
+    staging.push(entry(111, "v2.8.0", "inactive"));
+    let prod = long_pages().into_iter().nth(1).unwrap();
+    let dir = long_dir("gh_history_main_dir", &[("staging", staging), prod]);
+    let db = Db::open(&common::test_dir("gh_history_main").join("hub.sqlite3")).unwrap();
+    let gh = Counting::over(FakeGitHub::with_dir(&dir));
+    let mut c = GitHubCollector::new(gh.clone(), db.clone(), riot());
+    let report = c.sweep(T0).await;
+    assert_eq!(report.outcome, SweepOutcome::Complete);
+    let history = json(&db, &format!("history/{RIOT}/staging"));
+    assert_eq!(ids_of(&history), (100..=110).collect::<Vec<u64>>());
+    // The main-build views stay in the body.
+    for (i, m) in mains.iter().enumerate() {
+        assert_eq!(history[i + 1]["job"]["version"], *m);
+    }
+    for (i, v) in ["v2.12.0", "v2.11.0", "v2.10.0", "v2.9.0"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(history[7 + i]["job"]["version"], *v);
+    }
+    let log = gh.log();
+    for id in 101..=110 {
+        for l in [format!("status/{id}"), format!("job/{}", 5000 + id)] {
+            assert_eq!(log.iter().filter(|x| **x == l).count(), 1, "{l}: {log:?}");
+        }
+    }
+    assert!(!log.contains(&"status/111".to_string()), "{log:?}");
+    assert!(!log.contains(&"job/5111".to_string()), "{log:?}");
+    assert_eq!(
+        log.iter().filter(|l| *l == "deployments/staging").count(),
+        1
+    );
+    assert_eq!(row(&db, &format!("history/{RIOT}/staging")).error, None);
+}

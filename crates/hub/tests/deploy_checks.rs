@@ -4,7 +4,8 @@ use hub::board::{DeployRow, InProgress, LatestRelease, Production, Staging};
 use hub::collectors::github::ReleaseStatuses;
 use hub::config::Config;
 use hub::deploy_checks::{
-    Allowed, BREAK_GLASS_MAX, BREAK_GLASS_MIN, Gate, Refusal, Request, check, is_release_tag,
+    Allowed, BREAK_GLASS_MAX, BREAK_GLASS_MIN, Gate, Refusal, Request, check, is_main_build,
+    is_release_tag,
 };
 use hub::registry::Service;
 use hub::sources::github::{CommitStatus, DeploymentState, StatusState};
@@ -362,6 +363,28 @@ fn no_deploy_and_environment_and_order() {
         check(&both(), &row(), &[], &req("qa", "x", true, None)).unwrap_err(),
         Refusal::Environment
     );
+}
+
+#[test]
+fn main_build_shape() {
+    for ok in ["v0.5.0-main.0123456789ab", "v1.2.3-main.a"] {
+        assert!(is_main_build(ok), "{ok}");
+    }
+    for bad in [
+        "v0.5.0",
+        "v0.5.0-alpha.1",
+        "v0.5.0-main",
+        "v0.5.0-main.",
+        "v0.5.0-main.xyz",
+        "v0.5.0-main.ABC",
+        "v0.5.0-mainline.1",
+        "v0.5.0-rc.1-main.ab",
+        "main.ab",
+        "latest",
+        "",
+    ] {
+        assert!(!is_main_build(bad), "{bad:?}");
+    }
 }
 
 #[test]

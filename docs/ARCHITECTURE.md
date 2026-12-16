@@ -646,7 +646,10 @@ GitHub call of its own.
   `history/{repo}/{env}` reached live (the rule of `live_entry`, shared as
   `reached_live`), its job version has the shape of a release tag, it is not the
   environment's live version and it was not listed before. At most four are
-  kept (the collector reads for five including the live one). When the live
+  kept (the collector reads for five including the live one). A main build's
+  label (`v<semver>-main.<hex>`, from kage-api's Staging main workflow) is never
+  listed and does not count towards the five versions read (agreed by the owner
+  on 2026-12-16). When the live
   version is not known, `versions` is empty. Each has `version` and `refusal`:
   the refusal of `deploy_checks::check` for it, step-up treated as fresh and no
   break-glass text, except that `statuses_unknown` is shown as `null`, because

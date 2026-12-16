@@ -1323,6 +1323,49 @@ fn staging_is_listed_too_and_has_no_gate() {
 }
 
 #[test]
+fn main_builds_are_never_listed_and_take_no_place() {
+    let db = db("board_rollback_main");
+    release(&db, "O/svc", Some("v9.0.0"));
+    live(&db, "O/svc", "prod", "v0.5.0");
+    history(
+        &db,
+        "O/svc",
+        "prod",
+        &[
+            live_view("prod", "v0.5.0"),
+            old("prod", 2, "v0.5.0-main.aaaaaaaaaaaa"),
+            old("prod", 3, "v0.4.0"),
+            old("prod", 4, "v0.5.0-main.bbbbbbbbbbbb"),
+            old("prod", 5, "v0.3.0"),
+        ],
+        T0,
+    );
+    deriver(&db, SVC).refresh(T0).unwrap();
+    assert_eq!(names(&stored(&db, "svc"), "prod"), ["v0.4.0", "v0.3.0"]);
+}
+
+#[test]
+fn a_live_main_build_on_staging_is_not_listed() {
+    let db = db("board_rollback_live_main");
+    release(&db, "O/svc", Some("v9.0.0"));
+    let label = "v0.5.0-main.0123456789ab";
+    live(&db, "O/svc", "staging", label);
+    history(
+        &db,
+        "O/svc",
+        "staging",
+        &[
+            live_view("staging", label),
+            old("staging", 2, "v0.5.0"),
+            old("staging", 3, "v0.4.0"),
+        ],
+        T0,
+    );
+    deriver(&db, SVC).refresh(T0).unwrap();
+    assert_eq!(names(&stored(&db, "svc"), "staging"), ["v0.5.0", "v0.4.0"]);
+}
+
+#[test]
 fn an_unknown_live_version_gives_an_empty_list() {
     let db = db("board_rollback_no_live");
     release(&db, "O/svc", Some("v9.0.0"));

@@ -15,7 +15,8 @@
 //!   nothing is live. They are read after every `deployments/` and `statuses/`
 //!   row of the sweep has been tried, and on down the page until
 //!   [`HISTORY_VERSIONS`] distinct release-tag versions that reached live are
-//!   known (the live version counts) or the page ends. No second list call is
+//!   known (the live version counts) or the page ends. Main builds
+//!   (`is_main_build`) do not count. No second list call is
 //!   made. The row is written only when all its reads succeeded; a failure
 //!   other than a rate limit is recorded on it, keeps its old body and ends
 //!   this reading for the sweep, and touches no other row. It is not on the
@@ -45,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::db::Db;
-use crate::deploy_checks::is_release_tag;
+use crate::deploy_checks::{is_main_build, is_release_tag};
 use crate::sources::SourceError;
 use crate::sources::github::{
     CommitStatus, Deployment, DeploymentState, DeploymentView, GitHub, Job, Release, job_id,
@@ -552,8 +553,11 @@ impl<G: GitHub> GitHubCollector<G> {
     /// The body of `history/{repo}/{env}`: the live view, then the older
     /// entries of the same page, newest first, read until [`HISTORY_VERSIONS`]
     /// distinct release-tag versions that reached live are known. The live
-    /// version takes one place even when it is not a release tag. The next
-    /// entry is not asked once the places are full. It makes no list call.
+    /// version takes one place whatever its version. A main build
+    /// ([`is_main_build`]) does not count, so the reading goes on down the page
+    /// past it; a page holding mostly main builds can give a short list, which
+    /// is accepted. The next entry is not asked once the places are full. It
+    /// makes no list call.
     async fn older(&mut self, p: &Pending) -> Result<Vec<DeploymentView>, SourceError> {
         let Some(live) = &p.live else {
             return Ok(Vec::new());
@@ -573,6 +577,7 @@ impl<G: GitHub> GitHubCollector<G> {
             if reached_live(&view)
                 && let Some(v) = view.job.as_ref().and_then(|j| j.version.as_deref())
                 && is_release_tag(v)
+                && !is_main_build(v)
                 && !known.iter().any(|k| k == v)
             {
                 known.push(v.to_string());

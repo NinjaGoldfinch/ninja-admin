@@ -471,6 +471,10 @@ fn the_version_is_found_anywhere_in_a_job_name() {
         ("staging / Deploy v2.13.0 to staging", Some("v2.13.0")),
         ("Deploy v2.13.0 to", Some("v2.13.0")),
         ("Deploy v1.0.0-rc.1 to prod", Some("v1.0.0-rc.1")),
+        (
+            "Deploy v0.5.0-main.0123456789ab to staging (main)",
+            Some("v0.5.0-main.0123456789ab"),
+        ),
         ("Deploy main to staging", None),
         ("Deploy v to staging", None),
         ("Deploy v2.13.0", None),

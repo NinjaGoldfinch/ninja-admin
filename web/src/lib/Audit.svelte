@@ -1,4 +1,5 @@
 <script lang="ts">
+import { untrack } from "svelte";
 import {
 	AUDIT_TEXT,
 	type AuditItem,
@@ -41,7 +42,10 @@ function current(gen: number, r: LoadResult): boolean {
 async function refresh() {
 	const gen = ++generation;
 	phase = "loading";
-	more = "idle";
+	// A running older request keeps `more` at "loading" until it settles. The
+	// read is untracked: refresh runs inside an effect, which must not rerun
+	// whenever `more` changes.
+	if (untrack(() => more) === "failed") more = "idle";
 	const r = await loadAuditPage(fetcher);
 	if (!current(gen, r)) return;
 	if (r.kind === "ok") {
@@ -58,7 +62,10 @@ async function older() {
 	const gen = generation;
 	more = "loading";
 	const r = await loadAuditPage(fetcher, nextBefore);
-	if (!current(gen, r)) return;
+	if (!current(gen, r)) {
+		if (!disposed && gen !== generation) more = "idle";
+		return;
+	}
 	if (r.kind === "ok") {
 		items = appendPage(items, r.page);
 		nextBefore = r.page.next_before;

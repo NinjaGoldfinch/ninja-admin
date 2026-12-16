@@ -14,8 +14,8 @@ const row = (over: Record<string, unknown> = {}) => ({
 	id: 3,
 	at_ms: 1_700_000_000_000,
 	who: 3,
-	route: "POST /auth/login/finish",
-	action: "sign_in",
+	route: "/auth/login/finish",
+	action: "login.finish",
 	outcome: "allowed",
 	reason: null,
 	status: 200,
@@ -79,7 +79,9 @@ test("null reason and null status show as a dash", () => {
 	expect(r.reason).toBe("—");
 	expect(r.status).toBe("—");
 	expect(
-		auditRow(first(page([row({ reason: "stale", status: 403 })]))),
+		auditRow(
+			first(page([row({ outcome: "refused", reason: "stale", status: 403 })])),
+		),
 	).toMatchObject({ reason: "stale", status: "403" });
 });
 
@@ -87,14 +89,19 @@ test("reason, action and route are free strings", () => {
 	const r = auditRow(
 		first(
 			page([
-				row({ reason: "new_reason", action: "new_action", route: "X /y" }),
+				row({
+					outcome: "refused",
+					reason: "new_reason",
+					action: "new_action",
+					route: "/x/y",
+				}),
 			]),
 		),
 	);
 	expect([r.reason, r.action, r.route]).toEqual([
 		"new_reason",
 		"new_action",
-		"X /y",
+		"/x/y",
 	]);
 });
 
@@ -155,9 +162,13 @@ test("keys such as __proto__, constructor and toString are kept as data", () => 
 });
 
 test("a reason the screen does not know shows as plain text", () => {
-	const p = parseAuditPage(page([row({ reason: "github_refused" })]));
+	const p = parseAuditPage(
+		page([row({ outcome: "refused", reason: "github_refused" })]),
+	);
 	expect(p?.items[0] && auditRow(p.items[0]).reason).toBe("github_refused");
-	const q = parseAuditPage(page([row({ reason: "something_new" })]));
+	const q = parseAuditPage(
+		page([row({ outcome: "refused", reason: "something_new" })]),
+	);
 	expect(q?.items[0] && auditRow(q.items[0]).reason).toBe("something_new");
 });
 

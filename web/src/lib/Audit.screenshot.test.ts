@@ -13,8 +13,8 @@ const row = (id: number, over: Record<string, unknown> = {}) => ({
 	id,
 	at_ms: T - (20 - id) * 60_000,
 	who: 3,
-	route: "POST /auth/login/finish",
-	action: "sign_in",
+	route: "/auth/login/finish",
+	action: "login.finish",
 	outcome: "allowed",
 	reason: null,
 	status: 200,
@@ -27,8 +27,8 @@ const FIRST = {
 		row(20, {
 			outcome: "unfinished",
 			status: null,
-			route: "POST /api/sessions/revoke",
-			action: "sign_out_all",
+			route: "/api/sign-out-everywhere",
+			action: "sign_out_everywhere",
 			summary: { sessions: 2 },
 		}),
 		row(19, {
@@ -36,22 +36,22 @@ const FIRST = {
 			outcome: "refused",
 			reason: "no_session",
 			status: 401,
-			route: "POST /auth/register/start",
-			action: "register",
+			route: "/auth/register/start",
+			action: "register.start",
 			summary: { check: "setup code" },
 		}),
 		row(18, {
 			who: null,
-			route: "POST /auth/register/finish",
-			action: "register",
+			route: "/auth/register/finish",
+			action: "register.finish",
 			summary: { authority: "first_run" },
 		}),
-		row(17, { route: "POST /auth/logout", action: "sign_out", summary: {} }),
+		row(17, { route: "/api/sign-out", action: "sign_out", summary: {} }),
 	],
 	next_before: 17,
 };
 const OLDER = {
-	items: [row(16), row(15, { action: "sign_out" })],
+	items: [row(16), row(15, { route: "/api/sign-out", action: "sign_out" })],
 	next_before: null,
 };
 
@@ -122,7 +122,7 @@ test("rows show newest first with their text", async () => {
 	const rows = rowsText();
 	expect(rows[0].slice(1)).toEqual([
 		"passkey 3",
-		"sign_out_all POST /api/sessions/revoke",
+		"sign_out_everywhere /api/sign-out-everywhere",
 		"unfinished",
 		"—",
 		"—",
@@ -130,7 +130,7 @@ test("rows show newest first with their text", async () => {
 	]);
 	expect(rows[1].slice(1)).toEqual([
 		"no session",
-		"register POST /auth/register/start",
+		"register.start /auth/register/start",
 		"refused",
 		"no_session",
 		"401",
@@ -154,11 +154,11 @@ test("Load older appends the rows and disappears at the end", async () => {
 	await expect.poll(() => rowsText().length).toBe(6);
 	expect(h.paths).toEqual(["/api/audit", "/api/audit?before=17"]);
 	expect(rowsText().map((r) => r[2]?.split(" ")[0])).toEqual([
-		"sign_out_all",
-		"register",
-		"register",
+		"sign_out_everywhere",
+		"register.start",
+		"register.finish",
 		"sign_out",
-		"sign_in",
+		"login.finish",
 		"sign_out",
 	]);
 	expect(button("Load older")).toBeUndefined();
@@ -190,6 +190,31 @@ test("a Refresh that lands during Load older wins; the late page is dropped", as
 	await new Promise((r) => setTimeout(r, 50));
 	expect(rowsText().length).toBe(1);
 	expect(button("Load older")).toBeUndefined();
+});
+
+test("a Refresh during Load older keeps Load older disabled until the old page settles", async () => {
+	let release: () => void = () => {};
+	const h = newHub({ gate: new Promise<void>((r) => (release = r)) });
+	await setup(h);
+	await expect.poll(() => button("Load older")).toBeDefined();
+	button("Load older")?.click();
+	await expect.poll(() => h.paths.length).toBe(2);
+	h.first = { items: [row(30)], next_before: 30 };
+	button("Refresh")?.click();
+	await expect.poll(() => rowsText().length).toBe(1);
+	const older = button("Load older") as HTMLButtonElement;
+	expect(older).toBeDefined();
+	expect(older.disabled).toBe(true);
+	older.click();
+	expect(h.paths).toEqual(["/api/audit", "/api/audit?before=17", "/api/audit"]);
+	release();
+	await expect
+		.poll(() => (button("Load older") as HTMLButtonElement).disabled)
+		.toBe(false);
+	expect(rowsText().length).toBe(1);
+	h.gate = undefined;
+	button("Load older")?.click();
+	await expect.poll(() => h.paths.at(-1)).toBe("/api/audit?before=30");
 });
 
 test("an empty page shows the empty text", async () => {
@@ -266,13 +291,18 @@ test("app: a 401 from the audit screen closes the stream and shows sign-in", asy
 const LONG = {
 	items: [
 		row(21, {
-			route: "POST /api/deploys",
+			route: "/api/deploys",
 			action: "deploy",
+			outcome: "refused",
 			reason: "github_refused",
+			status: 503,
 			summary: {
 				service: "riot-proxy",
 				env: "prod",
-				break_glass: "x".repeat(200),
+				version: "v2.13.0",
+				gate: "break_glass",
+				reason: "x".repeat(200),
+				step: "token",
 			},
 		}),
 		...FIRST.items,

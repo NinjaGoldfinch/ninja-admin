@@ -117,9 +117,10 @@ sh /root/ninja-admin-deploy/install-hub.sh --github-app
 ```
 
 It asks at hidden prompts for the client ID and the installation ID, and at a
-visible prompt for the path `/root/<FILE>`, and writes the three `NINJA_ADMIN_HUB_GITHUB_*` lines into
-`/etc/ninja-admin/env`. Delete the PEM in the container and on the Proxmox host.
-Restart the hub afterwards: `systemctl restart ninja-admin-hub`.
+visible prompt for the path `/root/<FILE>`, and writes the three
+`NINJA_ADMIN_HUB_GITHUB_*` lines into `/etc/ninja-admin/env`. Delete the PEM in
+the container and on the Proxmox host. Restart the hub afterwards: `systemctl
+restart ninja-admin-hub`.
 
 To let the panel start deploys (P2-03), also give the App **Actions: Read and
 write** (GitHub > Settings > Developer settings > GitHub Apps > the hub's App >

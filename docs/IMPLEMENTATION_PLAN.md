@@ -342,7 +342,9 @@ the gate.
 - [x] Each refusal names its reason, and the reasons match `ngf-deploy`'s.
 - [x] A break-glass deploy needs a written reason and a step-up check.
 
-Notes: "in progress" means a run of any version in that environment, which is wider than `ngf-deploy`. A service with no staging environment skips the staging rule. Every production deploy needs a fresh step-up (O4).
+Notes: "in progress" means a run of any version in that environment, which is
+wider than `ngf-deploy`. A service with no staging environment skips the staging
+rule. Every production deploy needs a fresh step-up (O4).
 
 ## P2-03 Dispatch and follow
 
@@ -384,7 +386,8 @@ P2-03. Checked by: the gate.
 
 After: P2-04. Checked by: the owner.
 
-- [ ] `ninja-monitor` is deployed to staging from the panel.
+- [ ] A service with a staging environment (for example `riot-proxy`) is
+      deployed to staging from the panel.
 - [ ] One service is deployed to production from the panel, approved on GitHub.
 - [ ] A rollback from the panel restores the previous version.
 

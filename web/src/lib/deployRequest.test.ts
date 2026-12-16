@@ -94,6 +94,14 @@ describe("postDeploy", () => {
 		});
 	});
 
+	test("a non-403 answer with error step_up_required is a plain refusal", async () => {
+		for (const status of [400, 409, 422, 500]) {
+			expect(
+				await postDeploy(BODY, answer(status, { error: "step_up_required" }).f),
+			).toEqual({ kind: "refused", error: "step_up_required" });
+		}
+	});
+
 	test("401 is signed out", async () => {
 		expect(await postDeploy(BODY, answer(401).f)).toEqual({
 			kind: "signed_out",

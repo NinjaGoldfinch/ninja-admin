@@ -772,6 +772,109 @@ step-up is the approval.
   (P2-03 decides what a stale row means). There is no force. A host changed by
   hand with `ngf-host` is not seen.
 
+### Release rules (P3-01)
+
+`crates/hub/src/release_rules.rs` answers "may this version be released at this
+commit now?". It is pure: no route, no GitHub call, no clock, no I/O, no
+logging, and nothing in it creates, moves or deletes a tag. Nothing calls it
+until P3-03, which reads the inputs at the moment of the release, calls the
+check, and only then signs a tag from the `Allowed` it returns. `Allowed` has
+private fields and no public constructor, so only `check` makes one. The rules
+follow the factory's `src/factory/release.py` (read at `570d02f`), with the
+differences listed below.
+
+- **Inputs.** The service's registry entry; a `Candidate` (the full commit id,
+  whether it is on the default branch, its check runs and its commit
+  statuses); the repository's tags, read whole; and the requested version, which
+  is the whole tag name as typed (nothing is trimmed or folded).
+- **The `release` table.** A service can be released only when it has one:
+  `release = {}` turns it on with the defaults, and a service without it is
+  refused `no_release`. `release.tag_pattern` defaults to `v<semver>`.
+  `release.required_checks` (default none) names checks that must be on the
+  commit. Unknown keys are errors.
+- **The pattern's grammar.** A prefix and then exactly one `<semver>`, with no
+  other `<` or `>`. The prefix is 0 to 32 ASCII letters, digits, `-` and `_`; it
+  does not begin with `-` and does not end in a digit, so every tag it makes is
+  a valid ref name. It is checked when the config is read, and the error names
+  `release.tag_pattern` and never holds the value. `required_checks` has at
+  most 32 entries, each 1 to 100 characters, with no control character, no
+  white space at either end and no repeat.
+- **A stable tag** is the prefix, exactly, and then `MAJOR.MINOR.PATCH`: three
+  runs of ASCII digits joined by single dots, each `0` or without a leading
+  zero and fitting `u64`, at most 64 bytes in all. A pre-release (`-rc.1`),
+  build text, another prefix, a leading zero and a number too big for `u64`
+  are not stable. Versions are ordered by number, so `v2.9.0` is below
+  `v2.13.0`. Only stable tags are listed and compared; no pre-release tag counts
+  as the latest or toward any limit, and the list has no cap.
+- **What counts as green.** A check run is green when its status is
+  `completed` and its conclusion is `success`, `neutral` or `skipped`. A commit
+  status is green at `success`. A run with any other conclusion (`failure`,
+  `timed_out`, `cancelled`, `action_required`, `stale`, `startup_failure`, none,
+  or a value the hub does not know) and a status at `failure`, `error` or an
+  unknown state are failed. A run that is not `completed` and a status at
+  `pending` are pending. A required name must equal, exactly and with case, a
+  run's name or a status's context; with no required name there must be at
+  least one check run (a status alone, such as `prod/deployed` left by an
+  earlier deploy, is no proof of CI). Failed is told before pending, and pending
+  before missing. Every run of the commit counts.
+- **Order.** The first refusal wins: `no_release`, `version`, `tag_exists`,
+  `not_higher`, `commit`, `not_on_default_branch`, `checks_failed`,
+  `checks_pending`, `checks_missing`. A request equal to an existing stable tag
+  is `tag_exists`, because that rule runs first.
+- **Reasons, next to the factory's kinds.**
+
+  | name | meaning | the factory |
+  |---|---|---|
+  | `no_release` | the service has no `release` table | `not_enabled` |
+  | `version` | not the pattern's prefix and `MAJOR.MINOR.PATCH` | `bad_tag` |
+  | `tag_exists` | a tag of that exact name exists, at any commit and of any kind | `exists` (its `released`, `tag_moved` and `tag_gone` are about the factory's own rows) |
+  | `not_higher` | not strictly above the latest stable tag | `not_higher` |
+  | `commit` | not a full id (40 or 64 characters of `0-9a-f`), or the statuses are of another commit | `commit` |
+  | `not_on_default_branch` | the caller says the commit is not on the default branch | none: the factory tags only the head (`no_head`, `head_moved`) |
+  | `checks_failed` | a check run or status failed | `checks` |
+  | `checks_pending` | a check run or status has not finished | `checks` |
+  | `checks_missing` | a required check is absent, or there is no check run | `checks` |
+
+  Factory kinds with no hub name here: `unknown_project` (the route resolves
+  the service), `no_app`, `token`, `tags`, `fetch` and `not_fetched` (errors of
+  a read, which P3-03 maps), `in_progress`, `lost`, `released`, `tag_moved` and
+  `tag_gone` (the factory's own rows), `not_confirmed`, `way_in`, `notes` and
+  `decided_by` (P3-03's request).
+- **The reads** are on their own trait, `ReleaseReads`, in
+  `sources/github.rs`, with a real client and a fake. All are GETs within the
+  App's existing read permissions: `tags` (`GET /repos/{o}/{r}/tags`, 100 a
+  page, up to 2,000 tags; reaching the page cap is an error and never a short
+  list), `compare` (`GET /repos/{o}/{r}/compare/{base}...{commit}`, where the
+  commit is on the branch only when the answer is `behind` or `identical` with
+  nothing ahead; any other or unknown status is false and a 404 is an error)
+  and `check_runs` (`GET /repos/{o}/{r}/commits/{commit}/check-runs`). The
+  commit statuses reuse `ref_statuses`. Commits are named by a full id only,
+  never a branch name or a short id, which GitHub also answers for but which
+  can move. No collector or route uses these reads until P3-03.
+- **Differences from the factory.** Stable versions only, and pre-release tags
+  never count (the factory allows and orders `-rc.N`). Any commit on the
+  default branch (the factory: only its head). Checks are always judged, and
+  commit statuses count too (the factory: check runs only, and only when
+  `ci.required` names checks). Three names for the factory's one `checks`. The
+  tag list is read whole, up to 2,000 tags, and a longer list is an error (the
+  factory: 300). A service is switched on by its `release` table (the factory:
+  `release.enabled`).
+- **Limits.** The check believes what it is given, so P3-03 must read at the
+  moment of the release; the real guard against a tag that appeared meanwhile
+  is GitHub refusing to create a ref that exists, with no force anywhere. Every
+  check run of the commit counts, so a failed or cancelled deploy that was
+  started on the default branch while the commit was its head blocks a release
+  of that commit until the job is run again and passes, or a newer commit is
+  released instead; two runs of one name from different events are both judged
+  (GitHub's `filter=latest` keeps only the latest attempt within one check
+  suite). With no `required_checks`, one green run of any kind is enough, so
+  each service should name its CI check. There is no read of branch
+  protection (the App has no Administration permission). A prefix other than `v`
+  makes tags that `deploy_checks::is_release_tag` refuses, so such a service
+  could be released but not deployed from the panel. An old tag with a leading
+  zero is not counted as stable. The cap of 2,000 counts every tag, and
+  reaching it is an error, not a shorter list.
+
 ### Dispatch and follow (P2-03)
 
 `crates/hub/src/dispatch.rs`. The handler checks in this order, all before any

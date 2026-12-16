@@ -13,6 +13,7 @@ pub mod deploy_checks;
 pub mod dispatch;
 pub mod notify;
 pub mod registry;
+pub mod release_rules;
 pub mod routes;
 pub mod secrets;
 pub mod sources;

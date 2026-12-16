@@ -1,0 +1,11 @@
+{
+  "state": "pending",
+  "sha": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+  "statuses": [
+    {
+      "context": "staging/smoke",
+      "state": "pending",
+      "updated_at": "2026-12-14T03:31:00Z"
+    }
+  ]
+}

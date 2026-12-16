@@ -89,7 +89,7 @@ Status: Proposed.
 
 Tagged releases move from the factory to the panel once the read-only views work. The factory keeps its own self-deploy.
 
-Status: Proposed.
+Status: Agreed (by the owner on 2026-12-16).
 
 ### D13
 
@@ -159,7 +159,9 @@ Recommendation: Keep tagging local: the panel shows the command and continues wh
 
 Blocks: P3-03.
 
-Status: Open.
+Status: Answered.
+
+2026-12-16: releases are made from the panel with no terminal. The hub creates the release tag itself, signed with its own signing-only SSH key, which the owner registers on his GitHub account as a signing key so that tags show Verified. The key is held root-only on the hub's host like the other secrets. The write access to push a tag is a short-lived token for one repository at that moment, as for deploys (P3-03 builds this).
 
 ### O6
 
@@ -169,5 +171,7 @@ Recommendation: A `release-prep.yml` workflow in each repository, dispatched by 
 
 Blocks: P3-05.
 
-Status: Open.
+Status: Answered.
+
+2026-12-16: the panel starts a release-prep.yml workflow in each service's repository that opens the version-bump pull request, so that CI runs on it (P3-05 builds this; the exact token arrangement is decided in P3-05's plan).
 

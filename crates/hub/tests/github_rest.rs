@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use hub::sources::SourceError;
-use hub::sources::github::{CiState, DeploymentState, GitHub, StatusState};
+use hub::sources::github::{CiState, DeploymentState, GitHub, ReleaseReads, StatusState};
 use hub::sources::github_rest::{HttpAnswer, MAX_PAGES, RestGitHub, Transport};
 
 const SECRET: &str = "SECRET-VALUE-1234";
@@ -494,4 +494,154 @@ async fn a_bad_name_is_refused_before_any_request_and_not_echoed() {
     // Names with slashes in a ref are allowed (a branch such as `release/1`).
     let ok = Mem::one(reply(200, runs("success")));
     assert!(client(&ok).ci_state("o/r", "release/1.2_x-y").await.is_ok());
+}
+
+// ---- the release reads (P3-01) ----
+
+const C40: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn c64() -> String {
+    "ab".repeat(32)
+}
+
+fn tags_body(names: &[&str]) -> String {
+    let items: Vec<String> = names
+        .iter()
+        .map(|n| format!(r#"{{"name":"{n}","commit":{{"sha":"{C40}"}}}}"#))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+#[tokio::test]
+async fn tags_are_read_in_pages_of_one_hundred_and_joined() {
+    let first = "/repos/o/r/tags?per_page=100";
+    let page2 = "/repos/o/r/tags?per_page=100&page=2";
+    let mem = Mem::routes(vec![
+        (
+            first,
+            reply(200, tags_body(&["v1.0.0"])).link(&format!("<{NEXT}{page2}>; rel=\"next\"")),
+        ),
+        (page2, reply(200, tags_body(&["v1.1.0", "alpha"]))),
+    ]);
+    let tags = client(&mem).tags("o/r").await.unwrap();
+    let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["v1.0.0", "v1.1.0", "alpha"]);
+    assert_eq!(tags[0].sha, C40);
+    assert_eq!(mem.seen(), [first, page2]);
+}
+
+#[tokio::test]
+async fn too_many_pages_of_tags_is_an_error_and_not_a_short_list() {
+    let mem = Mem::with(|path| {
+        let n: usize = path
+            .split("&page=")
+            .nth(1)
+            .map_or(1, |p| p.parse().unwrap());
+        Ok(reply(200, tags_body(&["v1.0.0"])).link(&format!(
+            "<{NEXT}/repos/o/r/tags?per_page=100&page={}>; rel=\"next\"",
+            n + 1
+        )))
+    });
+    let err = client(&mem).tags("o/r").await.unwrap_err();
+    assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+    assert_eq!(mem.seen().len(), MAX_PAGES);
+}
+
+#[tokio::test]
+async fn compare_asks_for_one_path_with_the_default_branch_as_base() {
+    let path = format!("/repos/o/r/compare/main...{C40}?per_page=1");
+    let mem = Mem::routes(vec![(
+        path.as_str(),
+        reply(200, r#"{"status":"behind","ahead_by":0,"behind_by":3}"#),
+    )]);
+    let c = client(&mem).compare("o/r", "main", C40).await.unwrap();
+    assert!(c.head_in_base());
+    assert_eq!(mem.seen(), [path]);
+}
+
+#[tokio::test]
+async fn check_runs_of_a_commit_are_read_in_pages_with_their_names() {
+    let first = format!("/repos/o/r/commits/{C40}/check-runs?per_page=100");
+    let page2 = format!("/repos/o/r/commits/{C40}/check-runs?per_page=100&page=2");
+    let mem = Mem::routes(vec![
+        (
+            first.as_str(),
+            reply(200, runs("success")).link(&format!("<{NEXT}{page2}>; rel=\"next\"")),
+        ),
+        (page2.as_str(), reply(200, runs("failure"))),
+    ]);
+    let got = client(&mem).check_runs("o/r", C40).await.unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].name, "x");
+    assert_eq!(got[1].conclusion.as_deref(), Some("failure"));
+    assert_eq!(mem.seen(), [first, page2]);
+}
+
+#[tokio::test]
+async fn a_branch_a_short_id_or_upper_case_is_refused_before_any_request() {
+    let upper = C40.to_ascii_uppercase();
+    let mem = Mem::one(reply(200, "{}"));
+    let c = client(&mem);
+    for bad in ["main", "0123abc", upper.as_str(), &C40[..39], ""] {
+        assert!(matches!(
+            c.compare("o/r", "main", bad).await,
+            Err(SourceError::Refused(_))
+        ));
+        assert!(matches!(
+            c.check_runs("o/r", bad).await,
+            Err(SourceError::Refused(_))
+        ));
+    }
+    for base in ["a..b", "..", "", "a b", "a/../b"] {
+        assert!(matches!(
+            c.compare("o/r", base, C40).await,
+            Err(SourceError::Refused(_))
+        ));
+    }
+    assert!(c.tags("bad").await.is_err());
+    assert!(c.compare("bad", "main", C40).await.is_err());
+    assert!(c.check_runs("bad", C40).await.is_err());
+    assert!(mem.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_compare_that_is_not_found_is_an_error_and_never_on_the_branch() {
+    let mem = Mem::one(reply(404, format!("{{\"message\":\"{SECRET}\"}}")));
+    let err = client(&mem)
+        .compare("o/r", "main", &c64())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Refused(_)), "{err:?}");
+    no_secret(&err);
+}
+
+#[tokio::test]
+async fn each_compare_status_says_whether_the_commit_is_in_the_base() {
+    for (status, ahead, want) in [
+        ("behind", 0, true),
+        ("identical", 0, true),
+        ("behind", 1, false),
+        ("ahead", 2, false),
+        ("diverged", 2, false),
+        ("brand-new", 0, false),
+        ("", 0, false),
+    ] {
+        let body = format!(r#"{{"status":"{status}","ahead_by":{ahead},"behind_by":1}}"#);
+        let mem = Mem::one(reply(200, body));
+        let c = client(&mem).compare("o/r", "main", C40).await.unwrap();
+        assert_eq!(c.head_in_base(), want, "{status} {ahead}");
+    }
+}
+
+#[tokio::test]
+async fn a_compare_without_its_counts_is_malformed() {
+    for body in [
+        r#"{"status":"behind","behind_by":1}"#,
+        r#"{"status":"behind","ahead_by":0}"#,
+        r#"{"ahead_by":0,"behind_by":1}"#,
+    ] {
+        let mem = Mem::one(reply(200, body));
+        let err = client(&mem).compare("o/r", "main", C40).await.unwrap_err();
+        assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+    }
 }

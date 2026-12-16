@@ -21,6 +21,7 @@ fn service(name: &str) -> Service {
         repo: "O/r".into(),
         ingest_host: None,
         admin_url: None,
+        release: None,
         deploy: Some(Deploy {
             workflow: "deploy.yml".into(),
             environments: vec!["staging".into(), "prod".into()],

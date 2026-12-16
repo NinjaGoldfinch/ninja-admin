@@ -4,6 +4,7 @@ use std::path::Path;
 
 use hub::config::Config;
 use hub::registry::{AdminUrl, AdminUrlError, Route, service_repos, service_token_var};
+use hub::release_rules::TagPattern;
 
 const BASE: &str = "[server]\nlisten = \"127.0.0.1:1\"\nadmin_listen = \"127.0.0.1:2\"\n[storage]\ndatabase = \"x.db\"\n";
 const MARKER: &str = "marker-value-zq7";
@@ -512,4 +513,126 @@ mod ingest_url {
         let err = parse("[ingest]\n").unwrap_err();
         assert!(err.contains("url"), "{err}");
     }
+}
+
+// ---- the release table (P3-01) ----
+
+fn release(table: &str) -> Result<Config, String> {
+    parse(&service(&format!(
+        "name = \"a\"\nrepo = \"o/a\"\nrelease = {table}"
+    )))
+}
+
+#[test]
+fn a_service_with_no_release_table_has_none() {
+    let c = parse(&service("name = \"a\"\nrepo = \"o/a\"")).unwrap();
+    assert!(c.services[0].release.is_none());
+}
+
+#[test]
+fn an_empty_release_table_turns_releases_on_with_the_defaults() {
+    let c = release("{}").unwrap();
+    let r = c.services[0].release.as_ref().unwrap();
+    assert_eq!(r.tag_pattern, TagPattern::default());
+    assert_eq!(r.tag_pattern.prefix(), "v");
+    assert_eq!(r.tag_pattern.text(), "v<semver>");
+    assert!(r.required_checks.is_empty());
+}
+
+#[test]
+fn a_custom_tag_pattern_and_required_checks_are_read() {
+    let c = release(
+        "{ tag_pattern = \"rel-<semver>\", required_checks = [\"check\", \"ci / build\"] }",
+    )
+    .unwrap();
+    let r = c.services[0].release.as_ref().unwrap();
+    assert_eq!(r.tag_pattern.prefix(), "rel-");
+    assert_eq!(r.required_checks, ["check", "ci / build"]);
+    // A bare pattern has an empty prefix, and a 32 character prefix is the most.
+    assert_eq!(
+        release("{ tag_pattern = \"<semver>\" }").unwrap().services[0]
+            .release
+            .as_ref()
+            .unwrap()
+            .tag_pattern
+            .prefix(),
+        ""
+    );
+    let long = format!("{{ tag_pattern = \"{}<semver>\" }}", "a".repeat(32));
+    assert!(release(&long).is_ok());
+}
+
+#[test]
+fn a_bad_tag_pattern_is_refused_and_its_value_is_not_echoed() {
+    let long = format!("{MARKER}x{}<semver>", "a".repeat(33));
+    for pattern in [
+        format!("{MARKER}x"),
+        format!("{MARKER}x<semver><semver>"),
+        format!("{MARKER}x<semver>x"),
+        format!("{MARKER}x<semver>-{MARKER}x"),
+        format!("-{MARKER}x<semver>"),
+        format!("{MARKER}x1<semver>"),
+        format!("{MARKER}x.<semver>"),
+        format!("{MARKER}x/<semver>"),
+        format!("{MARKER}x <semver>"),
+        format!("{MARKER}x<semver"),
+        format!("{MARKER}x<<semver>"),
+        format!("{MARKER}x>"),
+        long,
+        "a".repeat(33) + "<semver>",
+        String::new(),
+    ] {
+        let err = release(&format!("{{ tag_pattern = \"{pattern}\" }}")).unwrap_err();
+        assert!(err.contains("release.tag_pattern"), "{err}");
+        no_echo(&err);
+    }
+}
+
+#[test]
+fn an_unknown_key_in_the_release_table_is_refused() {
+    let err = release(&format!("{{ {MARKER} = 1 }}")).unwrap_err();
+    assert!(err.contains("unknown field"), "{err}");
+    let err = release("{ tag_prefix = \"v\" }").unwrap_err();
+    assert!(err.contains("unknown field"), "{err}");
+}
+
+#[test]
+fn the_required_checks_have_limits_and_the_errors_hold_no_value() {
+    let names = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("\"{MARKER}{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    assert!(release(&format!("{{ required_checks = [{}] }}", names(32))).is_ok());
+    let hundred = "x".repeat(100);
+    assert!(release(&format!("{{ required_checks = [\"{hundred}\"] }}")).is_ok());
+    for bad in [
+        format!("{{ required_checks = [{}] }}", names(33)),
+        "{ required_checks = [\"\"] }".to_string(),
+        format!("{{ required_checks = [\"{MARKER}{hundred}\"] }}"),
+        format!("{{ required_checks = [\"a\\u0007{MARKER}\"] }}"),
+        format!("{{ required_checks = [\"a\\n{MARKER}\"] }}"),
+        format!("{{ required_checks = [\" {MARKER}\"] }}"),
+        format!("{{ required_checks = [\"{MARKER} \"] }}"),
+        format!("{{ required_checks = [\"{MARKER}\", \"{MARKER}\"] }}"),
+    ] {
+        let err = release(&bad).unwrap_err();
+        assert!(
+            err.contains("service a: release.required_checks"),
+            "{err} for {bad}"
+        );
+        no_echo(&err);
+    }
+}
+
+#[test]
+fn the_example_file_turns_releases_on_for_its_service() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/services.example.toml"),
+    )
+    .unwrap();
+    let c = parse(&text).unwrap();
+    let r = c.services[0].release.as_ref().unwrap();
+    assert_eq!(r.tag_pattern, TagPattern::default());
 }

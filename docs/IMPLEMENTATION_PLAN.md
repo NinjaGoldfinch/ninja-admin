@@ -400,13 +400,16 @@ After: P2-04. Checked by: the owner.
 Read: the factory's `src/factory/release.py`, its tests, and "Tagged releases"
 in the factory's `docs/ARCHITECTURE.md`. After: P2-01. Checked by: the gate.
 
-- [ ] A release names a commit on the default branch whose checks are all
+- [x] A release names a commit on the default branch whose checks are all
       green.
-- [ ] The version must match the project's tag pattern and be higher than the
+- [x] The version must match the project's tag pattern and be higher than the
       latest stable tag.
-- [ ] An existing tag is never moved or deleted.
-- [ ] Only stable tags are listed, so pre-release tags do not count toward any
+- [x] An existing tag is never moved or deleted.
+- [x] Only stable tags are listed, so pre-release tags do not count toward any
       limit.
+
+The `release` table turns a service on, and only stable versions are released.
+See ARCHITECTURE "Release rules (P3-01)".
 
 ## P3-02 The version-file check
 

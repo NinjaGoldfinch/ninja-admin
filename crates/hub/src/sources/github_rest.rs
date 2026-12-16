@@ -20,9 +20,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SourceError;
 use super::github::{
-    CheckRun, CiState, Deployment, DeploymentStatus, GitHub, Job, PullRequest, RefStatuses,
-    Release, Repo, ci_state, parse_check_runs, parse_deployment_statuses, parse_deployments,
-    parse_job, parse_pulls, parse_ref_statuses, parse_release, parse_repositories, rate_limit,
+    CheckRun, CiState, Comparison, Deployment, DeploymentStatus, GitHub, Job, PullRequest,
+    RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, parse_check_runs,
+    parse_compare, parse_deployment_statuses, parse_deployments, parse_job, parse_pulls,
+    parse_ref_statuses, parse_release, parse_repositories, parse_tags, rate_limit,
 };
 
 /// The most pages one list may take. Reaching it is an error, not a short list.
@@ -302,6 +303,39 @@ impl<T: Transport + Sync> GitHub for RestGitHub<T> {
         check_repo(repo)?;
         let path = format!("/repos/{repo}/actions/jobs/{job_id}");
         parse_job(&self.get(&path, "job").await?.body)
+    }
+}
+
+impl<T: Transport + Sync> ReleaseReads for RestGitHub<T> {
+    async fn tags(&self, repo: &str) -> Result<Vec<Tag>, SourceError> {
+        check_repo(repo)?;
+        let path = format!("/repos/{repo}/tags?per_page=100");
+        self.pages(path, "tags", parse_tags).await
+    }
+
+    async fn compare(
+        &self,
+        repo: &str,
+        base: &str,
+        commit: &str,
+    ) -> Result<Comparison, SourceError> {
+        check_repo(repo)?;
+        check_ref(base)?;
+        // `..` inside a name would change what the range means.
+        if base.contains("..") || !is_full_commit_id(commit) {
+            return Err(bad_name());
+        }
+        let path = format!("/repos/{repo}/compare/{base}...{commit}?per_page=1");
+        parse_compare(&self.get(&path, "comparison").await?.body)
+    }
+
+    async fn check_runs(&self, repo: &str, commit: &str) -> Result<Vec<CheckRun>, SourceError> {
+        check_repo(repo)?;
+        if !is_full_commit_id(commit) {
+            return Err(bad_name());
+        }
+        let path = format!("/repos/{repo}/commits/{commit}/check-runs?per_page=100");
+        self.pages(path, "check runs", parse_check_runs).await
     }
 }
 

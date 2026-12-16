@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hub::registry::AdminUrl;
+use hub::release_rules;
 use hub::sources::SourceError;
 use hub::sources::cloudflare::{Cloudflare, GraphqlRequest, parse_graphql_answer};
 use hub::sources::fake::{
@@ -14,9 +15,9 @@ use hub::sources::fake::{
 };
 use hub::sources::github::{
     CheckRun, CiState, Deployment, DeploymentState, DeploymentStatus, DeploymentView, GitHub, Job,
-    StatusState, Visibility, ci_state, job_id, job_version, live_entry, parse_check_runs,
-    parse_deployment_statuses, parse_deployments, parse_job, parse_pulls, parse_ref_statuses,
-    parse_release, parse_repositories, rate_limit,
+    ReleaseReads, StatusState, Visibility, ci_state, job_id, job_version, live_entry,
+    parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments, parse_job,
+    parse_pulls, parse_ref_statuses, parse_release, parse_repositories, parse_tags, rate_limit,
 };
 use hub::sources::ingest::{
     AlertKind, HostStatus, Ingest, StatsAnswer, parse_host_alerts, parse_host_stats, parse_hosts,
@@ -290,6 +291,9 @@ async fn the_github_fake_fails_in_each_way_and_recovers() {
         expect(f, g.deployments(RIOT, "prod").await.unwrap_err());
         expect(f, g.ref_statuses(RIOT, "v2.12.0").await.unwrap_err());
         expect(f, g.job(RIOT, 8002).await.unwrap_err());
+        expect(f, g.tags(RIOT).await.unwrap_err());
+        expect(f, g.compare(RIOT, "main", &sha64('a')).await.unwrap_err());
+        expect(f, g.check_runs(RIOT, &sha64('a')).await.unwrap_err());
         // The failure stays until it is cleared.
         expect(f, g.repos().await.unwrap_err());
         if f == Failure::Malformed {
@@ -372,6 +376,10 @@ fn every_parse_function_maps_a_broken_body_to_malformed_without_echoing_it() {
         parse_host_stats(&planted("host")).map(drop),
         parse_host_alerts(&planted("events")).map(drop),
         parse_graphql_answer(&planted("data")).map(drop),
+        parse_tags(&planted("a")).map(drop),
+        parse_tags(&wrong_type()).map(drop),
+        parse_compare(&planted("status")).map(drop),
+        parse_compare(&wrong_type()).map(drop),
         parse_repositories(&wrong_type()).map(drop),
         parse_pulls(&wrong_type()).map(drop),
         parse_release(&wrong_type()).map(drop),
@@ -822,9 +830,15 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/actions/runs/7000/pending_deployments.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/deploy.yml/dispatches.json",
     "github/repos/NinjaGoldfinch/riot-proxy/check-runs/8100/annotations.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/check-runs.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/status.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2/check-runs.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits/b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2/status.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits/main/check-runs.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits/v2.12.0/status.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits/v2.13.0/status.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/compare/main...a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/compare/main...b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9000/statuses.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9001/statuses.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9002/statuses.json",
@@ -832,6 +846,7 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/staging.json",
     "github/repos/NinjaGoldfinch/riot-proxy/pulls.json",
     "github/repos/NinjaGoldfinch/riot-proxy/releases/latest.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/tags.json",
     "ingest/hosts.json",
     "ingest/hosts/ngf-prod-syd1/alerts.json",
     "ingest/hosts/ngf-prod-syd1/stats.json",
@@ -897,4 +912,82 @@ fn release_build_does_not_switch_on_the_fakes() {
         .find(|l| l.trim_start().starts_with("default"));
     assert!(default.is_none_or(|l| !l.contains("fakes")), "{default:?}");
     assert!(manifest.contains("fakes = []"));
+}
+
+// ---- release reads and rules (P3-01) ----
+
+#[tokio::test]
+async fn the_release_reads_answer_from_their_fixtures() {
+    let g = FakeGitHub::from_fixtures();
+    let tags = g.tags(RIOT).await.unwrap();
+    assert_eq!(tags.len(), 9);
+    assert!(tags.iter().any(|t| t.name == "v2.13.0"));
+    let a = a();
+    assert!(g.compare(RIOT, "main", &a).await.unwrap().head_in_base());
+    assert!(!g.compare(RIOT, "main", &b()).await.unwrap().head_in_base());
+    assert_eq!(g.check_runs(RIOT, &a).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn the_fake_refuses_a_branch_name_and_a_short_id_like_the_real_client() {
+    let g = FakeGitHub::from_fixtures();
+    for bad in ["main", "a1a1a1a", &"A1".repeat(32)] {
+        assert!(matches!(
+            g.check_runs(RIOT, bad).await,
+            Err(SourceError::Refused(_))
+        ));
+        assert!(matches!(
+            g.compare(RIOT, "main", bad).await,
+            Err(SourceError::Refused(_))
+        ));
+    }
+}
+
+fn a() -> String {
+    "a1".repeat(32)
+}
+
+fn b() -> String {
+    "b2".repeat(32)
+}
+
+#[tokio::test]
+async fn the_fixtures_feed_the_release_rules_one_allowed_and_one_refused() {
+    let g = FakeGitHub::from_fixtures();
+    let service = release_service();
+    let tags = g.tags(RIOT).await.unwrap();
+    for (commit, want) in [
+        (a(), Ok(())),
+        (b(), Err(release_rules::Refusal::NotOnDefaultBranch)),
+    ] {
+        let on_branch = g
+            .compare(RIOT, "main", &commit)
+            .await
+            .unwrap()
+            .head_in_base();
+        let runs = g.check_runs(RIOT, &commit).await.unwrap();
+        let statuses = g.ref_statuses(RIOT, &commit).await.unwrap();
+        let candidate = release_rules::Candidate {
+            commit: &commit,
+            on_default_branch: on_branch,
+            check_runs: &runs,
+            statuses: &statuses,
+        };
+        let got = release_rules::check(&service, &candidate, &tags, "v2.14.0");
+        assert_eq!(got.map(|_| ()), want);
+    }
+    // The newest stable tag of the fixture is v2.13.0.
+    let stable = release_rules::stable_tags(&Default::default(), &tags);
+    let names: Vec<&str> = stable.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["v2.13.0", "v2.12.0", "v2.9.0"]);
+}
+
+fn release_service() -> hub::registry::Service {
+    let text = format!(
+        "[server]\nlisten = \"127.0.0.1:1\"\nadmin_listen = \"127.0.0.1:2\"\n[storage]\ndatabase = \"x.db\"\n[[service]]\nname = \"riot-proxy\"\nrepo = \"{RIOT}\"\nrelease = {{}}\n"
+    );
+    hub::config::Config::parse(&text, "t.toml")
+        .unwrap()
+        .services
+        .remove(0)
 }

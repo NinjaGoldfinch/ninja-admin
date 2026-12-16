@@ -1,0 +1,407 @@
+// The release page's logic, with no DOM so node tests can run it. The names,
+// fields and states are the hub's own (crates/hub/src/release.rs) and are
+// Proposed in docs/ARCHITECTURE.md. Every text is fixed and keyed by name. The
+// hub's `message` and `tag_url` are never read: the texts are ours, and the
+// link is built from the preview's repository.
+
+export const NOTES_MAX = 8000;
+
+export type NotGreen = {
+	name: string;
+	kind: "check_run" | "status";
+	state: "failed" | "pending";
+};
+
+export type Commit = { sha: string; title: string };
+
+export type Outcome = {
+	version: string;
+	outcome: string;
+	fileMatches: boolean | null;
+};
+
+export type LatestRequest = {
+	requestId: string;
+	tag: string;
+	state: string;
+	notesState: string;
+};
+
+export type Preview = {
+	service: string;
+	repo: string;
+	signingSet: boolean;
+	defaultBranch: string;
+	commit: string;
+	latestStable: string | null;
+	commits: Commit[] | null;
+	commitsTotal: number | null;
+	commitsCut: boolean;
+	notGreen: NotGreen[];
+	notGreenCut: boolean;
+	versionFile: {
+		path: string;
+		kind: string;
+		value: string | null;
+		valueCut: boolean;
+		refusal: string | null;
+	};
+	proposals: { patch: string; minor: string; major: string };
+	results: Outcome[];
+	latestRequest: LatestRequest | null;
+};
+
+const NAME = /^[a-z][a-z0-9_]{0,39}$/;
+const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+const rec = (v: unknown): Record<string, unknown> | null =>
+	typeof v === "object" && v !== null && !Array.isArray(v)
+		? (v as Record<string, unknown>)
+		: null;
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const tagStr = (v: unknown): string | null =>
+	typeof v === "string" && v.length >= 1 && v.length <= 64 ? v : null;
+
+function parseNotGreen(v: unknown): NotGreen[] {
+	if (!Array.isArray(v)) return [];
+	const out: NotGreen[] = [];
+	for (const e of v) {
+		const o = rec(e);
+		const name = str(o?.name);
+		const kind = o?.kind;
+		const state = o?.state;
+		if (
+			name !== null &&
+			(kind === "check_run" || kind === "status") &&
+			(state === "failed" || state === "pending")
+		) {
+			out.push({ name, kind, state });
+		}
+	}
+	return out;
+}
+
+function parseCommits(v: unknown): Commit[] | null {
+	if (!Array.isArray(v)) return null;
+	const out: Commit[] = [];
+	for (const e of v) {
+		const o = rec(e);
+		const sha = str(o?.sha);
+		const title = str(o?.title);
+		if (sha !== null && title !== null) out.push({ sha, title });
+	}
+	return out;
+}
+
+function parseResults(v: unknown): Outcome[] {
+	if (!Array.isArray(v)) return [];
+	const out: Outcome[] = [];
+	for (const e of v) {
+		const o = rec(e);
+		const version = tagStr(o?.version);
+		const outcome = o?.outcome;
+		const fm = o?.file_matches;
+		if (
+			version !== null &&
+			typeof outcome === "string" &&
+			NAME.test(outcome) &&
+			(typeof fm === "boolean" || fm === null || fm === undefined)
+		) {
+			out.push({ version, outcome, fileMatches: fm ?? null });
+		}
+	}
+	return out;
+}
+
+function parseLatest(v: unknown): LatestRequest | null {
+	const o = rec(v);
+	if (o === null) return null;
+	const requestId = str(o.request_id);
+	const tag = str(o.tag);
+	const state = str(o.state);
+	const notesState = str(o.notes_state);
+	if (
+		requestId === null ||
+		tag === null ||
+		state === null ||
+		notesState === null
+	) {
+		return null;
+	}
+	return { requestId, tag, state, notesState };
+}
+
+// The hub's preview, checked field by field. A malformed top level gives null,
+// and a malformed entry in a list is dropped.
+export function parsePreview(raw: unknown): Preview | null {
+	const o = rec(raw);
+	if (o === null) return null;
+	const service = str(o.service);
+	const repo = str(o.repo);
+	const branch = str(o.default_branch);
+	const commit = str(o.commit);
+	if (
+		service === null ||
+		repo === null ||
+		branch === null ||
+		commit === null ||
+		!COMMIT.test(commit) ||
+		typeof o.signing_set !== "boolean"
+	) {
+		return null;
+	}
+	const latest = o.latest_stable;
+	if (latest !== null && typeof latest !== "string") return null;
+	const checks = rec(o.checks);
+	const vf = rec(o.version_file);
+	const props = rec(o.proposals);
+	if (checks === null || vf === null || props === null) return null;
+	const path = str(vf.path);
+	const kind = str(vf.kind);
+	const value = vf.value;
+	const refusal = vf.refusal;
+	const patch = tagStr(props.patch);
+	const minor = tagStr(props.minor);
+	const major = tagStr(props.major);
+	if (
+		path === null ||
+		kind === null ||
+		(value !== null && typeof value !== "string") ||
+		(refusal !== null &&
+			(typeof refusal !== "string" || !NAME.test(refusal))) ||
+		patch === null ||
+		minor === null ||
+		major === null
+	) {
+		return null;
+	}
+	const total = o.commits_total;
+	return {
+		service,
+		repo,
+		signingSet: o.signing_set,
+		defaultBranch: branch,
+		commit,
+		latestStable: latest,
+		commits: parseCommits(o.commits),
+		commitsTotal:
+			typeof total === "number" && Number.isSafeInteger(total) ? total : null,
+		commitsCut: o.commits_cut === true,
+		notGreen: parseNotGreen(checks.not_green),
+		notGreenCut: checks.not_green_cut === true,
+		versionFile: {
+			path,
+			kind,
+			value,
+			valueCut: vf.value_cut === true,
+			refusal,
+		},
+		proposals: { patch, minor, major },
+		results: parseResults(o.results),
+		latestRequest: parseLatest(o.latest_request),
+	};
+}
+
+export const SIGNING_NOT_SET_TEXT =
+	'The hub\'s release signing key is not set up yet. See "Releases from the panel" in docs/DEPLOY.md.';
+
+// What the hub can answer, by name. A Map, so a name such as `__proto__` is
+// not found and shows as itself.
+export const RELEASE_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
+	// The rules (release_rules.rs).
+	[
+		"no_release",
+		"This service is not switched on for releases from the panel.",
+	],
+	[
+		"version",
+		"The version is not the tag pattern's prefix followed by MAJOR.MINOR.PATCH.",
+	],
+	["tag_exists", "A tag of that name already exists."],
+	["not_higher", "The version must be higher than the latest stable tag."],
+	["commit", "The commit must be a full commit id, with its own statuses."],
+	["not_on_default_branch", "The commit is not on the default branch."],
+	["checks_failed", "A check on the commit has failed."],
+	["checks_pending", "A check on the commit has not finished."],
+	["checks_missing", "A required check has not reported, or no check has run."],
+	// The version file (version_file.rs).
+	[
+		"version_file_missing",
+		"The version file, the commit or the repository was not found.",
+	],
+	["version_file_too_large", "The version file is too large to read."],
+	["version_file_not_utf8", "The version file is not UTF-8 text."],
+	["version_file_unparseable", "The version file could not be parsed."],
+	["version_file_no_version", "The version file has no usable version."],
+	[
+		"version_file_ambiguous",
+		"The version file holds two different versions, so it is not clear which one counts.",
+	],
+	[
+		"version_mismatch",
+		"The version does not match the version in the version file.",
+	],
+	// The routes' own answers.
+	["bad_request", "The hub did not accept the request. No tag was made."],
+	[
+		"step_up_required",
+		"The hub asks for a fresh passkey check. No tag was made.",
+	],
+	[
+		"request_id_reused",
+		"That request id was used for a different release. No tag was made.",
+	],
+	[
+		"under_way",
+		"The first request for this release is still under way on GitHub.",
+	],
+	[
+		"rate_limited",
+		"The hub is asking GitHub too often. Wait a minute and try again.",
+	],
+	["signing_not_set", SIGNING_NOT_SET_TEXT],
+	["github_not_set", "The hub has no GitHub access set up."],
+	["unknown_service", "The hub does not know this service."],
+	["github_unavailable", "GitHub did not answer. No tag was made."],
+	[
+		"version_file_unread",
+		"The version file could not be read just now. No tag was made.",
+	],
+	[
+		"app_cannot_tag",
+		"The hub's GitHub App cannot create tags yet. No tag was made.",
+	],
+	[
+		"token_refused",
+		"GitHub refused the hub's short-lived token. No tag was made.",
+	],
+	["tag_refused", "GitHub refused to create the tag. No tag was made."],
+	[
+		"tag_not_verified",
+		"GitHub did not verify the tag's signature. No tag was made.",
+	],
+	["ref_refused", "GitHub refused to create the tag's reference."],
+	[
+		"ref_unknown",
+		"GitHub did not say whether the tag was made. The hub is looking.",
+	],
+	["tag_lost", "No tag was found on GitHub for this request."],
+	["unavailable", "The hub's database is not available. Try again."],
+]);
+
+// A name the page does not know shows as itself, as text.
+export function releaseReasonText(name: string): string {
+	return RELEASE_REFUSAL_TEXT.get(name) ?? name;
+}
+
+// The fixed `reason` the hub gives with tag_not_verified.
+export const TAG_NOT_VERIFIED_REASON_TEXT: ReadonlyMap<string, string> =
+	new Map([
+		[
+			"unknown_key",
+			"The signing key is not registered on GitHub as a Signing key. No tag was made.",
+		],
+		[
+			"bad_email",
+			"The tagger email is not a verified email of the account that holds the signing key. No tag was made.",
+		],
+		[
+			"unverified_email",
+			"The tagger email is not a verified email of the account that holds the signing key. No tag was made.",
+		],
+		[
+			"no_user",
+			"The tagger email is not a verified email of the account that holds the signing key. No tag was made.",
+		],
+		[
+			"gpgverify_error",
+			"GitHub could not check the signature just now. No tag was made. Try again.",
+		],
+		[
+			"gpgverify_unavailable",
+			"GitHub could not check the signature just now. No tag was made. Try again.",
+		],
+	]);
+
+export function notVerifiedText(reason: string | undefined): string {
+	return (
+		(reason === undefined
+			? undefined
+			: TAG_NOT_VERIFIED_REASON_TEXT.get(reason)) ??
+		releaseReasonText("tag_not_verified")
+	);
+}
+
+// The same keys as STEP_UP_TEXT, for a release.
+export const RELEASE_STEP_UP_TEXT = {
+	refused: "The passkey check was refused. No tag was made.",
+	cancelled: "The passkey request was cancelled or timed out. No tag was made.",
+	limited:
+		"Too many attempts. Wait a few minutes and try again. No tag was made.",
+	failed: "The passkey check failed. No tag was made.",
+	still_needed: "The hub still asks for a passkey check. No tag was made.",
+} as const;
+
+export const REQUEST_STATE_TEXT: ReadonlyMap<string, string> = new Map([
+	["tagging", "The tag is being made on GitHub."],
+	["tagged", "Tag created on GitHub."],
+	["refused", "The release was refused. No tag was made."],
+	[
+		"unconfirmed",
+		"GitHub did not say whether the tag was made. The hub is looking.",
+	],
+	["lost", "No tag was found on GitHub for this request."],
+]);
+
+export const NOTES_STATE_TEXT: ReadonlyMap<string, string> = new Map([
+	["none", "No notes."],
+	["pending", "The notes will be added to the GitHub release once it exists."],
+	["added", "The notes were added to the GitHub release."],
+	["given_up", "The hub gave up adding the notes to the GitHub release."],
+]);
+
+export const requestStateText = (state: string): string =>
+	REQUEST_STATE_TEXT.get(state) ?? state;
+export const notesStateText = (state: string): string =>
+	NOTES_STATE_TEXT.get(state) ?? state;
+
+export const FOLLOWING = new Set(["tagging", "unconfirmed"]);
+
+const REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+// A prefix of 0 to 32 of letters, digits, - and _, then MAJOR.MINOR.PATCH.
+const TAG =
+	/^[A-Za-z0-9_-]{0,32}(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+
+// The link to a tag, built for this repository only. The hub's own `tag_url`
+// is never used.
+export function tagLink(repo: string | null, tag: string): string | null {
+	if (repo === null || !REPO.test(repo)) return null;
+	if (repo.split("/").some((p) => p === "." || p === "..")) return null;
+	if (tag.length < 1 || tag.length > 64 || !TAG.test(tag)) return null;
+	return `https://github.com/${repo}/releases/tag/${tag}`;
+}
+
+export type CleanNotes = {
+	ok: boolean;
+	// The exact text to send, or null for no notes.
+	text: string | null;
+	// Code points of the text after cleaning.
+	count: number;
+};
+
+// The text the page sends, as the hub will accept it: every carriage return
+// goes, any other control character but a line feed and a tab is refused, the
+// white space at the end goes, and the code points are counted.
+export function cleanNotes(raw: string): CleanNotes {
+	const noCr = raw.replace(/\r/g, "");
+	if (/(?![\n\t])\p{Cc}/u.test(noCr)) {
+		return { ok: false, text: null, count: [...noCr].length };
+	}
+	const text = noCr.replace(/\p{White_Space}+$/u, "");
+	const count = [...text].length;
+	if (count > NOTES_MAX) return { ok: false, text: null, count };
+	return { ok: true, text: text === "" ? null : text, count };
+}
+
+export const NOTES_REFUSED_TEXT =
+	"The notes hold a control character other than a line feed or a tab, or are over 8000 characters.";

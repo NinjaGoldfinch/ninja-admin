@@ -1,0 +1,148 @@
+// The release requests: POST /api/releases and the preview, GET
+// /api/releases?service=. Each answer is reduced to a few checked fields. The
+// answer's `message` and `tag_url` are never read, and nothing from a body is
+// logged or kept beyond what is returned here.
+
+import { type FetchLike, realFetch } from "./auth";
+import { type Preview, parsePreview } from "./releases";
+
+// Exactly these keys. `notes` is present only when there are notes.
+export type ReleaseBody = {
+	service: string;
+	version: string;
+	commit: string;
+	request_id: string;
+	notes?: string;
+};
+
+export function releaseBody(
+	service: string,
+	version: string,
+	commit: string,
+	requestId: string,
+	notes: string | null,
+): ReleaseBody {
+	const body: ReleaseBody = {
+		service,
+		version,
+		commit,
+		request_id: requestId,
+	};
+	if (notes !== null) body.notes = notes;
+	return body;
+}
+
+export type ReleaseAnswer =
+	// The tag and commit are the answer's own, when it could be read.
+	| { kind: "tagged"; tag: string | null; commit: string | null }
+	| { kind: "step_up" }
+	| { kind: "signed_out" }
+	| {
+			kind: "refused";
+			error: string;
+			// Only for tag_not_verified, and only a fixed-looking name.
+			reason?: string;
+			maybeCreated: boolean;
+	  }
+	| { kind: "no_answer" };
+
+const ERROR_NAME = /^[a-z][a-z0-9_]{0,39}$/;
+
+const rec = (v: unknown): Record<string, unknown> | null =>
+	typeof v === "object" && v !== null && !Array.isArray(v)
+		? (v as Record<string, unknown>)
+		: null;
+
+export async function postRelease(
+	body: ReleaseBody,
+	f: FetchLike = realFetch,
+	// The exact text to send. A retry sends the same text, byte for byte.
+	text: string = JSON.stringify(body),
+): Promise<ReleaseAnswer> {
+	let res: Response;
+	try {
+		res = await f("/api/releases", {
+			method: "POST",
+			credentials: "same-origin",
+			headers: { "Content-Type": "application/json" },
+			body: text,
+		});
+	} catch {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 401) return { kind: "signed_out" };
+	let parsed: unknown;
+	try {
+		parsed = await res.json();
+	} catch {
+		// Any 201 is a tag, even with a body that cannot be read.
+		return res.status === 201
+			? { kind: "tagged", tag: null, commit: null }
+			: { kind: "no_answer" };
+	}
+	const o = rec(parsed);
+	if (res.status === 201) {
+		const tag = o?.tag;
+		const commit = o?.commit;
+		return {
+			kind: "tagged",
+			tag: typeof tag === "string" ? tag : null,
+			commit: typeof commit === "string" ? commit : null,
+		};
+	}
+	const error = o?.error;
+	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 403 && error === "step_up_required") {
+		return { kind: "step_up" };
+	}
+	const reason = o?.reason;
+	return {
+		kind: "refused",
+		error,
+		...(error === "tag_not_verified" &&
+		typeof reason === "string" &&
+		ERROR_NAME.test(reason)
+			? { reason }
+			: {}),
+		maybeCreated: o?.maybe_created === true,
+	};
+}
+
+export type PreviewAnswer =
+	| { kind: "ok"; preview: Preview }
+	| { kind: "signed_out" }
+	| { kind: "refused"; error: string }
+	| { kind: "no_answer" };
+
+export async function getPreview(
+	service: string,
+	f: FetchLike = realFetch,
+): Promise<PreviewAnswer> {
+	let res: Response;
+	try {
+		res = await f(`/api/releases?service=${encodeURIComponent(service)}`, {
+			credentials: "same-origin",
+			headers: { Accept: "application/json" },
+		});
+	} catch {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 401) return { kind: "signed_out" };
+	let parsed: unknown;
+	try {
+		parsed = await res.json();
+	} catch {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 200) {
+		const preview = parsePreview(parsed);
+		return preview === null ? { kind: "no_answer" } : { kind: "ok", preview };
+	}
+	const error = rec(parsed)?.error;
+	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
+		return { kind: "no_answer" };
+	}
+	return { kind: "refused", error };
+}

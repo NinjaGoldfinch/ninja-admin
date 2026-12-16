@@ -1,11 +1,12 @@
 import { expect, test } from "vitest";
 import { SECTIONS, sectionFromHash } from "./nav";
 
-test("there are seven sections in a fixed order", () => {
+test("there are eight sections in a fixed order", () => {
 	expect(SECTIONS.map((s) => s.label)).toEqual([
 		"Repositories",
 		"Services",
 		"Deploys",
+		"Releases",
 		"Hosts",
 		"Storage",
 		"Traffic",
@@ -15,6 +16,7 @@ test("there are seven sections in a fixed order", () => {
 		"repositories",
 		"services",
 		"deploys",
+		"releases",
 		"hosts",
 		"storage",
 		"traffic",

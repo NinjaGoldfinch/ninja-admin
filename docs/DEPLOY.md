@@ -372,8 +372,8 @@ before are not filled in.
 
 The hub can make a release tag itself (P3-03): it signs the tag with its own
 signing-only SSH key and creates it through GitHub. It cannot push code. The
-page that uses this is a later task, so these steps get the hub ready and
-nothing more. Do them in this order.
+page that uses this is the Releases screen in the panel; these steps get the hub
+ready for it. Do them in this order.
 
 1. Deploy the version that has this change, as `docs/DEPLOY.md` section 8 and
    the redeploy steps say. Copy the database first

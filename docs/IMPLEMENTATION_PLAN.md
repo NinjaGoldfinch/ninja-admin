@@ -429,12 +429,15 @@ ARCHITECTURE "Release rules (P3-01)", "Version file (P3-02)".
 
 After: P3-02, O5. Checked by: the gate.
 
-- [ ] It shows the commits since the last stable tag, the state of CI and the
+- [x] It shows the commits since the last stable tag, the state of CI and the
       version file's value.
-- [ ] The panel creates the release tag, signed with the hub's own signing key,
+- [x] The panel creates the release tag, signed with the hub's own signing key,
       and moves on when it appears on GitHub.
-- [ ] Release notes typed here are kept and added to the GitHub release once CI
+- [x] Release notes typed here are kept and added to the GitHub release once CI
       has created it.
+      Proved by `crates/hub/tests/release_flow.rs` (the hub keeps the notes and
+      its follower adds them) and by the notes tests of the page in
+      `web/src/lib/releases.test.ts` and `web/src/lib/Releases.screenshot.test.ts`.
 
 ## P3-04 Following a release
 

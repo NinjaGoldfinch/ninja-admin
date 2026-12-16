@@ -1,0 +1,578 @@
+<script lang="ts">
+import { type FetchLike, realFetch } from "./auth";
+import { deployRows } from "./deploys";
+import ReleaseConfirm from "./ReleaseConfirm.svelte";
+import {
+	getPreview,
+	postRelease,
+	type ReleaseBody,
+	releaseBody,
+} from "./releaseRequest";
+import {
+	cleanNotes,
+	FOLLOWING,
+	NOTES_MAX,
+	NOTES_REFUSED_TEXT,
+	notesStateText,
+	notVerifiedText,
+	type Preview,
+	RELEASE_STEP_UP_TEXT,
+	releaseReasonText,
+	requestStateText,
+	SIGNING_NOT_SET_TEXT,
+	tagLink,
+} from "./releases";
+import { BUTTON_CLASS, type CredentialsLike } from "./signin";
+import { withStepUp } from "./stepup";
+import type { Stream, StreamState } from "./stream";
+
+let {
+	stream,
+	fetcher = realFetch,
+	credentials = navigator.credentials,
+	onsignedout = () => {},
+	newId = () => crypto.randomUUID(),
+	followMs = 30000,
+}: {
+	stream: Stream;
+	fetcher?: FetchLike;
+	credentials?: CredentialsLike;
+	onsignedout?: () => void;
+	newId?: () => string;
+	followMs?: number;
+} = $props();
+
+// How many re-reads the follow makes before it asks for a Refresh.
+const FOLLOW_MAX = 20;
+
+type Kind = "patch" | "minor" | "major";
+const KINDS: Kind[] = ["patch", "minor", "major"];
+
+type Card = {
+	status: "loading" | "ready" | "hidden" | "failed";
+	preview: Preview | null;
+	// The fixed text of the last failed read, or null.
+	text: string | null;
+};
+
+// One attempt for each service. It holds the version, commit and notes the
+// confirm showed, and the body built once for that attempt: every send of the
+// attempt uses the same request id and the same text, byte for byte.
+type Attempt = {
+	service: string;
+	repo: string;
+	version: string;
+	commit: string;
+	notes: string | null;
+	phase: "panel" | "sending" | "no_answer" | "tagged" | "ended";
+	requestId: string | null;
+	body: ReleaseBody | null;
+	json: string | null;
+	retried: boolean;
+	tag: string | null;
+	note: string | null;
+};
+
+const NO_ANSWER_TEXT =
+	"No answer from the hub. The tag may or may not have been made. Try again sends the same request.";
+const FOLLOWING_TEXT =
+	"The first request is still under way. The page is following it.";
+const WAITING_TEXT = "Still waiting for GitHub. Press Refresh to look again.";
+const NOT_LIVE_TEXT = "Waiting for the connection to the hub.";
+
+let view = $state<StreamState>({ status: "connecting", items: new Map() });
+let cards = $state<Record<string, Card>>({});
+let attempts = $state<Record<string, Attempt>>({});
+let chosen = $state<Record<string, Kind>>({});
+let notes = $state<Record<string, string>>({});
+let gaveUp = $state<Record<string, boolean>>({});
+let disposed = false;
+
+const follows = new Map<string, number>();
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
+const loading = new Set<string>();
+const again = new Set<string>();
+const queue: string[] = [];
+const seen = new Set<string>();
+let pumping = false;
+
+$effect(() => {
+	disposed = false;
+	const off = stream.subscribe((v) => {
+		view = v;
+	});
+	return () => {
+		disposed = true;
+		off();
+		for (const t of timers.values()) clearTimeout(t);
+		timers.clear();
+	};
+});
+
+const services = $derived(deployRows(view.items).map((r) => r.service));
+
+// Each service on the board is asked once, one at a time. The hub has no list
+// of the services that have a release table, so the ones that answer
+// no_release are hidden.
+$effect(() => {
+	for (const s of services) {
+		if (!seen.has(s)) {
+			seen.add(s);
+			queue.push(s);
+		}
+	}
+	void pump();
+});
+
+async function pump() {
+	if (pumping) return;
+	pumping = true;
+	while (queue.length > 0 && !disposed) {
+		const s = queue.shift();
+		if (s !== undefined) await load(s);
+	}
+	pumping = false;
+}
+
+function stopTimer(service: string) {
+	const t = timers.get(service);
+	if (t !== undefined) clearTimeout(t);
+	timers.delete(service);
+}
+
+// Looks at the service's latest request: while it is tagging or unconfirmed
+// the preview is read again every `followMs`, up to FOLLOW_MAX times.
+function plan(service: string) {
+	stopTimer(service);
+	if (disposed) return;
+	const state = cards[service]?.preview?.latestRequest?.state;
+	if (state === undefined || !FOLLOWING.has(state)) {
+		follows.delete(service);
+		gaveUp[service] = false;
+		return;
+	}
+	const n = follows.get(service) ?? 0;
+	if (n >= FOLLOW_MAX) {
+		gaveUp[service] = true;
+		return;
+	}
+	timers.set(
+		service,
+		setTimeout(() => {
+			timers.delete(service);
+			if (disposed) return;
+			follows.set(service, (follows.get(service) ?? 0) + 1);
+			void load(service);
+		}, followMs),
+	);
+}
+
+async function load(service: string): Promise<void> {
+	if (disposed) return;
+	// Never while a request is being sent.
+	if (attempts[service]?.phase === "sending") {
+		plan(service);
+		return;
+	}
+	if (loading.has(service)) {
+		again.add(service);
+		return;
+	}
+	loading.add(service);
+	if (cards[service] === undefined) {
+		cards[service] = { status: "loading", preview: null, text: null };
+	}
+	const r = await getPreview(service, fetcher);
+	loading.delete(service);
+	if (disposed) return;
+	const prev = cards[service]?.preview ?? null;
+	if (r.kind === "signed_out") {
+		onsignedout();
+		return;
+	}
+	if (r.kind === "ok") {
+		cards[service] = { status: "ready", preview: r.preview, text: null };
+	} else if (r.kind === "refused" && r.error === "no_release") {
+		cards[service] = { status: "hidden", preview: null, text: null };
+	} else {
+		cards[service] = {
+			status: prev === null ? "failed" : "ready",
+			preview: prev,
+			text:
+				r.kind === "refused"
+					? releaseReasonText(r.error)
+					: "No answer from the hub.",
+		};
+	}
+	plan(service);
+	if (again.delete(service)) void load(service);
+}
+
+function refresh(service: string) {
+	follows.delete(service);
+	gaveUp[service] = false;
+	void load(service);
+}
+
+const hiddenNames = $derived(
+	services.filter((s) => cards[s]?.status === "hidden"),
+);
+const shown = $derived(
+	services.filter((s) => {
+		const st = cards[s]?.status;
+		return st !== undefined && st !== "hidden";
+	}),
+);
+
+function busy(service: string): boolean {
+	const p = attempts[service]?.phase;
+	return p === "panel" || p === "sending" || p === "no_answer";
+}
+
+function choiceOf(service: string): Kind {
+	return chosen[service] ?? "patch";
+}
+
+function outcomeOf(p: Preview, version: string): string | null {
+	return p.results.find((x) => x.version === version)?.outcome ?? null;
+}
+
+// The reason the Release button is off, or null when it is on.
+function blocked(p: Preview): string | null {
+	const s = p.service;
+	if (view.status !== "live") return NOT_LIVE_TEXT;
+	const version = p.proposals[choiceOf(s)];
+	const outcome = outcomeOf(p, version);
+	if (outcome === null) return "The hub gave no answer for this version.";
+	if (outcome !== "allowed") return releaseReasonText(outcome);
+	if (!cleanNotes(notes[s] ?? "").ok) return NOTES_REFUSED_TEXT;
+	if (busy(s)) return "A release request is open for this service.";
+	const st = p.latestRequest?.state;
+	if (st !== undefined && FOLLOWING.has(st)) {
+		return "A tag is being made on GitHub for this service.";
+	}
+	return null;
+}
+
+function openConfirm(p: Preview) {
+	if (blocked(p) !== null) return;
+	const c = cleanNotes(notes[p.service] ?? "");
+	if (!c.ok) return;
+	attempts[p.service] = {
+		service: p.service,
+		repo: p.repo,
+		version: p.proposals[choiceOf(p.service)],
+		commit: p.commit,
+		notes: c.text,
+		phase: "panel",
+		requestId: null,
+		body: null,
+		json: null,
+		retried: false,
+		tag: null,
+		note: null,
+	};
+}
+
+function cancel(service: string) {
+	if (attempts[service]?.phase === "panel") delete attempts[service];
+}
+
+// Makes the one request id and body of this attempt, and sends.
+function confirm(service: string) {
+	const a = attempts[service];
+	if (a === undefined || a.phase !== "panel") return;
+	const id = newId();
+	const body = releaseBody(a.service, a.version, a.commit, id, a.notes);
+	a.requestId = id;
+	a.body = body;
+	a.json = JSON.stringify(body);
+	a.phase = "sending";
+	void send(service, id);
+}
+
+function end(service: string, note: string) {
+	const a = attempts[service];
+	if (a === undefined) return;
+	a.phase = "ended";
+	a.body = null;
+	a.json = null;
+	a.note = note;
+	void load(service);
+}
+
+async function send(service: string, id: string) {
+	const mine = () => !disposed && attempts[service]?.requestId === id;
+	const a0 = attempts[service];
+	const body = a0?.body;
+	const text = a0?.json;
+	if (!body || !text) return;
+	const out = await withStepUp(
+		() => postRelease(body, fetcher, text),
+		(r) => r.kind === "step_up",
+		credentials,
+		fetcher,
+		mine,
+	);
+	if (!mine()) return;
+	const a = attempts[service];
+	if (a === undefined) return;
+	if (out.kind === "problem") {
+		if (out.problem === "signed_out") {
+			onsignedout();
+			return;
+		}
+		end(service, RELEASE_STEP_UP_TEXT[out.problem]);
+		return;
+	}
+	const r = out.result;
+	if (r.kind === "signed_out") {
+		onsignedout();
+	} else if (r.kind === "tagged") {
+		// The tag from the answer only when it is the one that was sent.
+		a.tag = r.tag === a.version && r.commit === a.commit ? r.tag : a.version;
+		a.phase = "tagged";
+		a.body = null;
+		a.json = null;
+		a.note = null;
+		void load(service);
+	} else if (r.kind === "refused") {
+		if (r.error === "under_way") {
+			end(service, a.retried ? FOLLOWING_TEXT : releaseReasonText(r.error));
+		} else if (r.error === "tag_not_verified") {
+			end(service, notVerifiedText(r.reason));
+		} else {
+			end(service, releaseReasonText(r.maybeCreated ? "ref_unknown" : r.error));
+		}
+	} else if (r.kind === "no_answer") {
+		a.phase = "no_answer";
+		a.note = NO_ANSWER_TEXT;
+	} else {
+		end(service, RELEASE_STEP_UP_TEXT.still_needed);
+	}
+}
+
+// Sends the same request again, with the same id and the same text.
+function tryAgain(service: string) {
+	const a = attempts[service];
+	if (a === undefined || a.phase !== "no_answer" || a.requestId === null) {
+		return;
+	}
+	a.phase = "sending";
+	a.retried = true;
+	a.note = null;
+	void send(service, a.requestId);
+}
+
+function dismiss(service: string) {
+	const a = attempts[service];
+	if (a?.phase === "no_answer" || a?.phase === "ended") {
+		delete attempts[service];
+		void load(service);
+	}
+}
+
+function shortSha(s: string): string {
+	return s.slice(0, 7);
+}
+</script>
+
+<section class="mt-4">
+	{#if view.status === "closed"}
+		<p class="text-sm text-warn">The stream has closed. Reload the page to try again.</p>
+	{:else if services.length === 0}
+		<p class="text-sm text-muted">
+			{view.status === "connecting" && view.items.size === 0
+				? "Connecting to the hub…"
+				: "No services yet."}
+		</p>
+	{/if}
+
+	{#each shown as s (s)}
+		{@const card = cards[s]}
+		{@const p = card?.preview ?? null}
+		{@const a = attempts[s]}
+		<div class="mt-4 max-w-3xl rounded-md border border-border p-4 text-sm text-2" data-release={s}>
+			<div class="flex flex-wrap items-center gap-3">
+				<h2 class="text-base font-medium text-text">{s}</h2>
+				<button
+					type="button"
+					class={BUTTON_CLASS}
+					disabled={card?.status === "loading" || a?.phase === "sending"}
+					onclick={() => refresh(s)}
+				>
+					Refresh
+				</button>
+			</div>
+
+			{#if card?.status === "loading"}
+				<p class="mt-2 text-muted">Loading…</p>
+			{/if}
+			{#if card?.text}
+				<p class="mt-2 text-warn" role="alert" data-read-error>{card.text}</p>
+			{/if}
+
+			{#if p !== null}
+				{@const off = blocked(p)}
+				{@const link = p.latestRequest ? tagLink(p.repo, p.latestRequest.tag) : null}
+				<p class="mt-2" data-head>
+					{p.repo}, branch {p.defaultBranch}, head <span class="text-text">{p.commit}</span>
+				</p>
+				<p class="mt-1" data-latest-stable>
+					Latest stable tag: <span class="text-text">{p.latestStable ?? "No stable tag yet"}</span>
+				</p>
+
+				<h3 class="mt-3 text-13 font-medium text-text">Commits since the last stable tag</h3>
+				{#if p.commits === null}
+					<p class="mt-1 text-muted" data-commits>No stable tag yet, so there is nothing to compare.</p>
+				{:else if p.commits.length === 0}
+					<p class="mt-1 text-muted" data-commits>No commits since the last stable tag.</p>
+				{:else}
+					<ul class="mt-1" data-commits>
+						{#each p.commits as c, i (i)}
+							<li><span class="text-muted">{shortSha(c.sha)}</span> <span class="text-text">{c.title}</span></li>
+						{/each}
+					</ul>
+					{#if p.commitsCut}
+						<p class="text-muted" data-commits-cut>
+							and {p.commitsTotal !== null ? Math.max(p.commitsTotal - p.commits.length, 0) : "more"} more
+						</p>
+					{/if}
+				{/if}
+
+				<h3 class="mt-3 text-13 font-medium text-text">CI</h3>
+				{#if p.notGreen.length === 0}
+					<p class="mt-1 text-ok" data-ci>No failed or pending checks</p>
+				{:else}
+					<ul class="mt-1" data-ci>
+						{#each p.notGreen as n, i (i)}
+							<li class={n.state === "failed" ? "text-loss" : "text-warn"}>
+								{n.name} ({n.kind === "check_run" ? "check run" : "status"}): {n.state}
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				{#if p.notGreenCut}
+					<p class="text-muted" data-checks-cut>and more checks not shown</p>
+				{/if}
+
+				<h3 class="mt-3 text-13 font-medium text-text">Version file</h3>
+				<p class="mt-1" data-version-file>
+					{p.versionFile.path} ({p.versionFile.kind}):
+					{#if p.versionFile.refusal !== null}
+						<span class="text-warn">{releaseReasonText(p.versionFile.refusal)}</span>
+					{:else}
+						<span class="text-text">{p.versionFile.value ?? ""}{p.versionFile.valueCut ? "…" : ""}</span>
+					{/if}
+				</p>
+
+				{#if !p.signingSet}
+					<p class="mt-3 text-warn" data-signing>{SIGNING_NOT_SET_TEXT}</p>
+				{:else}
+					<fieldset class="mt-3">
+						<legend class="text-13 font-medium text-text">Next version</legend>
+						{#each KINDS as k (k)}
+							{@const v = p.proposals[k]}
+							{@const o = outcomeOf(p, v)}
+							<label class="mt-1 flex flex-wrap items-center gap-2" data-choice={k}>
+								<input
+									type="radio"
+									name="release-kind-{s}"
+									value={k}
+									checked={choiceOf(s) === k}
+									onchange={() => {
+										chosen[s] = k;
+									}}
+								/>
+								<span class="text-text">{k}: {v}</span>
+								<span class={o === "allowed" ? "text-ok" : "text-warn"} data-outcome>
+									{o === null ? "No answer for this version." : o === "allowed" ? "Allowed" : releaseReasonText(o)}
+								</span>
+							</label>
+						{/each}
+					</fieldset>
+
+					{@const c = cleanNotes(notes[s] ?? "")}
+					<label class="mt-3 flex flex-col gap-1 text-13 text-text-2">
+						Notes (plain text, added to the GitHub release)
+						<textarea
+							class="h-24 w-full rounded-md border border-border bg-raised px-3 py-2 text-13 text-text"
+							value={notes[s] ?? ""}
+							oninput={(e) => {
+								const clean = e.currentTarget.value.replace(/\r/g, "");
+								if (clean !== e.currentTarget.value) e.currentTarget.value = clean;
+								notes[s] = clean;
+							}}
+						></textarea>
+					</label>
+					<p class="mt-1 text-xs {c.ok ? 'text-muted' : 'text-warn'}" data-notes-count>
+						{c.count} / {NOTES_MAX}{#if !c.ok}{" "}{NOTES_REFUSED_TEXT}{/if}
+					</p>
+
+					<div class="mt-3 flex flex-wrap items-center gap-3">
+						<button
+							type="button"
+							class={BUTTON_CLASS}
+							disabled={off !== null}
+							onclick={() => openConfirm(p)}
+						>
+							Release
+						</button>
+						{#if off !== null}
+							<span class="text-xs text-muted" data-reason>{off}</span>
+						{/if}
+					</div>
+				{/if}
+
+				{#if a !== undefined && a.phase === "panel"}
+					<ReleaseConfirm
+						service={a.service}
+						version={a.version}
+						commit={a.commit}
+						notes={a.notes}
+						onconfirm={() => confirm(s)}
+						oncancel={() => cancel(s)}
+					/>
+				{:else if a !== undefined && a.phase === "sending"}
+					<p class="mt-2 text-xs text-2" data-attempt>{a.version}: sending…</p>
+				{:else if a !== undefined && a.phase === "no_answer"}
+					<p class="mt-2 text-xs text-warn" role="alert" data-attempt>{a.note}</p>
+					<div class="mt-1 flex gap-2">
+						<button type="button" class={BUTTON_CLASS} onclick={() => tryAgain(s)}>Try again</button>
+						<button type="button" class={BUTTON_CLASS} onclick={() => dismiss(s)}>Dismiss</button>
+					</div>
+				{:else if a !== undefined && a.phase === "ended"}
+					<p class="mt-2 text-xs text-warn" role="alert" data-attempt>{a.note}</p>
+				{:else if a !== undefined && a.phase === "tagged"}
+					{@const al = a.tag !== null ? tagLink(a.repo, a.tag) : null}
+					<p class="mt-2 text-xs text-ok" data-attempt>
+						{a.tag}: tag created on GitHub
+						{#if al !== null}
+							<a class="text-text underline" href={al} target="_blank" rel="noopener noreferrer">View tag on GitHub</a>
+						{/if}
+					</p>
+				{/if}
+
+				{#if p.latestRequest !== null}
+					{@const lr = p.latestRequest}
+					{#if !(a?.phase === "tagged" && a.tag === lr.tag)}
+						<p class="mt-2 text-xs {lr.state === 'tagged' ? 'text-ok' : lr.state === 'lost' || lr.state === 'refused' ? 'text-warn' : 'text-2'}" data-latest-request>
+							{lr.tag}: {requestStateText(lr.state)}
+							{#if lr.state === "tagged" && link !== null}
+								<a class="text-text underline" href={link} target="_blank" rel="noopener noreferrer">View tag on GitHub</a>
+							{/if}
+						</p>
+					{/if}
+					<p class="mt-1 text-xs text-muted" data-notes-state>Notes: {notesStateText(lr.notesState)}</p>
+					{#if gaveUp[s]}
+						<p class="mt-1 text-xs text-warn" data-waiting>{WAITING_TEXT}</p>
+					{/if}
+				{/if}
+			{/if}
+		</div>
+	{/each}
+
+	{#if hiddenNames.length > 0}
+		<p class="mt-4 text-xs text-muted" data-hidden>Not released from the panel: {hiddenNames.join(", ")}</p>
+	{/if}
+</section>

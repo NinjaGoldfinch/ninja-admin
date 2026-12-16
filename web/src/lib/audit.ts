@@ -17,8 +17,12 @@ export type AuditItem = {
 	reason: string | null;
 	// null on an `unfinished` row: the hub reserves it before any status exists.
 	status: number | null;
-	summary: Record<string, SummaryValue>;
+	// Ordered pairs, so a key such as "__proto__" stays data. Null when the
+	// summary was not readable: that row alone shows "(unreadable)".
+	summary: SummaryPairs | null;
 };
+
+export type SummaryPairs = [string, SummaryValue][];
 
 export type AuditPage = { items: AuditItem[]; next_before: number | null };
 
@@ -34,14 +38,14 @@ const isPlain = (v: unknown): v is Record<string, unknown> =>
 	typeof v === "object" && v !== null && !Array.isArray(v);
 const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
 
-function parseSummary(v: unknown): Record<string, SummaryValue> | null {
+function parseSummary(v: unknown): SummaryPairs | null {
 	// The hub sends null when a stored summary cannot be read: show it empty.
-	if (v === null) return {};
+	if (v === null) return [];
 	if (!isPlain(v)) return null;
-	const out: Record<string, SummaryValue> = {};
+	const out: SummaryPairs = [];
 	for (const [k, x] of Object.entries(v)) {
 		if (typeof x === "string" || typeof x === "boolean" || isInt(x)) {
-			out[k] = x;
+			out.push([k, x]);
 		} else {
 			return null;
 		}
@@ -62,7 +66,6 @@ function parseItem(v: unknown): AuditItem | null {
 		return null;
 	}
 	const summary = parseSummary(v.summary);
-	if (summary === null) return null;
 	return {
 		id,
 		at_ms,
@@ -103,8 +106,9 @@ export function formatLocalTime(ms: number): string {
 export const formatWho = (who: number | null): string =>
 	who === null ? "no session" : `passkey ${who}`;
 
-export function formatSummary(summary: Record<string, SummaryValue>): string {
-	const parts = Object.entries(summary).map(([k, v]) => `${k}: ${String(v)}`);
+export function formatSummary(summary: SummaryPairs | null): string {
+	if (summary === null) return "(unreadable)";
+	const parts = summary.map(([k, v]) => `${k}: ${String(v)}`);
 	return parts.length === 0 ? "—" : parts.join(", ");
 }
 

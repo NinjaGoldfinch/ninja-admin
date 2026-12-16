@@ -309,7 +309,7 @@ async fn the_route_gives_one_row_per_service_and_matches_the_stream() {
         json!({
             "service": "alpha", "repo": "O/alpha", "latest_release": null, "staging": null,
             "production": null, "in_progress": [], "contract_version": null,
-            "behind": false, "mismatch": false,
+            "behind": false, "mismatch": false, "offers": [],
         })
     );
     // Latest release, staging version and smoke, production, a run in progress.
@@ -323,6 +323,10 @@ async fn the_route_gives_one_row_per_service_and_matches_the_stream() {
             "in_progress": [{"environment": "prod", "version": "v2.13.0", "state": "in_progress"}],
             "contract_version": "2.12.0",
             "behind": true, "mismatch": false,
+            "offers": [
+                {"environment": "staging", "version": "v2.13.0", "refusal": "already_live"},
+                {"environment": "prod", "version": "v2.13.0", "refusal": "under_way"},
+            ],
         })
     );
     // The stream carries the same bodies, under the topic `deploys`.
@@ -926,4 +930,182 @@ async fn a_database_failure_answers_503_with_fixed_text() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(text, "the board is not available");
     assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+}
+
+// ---- P2-04: what each row offers ----
+
+/// The offers of a service named `svc` with the given environments, after the
+/// release `release_tag`, whose statuses are `entries`, with `staging` and
+/// `prod` live versions and views for `prod` as given.
+fn offers_with(
+    envs: &str,
+    release_tag: Option<&str>,
+    entries: &[(&str, Option<&str>)],
+    staging: Option<&str>,
+    prod: Option<&str>,
+    in_progress: Option<&str>,
+) -> Value {
+    let db = db("board_offers");
+    let text = format!(
+        "\n[[service]]\nname = \"svc\"\nrepo = \"O/svc\"\ndeploy = {{ workflow = \"deploy.yml\", environments = {envs} }}\n"
+    );
+    release(&db, "O/svc", release_tag);
+    statuses(&db, "O/svc", entries);
+    if let Some(v) = staging {
+        live(&db, "O/svc", "staging", v);
+    }
+    let mut views = Vec::new();
+    if let Some(v) = in_progress {
+        views.push(view("prod", 9, Some(v), "in_progress", SHA40));
+    }
+    if let Some(v) = prod {
+        views.push(view("prod", 1, Some(v), "success", SHA40));
+    }
+    if !views.is_empty() {
+        deployments(&db, "O/svc", "prod", &views);
+    }
+    deriver(&db, &text).refresh(T0).unwrap();
+    stored(&db, "svc")["offers"].clone()
+}
+
+fn offer(env: &str, version: Option<&str>, refusal: Option<&str>) -> Value {
+    json!({"environment": env, "version": version, "refusal": refusal})
+}
+
+#[test]
+fn staging_is_allowed_for_an_unreleased_latest_and_prod_says_why_not() {
+    let o = offers_with(BOTH, Some("v2.0.0"), &[("v2.0.0", None)], None, None, None);
+    assert_eq!(
+        o,
+        json!([
+            offer("staging", Some("v2.0.0"), None),
+            offer("prod", Some("v2.0.0"), Some("not_passed_staging")),
+        ])
+    );
+}
+
+#[test]
+fn staging_already_live_is_refused() {
+    let o = offers_with(
+        BOTH,
+        Some("v2.0.0"),
+        &[("v2.0.0", None)],
+        Some("v2.0.0"),
+        None,
+        None,
+    );
+    assert_eq!(o[0], offer("staging", Some("v2.0.0"), Some("already_live")));
+}
+
+#[test]
+fn prod_is_unknown_when_the_statuses_of_the_tag_were_not_read() {
+    let o = offers_with(BOTH, Some("v2.0.0"), &[], None, None, None);
+    assert_eq!(
+        o[1],
+        offer("prod", Some("v2.0.0"), Some("statuses_unknown"))
+    );
+}
+
+#[test]
+fn prod_is_allowed_when_passed_and_the_step_up_is_never_reported() {
+    let o = offers_with(
+        BOTH,
+        Some("v2.0.0"),
+        &[("v2.0.0", Some("success"))],
+        None,
+        Some("v1.0.0"),
+        None,
+    );
+    assert_eq!(o[1], offer("prod", Some("v2.0.0"), None));
+    assert!(!o.to_string().contains("step_up_required"));
+}
+
+#[test]
+fn a_run_in_progress_makes_the_environment_under_way() {
+    let o = offers_with(
+        BOTH,
+        Some("v2.0.0"),
+        &[("v2.0.0", Some("success"))],
+        None,
+        None,
+        Some("v1.9.0"),
+    );
+    assert_eq!(o[1], offer("prod", Some("v2.0.0"), Some("under_way")));
+}
+
+#[test]
+fn with_no_release_the_version_is_null_and_the_refusal_is_version() {
+    let o = offers_with(BOTH, None, &[], None, None, None);
+    assert_eq!(
+        o,
+        json!([
+            offer("staging", None, Some("version")),
+            offer("prod", None, Some("version")),
+        ])
+    );
+}
+
+#[test]
+fn a_service_with_no_staging_is_allowed_for_prod_and_only_configured_environments_show() {
+    let o = offers_with("[\"prod\"]", Some("v2.0.0"), &[], None, None, None);
+    assert_eq!(o, json!([offer("prod", Some("v2.0.0"), None)]));
+    let o = offers_with("[\"staging\"]", Some("v2.0.0"), &[], None, None, None);
+    assert_eq!(o, json!([offer("staging", Some("v2.0.0"), None)]));
+}
+
+#[test]
+fn a_service_with_no_deploy_table_has_no_offers() {
+    let db = db("board_no_offers");
+    release(&db, "O/alpha", Some("v1.0.0"));
+    deriver(&db, OTHER).refresh(T0).unwrap();
+    assert_eq!(stored(&db, "alpha")["offers"], json!([]));
+}
+
+#[test]
+fn offers_leave_the_body_a_pure_function_of_its_inputs() {
+    let db = db("board_offers_pure");
+    release(&db, "O/svc", Some("v2.0.0"));
+    statuses(&db, "O/svc", &[("v2.0.0", Some("success"))]);
+    let d = deriver(&db, SVC);
+    assert!(d.refresh(T0).unwrap());
+    let first = db.snapshot("board", "deploys/svc").unwrap().unwrap().body;
+    assert!(!d.refresh(T0 + 1).unwrap());
+    assert_eq!(
+        db.snapshot("board", "deploys/svc").unwrap().unwrap().body,
+        first
+    );
+}
+
+#[test]
+fn a_stored_body_with_offers_still_parses_as_a_deploy_row() {
+    let db = db("board_offers_parse");
+    release(&db, "O/svc", Some("v2.0.0"));
+    live(&db, "O/svc", "staging", "v2.0.0");
+    deriver(&db, SVC).refresh(T0).unwrap();
+    let body = db
+        .snapshot("board", "deploys/svc")
+        .unwrap()
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(body.contains("\"offers\""));
+    let row: board::DeployRow = serde_json::from_str(&body).unwrap();
+    assert_eq!(row.service, "svc");
+    assert_eq!(row.staging.unwrap().version, "v2.0.0");
+    assert_eq!(row.latest_release.unwrap().tag, "v2.0.0");
+}
+
+#[test]
+fn every_refusal_name_has_a_text_in_the_web_table() {
+    let ts = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/src/lib/deploys.ts"),
+    )
+    .unwrap();
+    for r in hub::deploy_checks::Refusal::ALL {
+        assert!(
+            ts.contains(&format!("\"{}\"", r.name())),
+            "web/src/lib/deploys.ts has no text for {}",
+            r.name()
+        );
+    }
 }

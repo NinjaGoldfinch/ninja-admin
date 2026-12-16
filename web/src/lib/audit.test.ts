@@ -99,19 +99,26 @@ test("reason, action and route are free strings", () => {
 });
 
 test("summary text", () => {
-	expect(formatSummary({})).toBe("—");
-	expect(formatSummary({ check: "setup code" })).toBe("check: setup code");
-	expect(formatSummary({ authority: "first_run" })).toBe(
+	expect(formatSummary([])).toBe("—");
+	expect(formatSummary([["check", "setup code"]])).toBe("check: setup code");
+	expect(formatSummary([["authority", "first_run"]])).toBe(
 		"authority: first_run",
 	);
-	expect(formatSummary({ passkey: 3 })).toBe("passkey: 3");
-	expect(formatSummary({ sessions: 2, truncated: true })).toBe(
-		"sessions: 2, truncated: true",
-	);
+	expect(formatSummary([["passkey", 3]])).toBe("passkey: 3");
+	expect(
+		formatSummary([
+			["sessions", 2],
+			["truncated", true],
+		]),
+	).toBe("sessions: 2, truncated: true");
+	expect(formatSummary(null)).toBe("(unreadable)");
 });
 
-test("a null summary is shown as empty; other non-objects refuse the page", () => {
+test("a null summary is shown as empty", () => {
 	expect(auditRow(first(page([row({ summary: null })]))).summary).toBe("—");
+});
+
+test("a bad summary shows (unreadable) for that row only, not a failed page", () => {
 	for (const summary of [
 		"x",
 		[1],
@@ -121,8 +128,37 @@ test("a null summary is shown as empty; other non-objects refuse the page", () =
 		{ a: null },
 		{ a: 1.5 },
 	]) {
-		expect(parseAuditPage(page([row({ summary })]))).toBeNull();
+		const p = parseAuditPage(
+			page([row({ id: 5, summary }), row({ id: 4, summary: { ok: 1 } })]),
+		);
+		expect(p?.items.map((i) => i.id)).toEqual([5, 4]);
+		expect(p?.items.map((i) => auditRow(i).summary)).toEqual([
+			"(unreadable)",
+			"ok: 1",
+		]);
 	}
+});
+
+test("a bad id or outcome still refuses the page", () => {
+	expect(parseAuditPage(page([row({ id: 0 })]))).toBeNull();
+	expect(parseAuditPage(page([row({ outcome: "maybe" })]))).toBeNull();
+});
+
+test("keys such as __proto__, constructor and toString are kept as data", () => {
+	const text =
+		'{"__proto__":"a","constructor":"b","toString":"c","hasOwnProperty":1}';
+	const p = parseAuditPage(page([row({ summary: JSON.parse(text) })]));
+	expect(p?.items[0] && auditRow(p.items[0]).summary).toBe(
+		"__proto__: a, constructor: b, toString: c, hasOwnProperty: 1",
+	);
+	expect(Object.keys({})).toEqual([]);
+});
+
+test("a reason the screen does not know shows as plain text", () => {
+	const p = parseAuditPage(page([row({ reason: "github_refused" })]));
+	expect(p?.items[0] && auditRow(p.items[0]).reason).toBe("github_refused");
+	const q = parseAuditPage(page([row({ reason: "something_new" })]));
+	expect(q?.items[0] && auditRow(q.items[0]).reason).toBe("something_new");
 });
 
 test("next_before is null or a positive integer", () => {

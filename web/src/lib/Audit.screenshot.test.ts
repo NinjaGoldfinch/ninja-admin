@@ -263,9 +263,52 @@ test("app: a 401 from the audit screen closes the stream and shows sign-in", asy
 	expect(sources[0].closed).toBe(true);
 });
 
+const LONG = {
+	items: [
+		row(21, {
+			route: "POST /api/deploys",
+			action: "deploy",
+			reason: "github_refused",
+			summary: {
+				service: "riot-proxy",
+				env: "prod",
+				break_glass: "x".repeat(200),
+			},
+		}),
+		...FIRST.items,
+	],
+	next_before: 17,
+};
+
+test("a long summary wraps inside its cell and the table does not scroll sideways", async () => {
+	await setup(newHub({ first: LONG }));
+	await expect.poll(() => rowsText().length).toBe(5);
+	const box = document.querySelector(".overflow-x-auto") as HTMLElement;
+	expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
+	expect(rowsText()[0][6]).toContain("x".repeat(200));
+	expect(rowsText()[0][4]).toBe("github_refused");
+});
+
+test("a row with an unreadable summary shows (unreadable) and the other rows still show", async () => {
+	await setup(
+		newHub({
+			first: {
+				items: [
+					row(21, { summary: { a: { b: 1 } } }),
+					row(20, { summary: { __proto__x: 1 } }),
+				],
+				next_before: null,
+			},
+		}),
+	);
+	await expect.poll(() => rowsText().length).toBe(2);
+	expect(rowsText()[0][6]).toBe("(unreadable)");
+	expect(rowsText()[1][6]).toBe("__proto__x: 1");
+});
+
 test("the audit screen looks right", async () => {
-	await setup(newHub());
-	await expect.poll(() => rowsText().length).toBe(4);
+	await setup(newHub({ first: LONG }));
+	await expect.poll(() => rowsText().length).toBe(5);
 	await expect
 		.element(page.getByRole("button", { name: "Load older" }))
 		.toBeVisible();

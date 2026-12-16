@@ -14,6 +14,14 @@
 //! no event. The row's `fetched_at_ms` is the oldest fetch time among the
 //! service's own GitHub inputs, so a row goes stale with its oldest input.
 //!
+//! Each stored body also holds `offers` (P2-04): one entry for each configured
+//! environment among `staging` and `prod`, in that order, saying whether a
+//! deploy of the latest release is allowed now and, if not, the refusal name.
+//! It is [`deploy_checks::check`] over the same inputs, with the step-up
+//! treated as fresh (the button asks for it at the click) and no break-glass
+//! text, so it makes no GitHub call and holds no time. It is a preview: the
+//! `POST /api/deploys` stays the real check, and reads the tag's statuses live.
+//!
 //! Every rule needs all of its inputs. Anything unknown gives no mark, never a
 //! false one. The board never reads the `error` column, and no URL, error
 //! text, header or token reaches a body or a log line.
@@ -34,6 +42,7 @@ use tokio::sync::watch;
 use crate::collectors::contract::{self, Liveness, ServiceView};
 use crate::collectors::github::{self, ReleaseStatuses};
 use crate::db::{Db, Snapshot};
+use crate::deploy_checks::{self, Refusal};
 use crate::registry::Service;
 use crate::sources::github::{DeploymentState, DeploymentView, Release, StatusState, live_entry};
 use crate::stream::Clock;
@@ -103,6 +112,25 @@ pub struct DeployRow {
     pub contract_version: Option<String>,
     pub behind: bool,
     pub mismatch: bool,
+}
+
+/// What one environment offers: whether a deploy of the latest release would
+/// pass the hub's checks now. `refusal` is `None` when it would.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Offer {
+    pub environment: String,
+    /// The latest release's tag, or `None` when there is none.
+    pub version: Option<String>,
+    pub refusal: Option<Refusal>,
+}
+
+/// The stored body of one board row: the row and what each environment offers.
+/// `DeployRow` is flattened, so a reader of `DeployRow` ignores `offers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BoardRow {
+    #[serde(flatten)]
+    pub row: DeployRow,
+    pub offers: Vec<Offer>,
 }
 
 /// The stored rows the board reads, by source and key. Only rows with a body
@@ -185,7 +213,7 @@ pub fn derive_row(
     service: &Service,
     inputs: &Inputs,
     bad: &mut Vec<(String, String)>,
-) -> (DeployRow, Option<i64>) {
+) -> (BoardRow, Option<i64>) {
     let repo = &service.repo;
     let envs: &[String] = service.deploy.as_ref().map_or(&[], |d| &d.environments);
     let mut r = Reader {
@@ -302,7 +330,33 @@ pub fn derive_row(
         behind,
         mismatch,
     };
-    (row, oldest)
+    let offers = offers(service, &row, &statuses);
+    (BoardRow { row, offers }, oldest)
+}
+
+/// One offer for each configured environment among `staging` and `prod`.
+fn offers(service: &Service, row: &DeployRow, statuses: &[ReleaseStatuses]) -> Vec<Offer> {
+    let Some(deploy) = service.deploy.as_ref() else {
+        return Vec::new();
+    };
+    let version = row.latest_release.as_ref().map(|r| r.tag.as_str());
+    [STAGING, PROD]
+        .into_iter()
+        .filter(|e| deploy.environments.iter().any(|c| c == e))
+        .map(|environment| {
+            let req = deploy_checks::Request {
+                environment,
+                version: version.unwrap_or(""),
+                step_up_fresh: true,
+                break_glass: None,
+            };
+            Offer {
+                environment: environment.to_string(),
+                version: version.map(str::to_string),
+                refusal: deploy_checks::check(service, row, statuses, &req).err(),
+            }
+        })
+        .collect()
 }
 
 /// Derives and stores the board. Cheap to clone.

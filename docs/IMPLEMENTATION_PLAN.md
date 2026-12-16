@@ -361,13 +361,16 @@ then it shows as `failed`.
 
 ## P2-04 The deploy button
 
-Read: P2-03's routes. After: P2-03, O4. Checked by: the gate.
+Read: P2-03's routes. After: P2-03; O4 was answered on 2026-12-15 (the panel's
+step-up is the approval). Checked by: the gate.
 
-- [ ] Each row offers Deploy to staging and Deploy to production where the
+- [x] Each row offers Deploy to staging and Deploy to production where the
       checks allow, and says why where they do not.
-- [ ] A run waiting for approval shows a link to it on GitHub.
+- [x] A run waiting for approval shows a link to it on GitHub.
 - [ ] A rollback offers the versions still on the host.
-- [ ] Screenshot tests cover a row in each state.
+      Not done here: the collector stops at the live deployment, so the versions
+      come with a follow-up task.
+- [x] Screenshot tests cover a row in each state.
 
 ## P2-05 Discord lines
 

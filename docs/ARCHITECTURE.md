@@ -416,7 +416,7 @@ is "connecting". The header has a "Sign out" button: on success the stream is
 closed and sign-in shows; on failure it shows a fixed text and checks the
 session again. There is no "sign out everywhere" button yet. A sign-in opens a
 new stream. A first-run registration is followed at once by a sign-in, because
-registering does not sign in. The setup code goes only in POST bodies. The Audit screen reads `GET /api/audit` over HTTP when it opens and on Refresh (it is not on the stream), lists the rows newest first with "Load older" for the next page, shows an `unfinished` row as a warning, and shows sign-in on a `401`.
+registering does not sign in. The setup code goes only in POST bodies. The Deploys screen shows, under each service, one block for each of the hub's `offers`: a "Deploy to staging" or "Deploy to production" button, the version it would deploy, and the reason in fixed text when it is off (see "The deploy button (P2-04)"). The Audit screen reads `GET /api/audit` over HTTP when it opens and on Refresh (it is not on the stream), lists the rows newest first with "Load older" for the next page, shows an `unfinished` row as a warning, and shows sign-in on a `401`.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed when a finish handler reads it, whether the
@@ -515,6 +515,17 @@ GitHub call of its own.
   `contract_version`, `behind` and `mismatch`. Every unknown field is `null` (a
   list is empty) and both marks are `false`. A `sha` is copied as given, 40 or
   64 characters. No URL, error text, header or token is in a row.
+- **Offers (P2-04).** Each stored body also has `offers`: one entry for each
+  configured environment among `staging` and `prod`, in that order, with
+  `environment`, `version` (the latest release's tag, or `null` when there is
+  none) and `refusal` (`null` when a deploy of that version would be allowed, or
+  a refusal name of `deploy_checks`). It is `deploy_checks::check` over the same
+  stored inputs, with the step-up treated as fresh (the button asks for it at
+  the click, so `step_up_required` never appears here) and no break-glass text,
+  so it makes no GitHub call and holds no time. A service with no `deploy` table
+  has an empty list. It is a preview: `POST /api/deploys` stays the real check
+  and reads the tag's statuses live. The structure is `BoardRow`, which
+  flattens `DeployRow` and adds `offers`, so a reader of `DeployRow` ignores it.
 - **Inputs.** `release/{repo}`, `statuses/{repo}` and
   `deployments/{repo}/{env}` of `github`, for the service's configured
   environments, and `service/{name}` of `contract`. A body that does not parse
@@ -723,6 +734,71 @@ in its own task, so a client that goes away cannot drop it.
 - **The hub's own values (not agreed).** The `request_id` shape, the retention,
   the budget of 30 rows a minute, the 10 token requests a minute, the answer
   statuses and bodies, the state `lost` and the source `runs`.
+
+### The deploy button (P2-04)
+
+`web/src/lib/Deploys.svelte`, `DeployConfirm.svelte`, `deployRequest.ts`,
+`stepup.ts` and `deploys.ts`. The UI never works out the rules: the hub says in
+`offers` (see "The deploy board") whether a deploy of the latest release is
+allowed, and the POST stays the real check.
+
+- **Where the offers are worked out.** In `board.rs`, from the stored board
+  inputs through `deploy_checks::check`, with no GitHub call. The UI shows the
+  refusal as fixed text from one table (`REFUSAL_TEXT` in `deploys.ts`, keyed by
+  the refusal name, covering the names of `deploy_checks` and of the POST's
+  answers). A name the table does not know shows as the name itself, as text. A
+  test reads `deploys.ts` and fails if a name of `Refusal::ALL` has no entry.
+- **When a button is on.** All of: the stream is `live`, the board item is not
+  stale, the offer has no refusal, no attempt is open for that service and
+  environment, and no `runs` item for them is `dispatching`, `queued`, `waiting`
+  or `deploying`. A run in a final state never turns a button off. An off button
+  always has its reason next to it, and the version it would deploy is shown
+  before the click.
+- **One attempt, one `request_id`.** Staging sends at the click. Production and
+  break-glass open a panel that names the service, the version and the
+  environment; the version is the one the panel showed, whatever the board says
+  later. Confirming makes one `crypto.randomUUID()` and builds the body once:
+  exactly `service`, `env`, `version`, `request_id`, plus `break_glass_reason`
+  (the trimmed text) on a break-glass deploy only. The same id and body go again
+  in two cases only: once after a passkey check that passed, and by "Try again"
+  after no answer. A new click after the attempt ended makes a new id.
+- **Step-up.** On `403` with the body `{"error":"step_up_required"}` (and no
+  other answer) the screen runs one passkey check with `stepup.ts` (start,
+  `navigator.credentials.get`, finish on `/auth/step-up/`) and sends the same
+  request once more. A failed or cancelled check is not repeated, because
+  failures count toward the sign-in lockout, and shows a fixed text that says the
+  deploy was not started. A second `step_up_required` stops with a fixed text. A
+  `401` calls `onsignedout`. The helper is shared, for later routes that need a
+  fresh check.
+- **Answers.** Any `202` is a start and has no retry. A refusal with an `error`
+  name shows its fixed text; `message` is never read. `dispatch_unknown` and a
+  run in `lost` say to check Actions before trying again and offer no retry for
+  that request. An answer that is not JSON with an `error` name (a network
+  failure, a proxy answer while the hub restarts) is "no answer": fixed text and
+  "Try again" with the same id and body. `under_way` is shown as its text, and
+  nothing is sent by a timer, a reconnect or a stream event.
+- **Following.** After a `202` the block shows the version as queued, with the
+  link, until a `runs` item with the attempt's `request_id` arrives; from then on
+  the stream item wins. A line names its version ("v2.13.0: live") and a stale
+  item is marked. `waiting` shows "Waiting for approval on GitHub" (the panel's
+  step-up is the approval; a GitHub reviewer shows as waiting, O4). A link is
+  built from `run_url` only when it is exactly
+  `https://github.com/<repo>/actions/runs/<positive integer>` for the service's
+  own repository; otherwise there is no link at all.
+- **Break-glass.** Offered only for `prod` when the offer's refusal is
+  `not_passed_staging` and the service has staging. The panel says what it skips,
+  that a fresh passkey check is still needed, and that the reason goes to the
+  audit log and to the deploy workflow, which prints it in the run's log. The
+  reason is checked in the UI by `checkReason`, which is never looser than the
+  hub's `validate_reason` (trimmed, 10 to 300 code points, no control character,
+  no white space but a space, none of the invisible code points), and again by the
+  hub. It lives only in the panel's state and is cleared when the attempt ends.
+- **Policy.** Classes only: no `style` attribute or directive. No console call,
+  storage, cookie or URL change. Nothing from an answer body or the run link is
+  logged or kept.
+- **Not built.** Rollback (the list of versions still on the host): the GitHub
+  collector stops at the live deployment, so the stored history holds no older
+  version. It needs its own task.
 
 ## Dependencies
 

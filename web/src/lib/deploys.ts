@@ -6,9 +6,19 @@ import type { StreamItem } from "./stream";
 
 export type Tone = "ok" | "warn" | "loss" | "muted" | "plain";
 
+// What the hub says one environment offers: a deploy of the latest release,
+// or the refusal name. The UI never works out the rules itself.
+export type Offer = {
+	environment: "staging" | "prod";
+	version: string | null;
+	refusal: string | null;
+};
+
 export type DeployRow = {
 	key: string;
 	service: string;
+	repo: string | null;
+	offers: Offer[];
 	stale: boolean;
 	latest: string;
 	staging: string;
@@ -70,6 +80,29 @@ function runsOf(v: unknown): string[] {
 	return out;
 }
 
+function offersOf(v: unknown): Offer[] {
+	if (!Array.isArray(v)) return [];
+	const out: Offer[] = [];
+	for (const e of v) {
+		const o = obj(e);
+		if (
+			!o ||
+			(o.environment !== "staging" && o.environment !== "prod") ||
+			(o.version !== null && text(o.version) === null) ||
+			(o.refusal !== null && text(o.refusal) === null) ||
+			out.some((x) => x.environment === o.environment)
+		) {
+			continue;
+		}
+		out.push({
+			environment: o.environment,
+			version: o.version as string | null,
+			refusal: o.refusal as string | null,
+		});
+	}
+	return out;
+}
+
 export function deployRows(
 	items: ReadonlyMap<string, StreamItem>,
 ): DeployRow[] {
@@ -99,6 +132,8 @@ export function deployRows(
 		rows.push({
 			key: it.key,
 			service,
+			repo: text(b.repo),
+			offers: offersOf(b.offers),
 			stale: it.stale,
 			latest: text(obj(b.latest_release)?.tag) ?? NONE,
 			staging: text(obj(b.staging)?.version) ?? NONE,
@@ -122,4 +157,185 @@ export function deployRows(
 						: 0,
 	);
 	return rows;
+}
+
+// ---- P2-04: refusals, runs, links and the break-glass reason ----
+
+// One fixed text for each refusal name: the names of deploy_checks and the
+// POST's own. A name that is not here shows as itself (see `reasonText`).
+export const REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
+	["no_deploy", "This service has no deploy workflow."],
+	["environment", "This service does not deploy to this environment."],
+	["version", "There is no release tag the hub can deploy."],
+	["already_live", "This version is already live here."],
+	["under_way", "A deploy to this environment is already under way."],
+	[
+		"not_passed_staging",
+		"This version has not passed staging, and has not been live in production before.",
+	],
+	["statuses_unknown", "The hub has not read this version's statuses yet."],
+	[
+		"no_gate",
+		"A break-glass reason is only for production on a service with staging.",
+	],
+	[
+		"break_glass_reason",
+		"The break-glass reason is not accepted. Use 10 to 300 printable characters on one line.",
+	],
+	["step_up_required", "A fresh passkey check is needed."],
+	[
+		"board_stale",
+		"The board is out of date. Wait for the hub to read GitHub again.",
+	],
+	[
+		"statuses_unread",
+		"The hub could not read this version's statuses from GitHub. Nothing was started.",
+	],
+	[
+		"request_id_reused",
+		"That request id was already used for another deploy. Click again.",
+	],
+	["app_cannot_dispatch", "The GitHub App cannot start workflows yet."],
+	[
+		"dispatch_unknown",
+		"GitHub did not say whether the run started. Check Actions on GitHub before trying again.",
+	],
+	["dispatch_refused", "GitHub refused to start the run. Nothing was started."],
+	[
+		"token_refused",
+		"GitHub gave the hub a token that is too wide. Nothing was started.",
+	],
+	["github_unavailable", "GitHub is not answering. Nothing was started."],
+	["rate_limited", "Too many deploy requests. Wait a minute and try again."],
+	["github_not_set", "The hub has no GitHub App set."],
+	["unknown_service", "The hub does not know this service."],
+	["bad_request", "The hub did not accept the request."],
+	["unavailable", "The hub cannot answer now."],
+]);
+
+// An unknown name shows as itself, as text.
+export const reasonText = (name: string): string =>
+	REFUSAL_TEXT.get(name) ?? name;
+
+// The runs the hub follows (source `runs`, key `run/<service>/<env>`).
+export type Run = {
+	service: string;
+	env: string;
+	version: string;
+	state: string;
+	runId: number | null;
+	runUrl: string | null;
+	requestId: string;
+	stale: boolean;
+};
+
+export const runKey = (service: string, env: string): string =>
+	JSON.stringify([service, env]);
+
+export function runsFor(
+	items: ReadonlyMap<string, StreamItem>,
+): Map<string, Run> {
+	const out = new Map<string, Run>();
+	for (const it of items.values()) {
+		if (it.topic !== "deploys" || it.source !== "runs") continue;
+		const b = obj(it.body);
+		const service = text(b?.service);
+		const env = text(b?.env);
+		const version = text(b?.version);
+		const state = text(b?.state);
+		const requestId = text(b?.request_id);
+		if (
+			!b ||
+			!service ||
+			!env ||
+			!version ||
+			!state ||
+			!requestId ||
+			it.key !== `run/${service}/${env}`
+		) {
+			continue;
+		}
+		out.set(runKey(service, env), {
+			service,
+			env,
+			version,
+			state,
+			runId:
+				typeof b.run_id === "number" && Number.isSafeInteger(b.run_id)
+					? b.run_id
+					: null,
+			runUrl: typeof b.run_url === "string" ? b.run_url : null,
+			requestId,
+			stale: it.stale,
+		});
+	}
+	return out;
+}
+
+// The states in which a run is still going.
+export const LIVE_RUN_STATES: readonly string[] = [
+	"dispatching",
+	"queued",
+	"waiting",
+	"deploying",
+];
+
+export const RUN_TEXT: ReadonlyMap<string, string> = new Map([
+	["dispatching", "Starting"],
+	["queued", "Queued"],
+	["waiting", "Waiting for approval on GitHub"],
+	["deploying", "Deploying"],
+	["live", "Live"],
+	["failed", "Failed"],
+	["rolled_back", "Rolled back"],
+	["refused", "Refused: nothing started"],
+	[
+		"lost",
+		"Lost: the run may have started. Check Actions before trying again.",
+	],
+]);
+
+// An unknown state shows as itself, as text.
+export const runText = (state: string): string => RUN_TEXT.get(state) ?? state;
+
+const REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const RUN_ID = /^[1-9][0-9]{0,17}$/;
+
+// The URL itself, only when it is exactly
+// https://github.com/<repo>/actions/runs/<positive integer> for this service's
+// own repository. Anything else gives null, and the screen shows no link.
+export function runLink(
+	url: string | null,
+	repo: string | null,
+): string | null {
+	if (url === null || repo === null || !REPO.test(repo)) return null;
+	if (repo.split("/").some((p) => p === "." || p === "..")) return null;
+	const prefix = `https://github.com/${repo}/actions/runs/`;
+	if (!url.startsWith(prefix)) return null;
+	return RUN_ID.test(url.slice(prefix.length)) ? url : null;
+}
+
+// Break-glass is for production on a service with staging, when the hub says
+// the version has not passed staging.
+export const breakGlassOffered = (offer: Offer, offers: Offer[]): boolean =>
+	offer.environment === "prod" &&
+	offer.refusal === "not_passed_staging" &&
+	offers.some((o) => o.environment === "staging");
+
+export const REASON_MIN = 10;
+export const REASON_MAX = 300;
+
+// The hub's rule (validate_reason), never looser: trimmed of White_Space, 10 to
+// 300 code points, no control character, no white space but U+0020, none of the
+// invisible code points. Returns the trimmed text, or null.
+export function checkReason(raw: string): string | null {
+	const t = raw.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+	const n = [...t].length;
+	if (n < REASON_MIN || n > REASON_MAX) return null;
+	if (/\p{Cc}|\p{Cs}/u.test(t)) return null;
+	if (/(?! )\p{White_Space}/u.test(t)) return null;
+	if (/[؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/u.test(t)) {
+		return null;
+	}
+	return t;
 }

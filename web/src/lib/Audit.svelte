@@ -119,9 +119,9 @@ $effect(() => {
 								<div class="text-xs text-muted">{r.route}</div>
 							</td>
 							<td class="px-3 py-2 {toneClass[r.tone]}">{r.outcome}</td>
-							<td class="px-3 py-2">{r.reason}</td>
+							<td class="max-w-xs break-words px-3 py-2">{r.reason}</td>
 							<td class="px-3 py-2">{r.status}</td>
-							<td class="px-3 py-2">{r.summary}</td>
+							<td class="max-w-md px-3 py-2 wrap-anywhere">{r.summary}</td>
 						</tr>
 					{/each}
 				</tbody>

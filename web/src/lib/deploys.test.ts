@@ -1,5 +1,17 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
-import { type DeployRow, deployRows } from "./deploys";
+import {
+	breakGlassOffered,
+	checkReason,
+	type DeployRow,
+	deployRows,
+	REFUSAL_TEXT,
+	reasonText,
+	runKey,
+	runLink,
+	runsFor,
+	runText,
+} from "./deploys";
 import { FakeSource, item } from "./fakeSource";
 import { connectStream } from "./stream";
 
@@ -173,5 +185,258 @@ describe("deployRows", () => {
 		src.emit("snapshot", { items: [bitem("a", body("a"))] });
 		src.emit("deploys", { ...bitem("a", null), removed: true });
 		expect(deployRows(s.current().items)).toEqual([]);
+	});
+});
+
+describe("offers", () => {
+	test("a row carries the repo and the hub's offers", () => {
+		const r = one(
+			body("a", {
+				offers: [
+					{ environment: "staging", version: "v1.0.0", refusal: null },
+					{
+						environment: "prod",
+						version: "v1.0.0",
+						refusal: "not_passed_staging",
+					},
+				],
+			}),
+		);
+		expect(r.repo).toBe("o/a");
+		expect(r.offers).toEqual([
+			{ environment: "staging", version: "v1.0.0", refusal: null },
+			{ environment: "prod", version: "v1.0.0", refusal: "not_passed_staging" },
+		]);
+	});
+
+	test("anything malformed gives no offer", () => {
+		expect(one(body("a")).offers).toEqual([]);
+		expect(one(body("a", { offers: "x" })).offers).toEqual([]);
+		const bad = [
+			{ environment: "dev", version: null, refusal: null },
+			{ environment: "prod", version: 3, refusal: null },
+			{ environment: "prod", version: "", refusal: null },
+			{ environment: "prod", version: null, refusal: 4 },
+			null,
+			"x",
+		];
+		expect(one(body("a", { offers: bad })).offers).toEqual([]);
+		const twice = { environment: "prod", version: "v1.0.0", refusal: null };
+		expect(one(body("a", { offers: [twice, twice] })).offers.length).toBe(1);
+	});
+});
+
+describe("refusal texts", () => {
+	test("an unknown name shows as itself, and prototype names are safe", () => {
+		expect(reasonText("github_refused")).toBe("github_refused");
+		expect(reasonText("__proto__")).toBe("__proto__");
+		expect(reasonText("constructor")).toBe("constructor");
+		expect(reasonText("already_live")).toBe(REFUSAL_TEXT.get("already_live"));
+	});
+
+	test("every name of the POST's answers table has a text", () => {
+		const doc = readFileSync("../docs/ARCHITECTURE.md", "utf8");
+		const start = doc.indexOf("### Dispatch and follow (P2-03)");
+		const end = doc.indexOf("\n## ", start);
+		const names = new Set<string>();
+		for (const line of doc.slice(start, end).split("\n")) {
+			if (!line.trim().startsWith("|")) continue;
+			const cells = line.split("|").map((c) => c.trim());
+			for (const m of (cells[1] ?? "").matchAll(/`([a-z_]+)`/g)) {
+				names.add(m[1]);
+			}
+			for (const m of (cells[2] ?? "").matchAll(/`\d{3} ([a-z_]+)`/g)) {
+				names.add(m[1]);
+			}
+			for (const m of (cells[2] ?? "").matchAll(/"error":"([a-z_]+)"/g)) {
+				names.add(m[1]);
+			}
+		}
+		for (const n of [
+			"bad_request",
+			"github_not_set",
+			"under_way",
+			"request_id_reused",
+			"board_stale",
+			"statuses_unread",
+			"step_up_required",
+			"rate_limited",
+			"app_cannot_dispatch",
+			"token_refused",
+			"github_unavailable",
+			"dispatch_refused",
+			"dispatch_unknown",
+			"no_deploy",
+			"break_glass_reason",
+		]) {
+			expect(names, n).toContain(n);
+		}
+		// `request_id` is a field of the body, not an answer name.
+		names.delete("request_id");
+		for (const n of names) expect(REFUSAL_TEXT.has(n), n).toBe(true);
+	});
+});
+
+const run = (over: Record<string, unknown> = {}) => ({
+	service: "a",
+	env: "prod",
+	version: "v1.0.0",
+	state: "queued",
+	run_id: 7,
+	run_url: "https://github.com/o/a/actions/runs/7",
+	request_id: "0123456789abcdef0123",
+	...over,
+});
+
+const runsOf = (list: ReturnType<typeof item>[]) => {
+	const src = new FakeSource();
+	const s = connectStream("/x", () => src);
+	src.emit("snapshot", { items: list });
+	return runsFor(s.current().items);
+};
+
+describe("runsFor", () => {
+	test("reads the runs source by service and environment", () => {
+		const m = runsOf([
+			item("runs", "run/a/prod", run(), { topic: "deploys", stale: true }),
+		]);
+		expect(m.get(runKey("a", "prod"))).toEqual({
+			service: "a",
+			env: "prod",
+			version: "v1.0.0",
+			state: "queued",
+			runId: 7,
+			runUrl: "https://github.com/o/a/actions/runs/7",
+			requestId: "0123456789abcdef0123",
+			stale: true,
+		});
+	});
+
+	test("a wrong key, topic, source or field is ignored", () => {
+		const m = runsOf([
+			item("runs", "run/b/prod", run(), { topic: "deploys" }),
+			item("runs", "run/a/prod", run(), { topic: "repos" }),
+			item("board", "run/a/prod", run(), { topic: "deploys" }),
+			item("runs", "run/a/prod", run({ state: 3 }), { topic: "deploys" }),
+			item("runs", "run/a/prod", run({ request_id: "" }), { topic: "deploys" }),
+		]);
+		expect(m.size).toBe(0);
+	});
+
+	test("an unknown state shows its name; a known one has fixed text", () => {
+		expect(runText("odd_state")).toBe("odd_state");
+		expect(runText("waiting")).toBe("Waiting for approval on GitHub");
+		expect(runText("lost")).toContain("Check Actions before trying again");
+	});
+});
+
+describe("runLink", () => {
+	const ok = "https://github.com/o/a/actions/runs/7";
+	test("accepts exactly the run of this repository", () => {
+		expect(runLink(ok, "o/a")).toBe(ok);
+		expect(runLink("https://github.com/o/a/actions/runs/123456", "o/a")).toBe(
+			"https://github.com/o/a/actions/runs/123456",
+		);
+	});
+
+	test("refuses everything else", () => {
+		const bad: [string | null, string | null][] = [
+			["https://evil.example/o/a/actions/runs/7", "o/a"],
+			["http://github.com/o/a/actions/runs/7", "o/a"],
+			["HTTPS://github.com/o/a/actions/runs/7", "o/a"],
+			["https://user@github.com/o/a/actions/runs/7", "o/a"],
+			["https://github.com:443/o/a/actions/runs/7", "o/a"],
+			["https://github.com/o/b/actions/runs/7", "o/a"],
+			["https://github.com/o/a/../b/actions/runs/7", "o/a"],
+			[`${ok}?x=1`, "o/a"],
+			[`${ok}#x`, "o/a"],
+			[`${ok}/`, "o/a"],
+			[`${ok} x`, "o/a"],
+			["https://github.com/o/a/actions/runs/0", "o/a"],
+			["https://github.com/o/a/actions/runs/+7", "o/a"],
+			["https://github.com/o/a/actions/runs/-7", "o/a"],
+			["https://github.com/o/a/actions/runs/7a", "o/a"],
+			["https://github.com/o/a/actions/runs/", "o/a"],
+			["https://github.com/o/a/actions/runs/07", "o/a"],
+			[ok, null],
+			[null, "o/a"],
+			[ok, "o"],
+			[ok, "o/a/b"],
+			[ok, "o/ a"],
+			["https://github.com/../a/actions/runs/7", "../a"],
+		];
+		for (const [url, repo] of bad) {
+			expect(runLink(url, repo), `${url} ${repo}`).toBeNull();
+		}
+	});
+});
+
+describe("breakGlassOffered", () => {
+	const staging = { environment: "staging", version: "v1", refusal: null };
+	const prod = (refusal: string | null) => ({
+		environment: "prod",
+		version: "v1",
+		refusal,
+	});
+	test("only for prod, not_passed_staging, with a staging offer", () => {
+		const nps = prod("not_passed_staging");
+		expect(breakGlassOffered(nps as never, [staging, nps] as never)).toBe(true);
+		expect(breakGlassOffered(nps as never, [nps] as never)).toBe(false);
+		expect(breakGlassOffered(prod(null) as never, [staging] as never)).toBe(
+			false,
+		);
+		expect(
+			breakGlassOffered(prod("statuses_unknown") as never, [staging] as never),
+		).toBe(false);
+		expect(
+			breakGlassOffered(
+				{ ...staging, refusal: "not_passed_staging" } as never,
+				[staging] as never,
+			),
+		).toBe(false);
+	});
+});
+
+describe("checkReason", () => {
+	test("length counts code points, at 9, 10, 300 and 301", () => {
+		expect(checkReason("a".repeat(9))).toBeNull();
+		expect(checkReason("a".repeat(10))).toBe("a".repeat(10));
+		expect(checkReason("a".repeat(300))).toBe("a".repeat(300));
+		expect(checkReason("a".repeat(301))).toBeNull();
+		// 300 characters outside the BMP are 600 UTF-16 units.
+		expect(checkReason("\u{1F600}".repeat(300))).not.toBeNull();
+		expect(checkReason("\u{1F600}".repeat(301))).toBeNull();
+		expect(checkReason("\u{1F600}".repeat(9))).toBeNull();
+	});
+
+	test("it is trimmed before counting and returned trimmed", () => {
+		expect(checkReason("  hello world  ")).toBe("hello world");
+		expect(checkReason("          a")).toBeNull();
+		expect(checkReason("\u00A0hello world\u3000")).toBe("hello world");
+	});
+
+	test("no control character, no white space but a space, no invisible one", () => {
+		expect(checkReason("hello\nworld again")).toBeNull();
+		expect(checkReason("hello\tworld again")).toBeNull();
+		expect(checkReason("hello\u00A0world again")).toBeNull();
+		expect(checkReason("hello\u0000world again")).toBeNull();
+		expect(checkReason("hello\u007Fworld again")).toBeNull();
+		for (const c of [
+			"\u061C",
+			"\u200B",
+			"\u200F",
+			"\u202A",
+			"\u202E",
+			"\u2060",
+			"\u2064",
+			"\u2066",
+			"\u2069",
+			"\uFEFF",
+		]) {
+			expect(checkReason(`hello${c}world again`), c).toBeNull();
+			expect(checkReason(`${c}hello world again`), c).toBeNull();
+		}
+		expect(checkReason("hello world again")).toBe("hello world again");
+		expect(checkReason("hello\ud800world again")).toBeNull();
 	});
 });

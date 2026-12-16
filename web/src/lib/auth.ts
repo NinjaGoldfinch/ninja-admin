@@ -80,6 +80,14 @@ export const loginStart = (f: FetchLike = realFetch) =>
 export const loginFinish = (credential: object, f: FetchLike = realFetch) =>
 	send(f, "/auth/login/finish", credential, anyJson);
 
+// Step-up: a fresh passkey check for a signed-in session. The same ceremony
+// as sign-in, on its own two routes.
+export const stepUpStart = (f: FetchLike = realFetch) =>
+	send(f, "/auth/step-up/start", {}, anyJson);
+
+export const stepUpFinish = (credential: object, f: FetchLike = realFetch) =>
+	send(f, "/auth/step-up/finish", credential, anyJson);
+
 export async function checkSession(
 	f: FetchLike = realFetch,
 ): Promise<SessionResult> {

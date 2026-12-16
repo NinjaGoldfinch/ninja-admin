@@ -127,7 +127,7 @@ $effect(() => {
 		{#if section.id === "repositories"}
 			<Repositories {stream} />
 		{:else if section.id === "deploys"}
-			<Deploys {stream} />
+			<Deploys {stream} {fetcher} {credentials} onsignedout={signedOut} />
 		{:else if section.id === "services"}
 			<Services {stream} />
 		{:else if section.id === "hosts"}

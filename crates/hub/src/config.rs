@@ -31,28 +31,61 @@ pub struct Config {
     pub cloudflare: Option<CloudflareConfig>,
 }
 
-/// The `[cloudflare]` table. The account id is not a secret, but it is never
-/// logged or stored. The token is not here: it comes from the environment only,
-/// so a `token` key is an unknown key. The key name is **Proposed**.
-#[derive(Debug, Clone, Deserialize)]
+/// The `[cloudflare]` table. The account id and the zone ids are not secrets,
+/// but they are never logged, and `Debug` prints them as `<set>`. The token is
+/// not here: it comes from the environment only, so a `token` key is an
+/// unknown key. The key names are **Proposed**.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudflareConfig {
     /// The account id: 32 lower-case hex characters.
     pub account_id: String,
+    /// Zones whose requests are summarised (P4-03): up to 10 zone ids, each 32
+    /// lower-case hex characters, no repeats. Empty or absent: the request
+    /// collector does not run. The token needs Zone > Analytics > Read.
+    #[serde(default)]
+    pub zones: Vec<String>,
+}
+
+// By hand: the ids are not to be printed.
+impl std::fmt::Debug for CloudflareConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let zones: Vec<&str> = self.zones.iter().map(|_| "<set>").collect();
+        f.debug_struct("CloudflareConfig")
+            .field("account_id", &format_args!("<set>"))
+            .field("zones", &zones)
+            .finish()
+    }
+}
+
+fn is_hex32(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl CloudflareConfig {
     fn validate(&self) -> Result<(), String> {
-        let ok = self.account_id.len() == 32
-            && self
-                .account_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if ok {
-            Ok(())
-        } else {
-            Err("cloudflare.account_id is not 32 lower-case hex characters".into())
+        if !is_hex32(&self.account_id) {
+            return Err("cloudflare.account_id is not 32 lower-case hex characters".into());
         }
+        if self.zones.len() > crate::sources::cloudflare::MAX_ZONES {
+            return Err(format!(
+                "cloudflare.zones has more than {} entries",
+                crate::sources::cloudflare::MAX_ZONES
+            ));
+        }
+        if self.zones.iter().any(|z| !is_hex32(z)) {
+            return Err(
+                "cloudflare.zones has an entry that is not 32 lower-case hex characters".into(),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if !self.zones.iter().all(|z| seen.insert(z.as_str())) {
+            return Err("cloudflare.zones has a duplicate entry".into());
+        }
+        Ok(())
     }
 }
 

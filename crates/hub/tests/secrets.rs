@@ -258,19 +258,23 @@ fn binary_check_says_only_whether_the_cloudflare_token_and_account_are_set() {
         (
             false,
             None,
-            "Cloudflare token unset; Cloudflare account unset",
+            "Cloudflare token unset; Cloudflare account unset; Cloudflare zones 0",
         ),
         (
             false,
             Some(CF_TOKEN),
-            "Cloudflare token set; Cloudflare account unset",
+            "Cloudflare token set; Cloudflare account unset; Cloudflare zones 0",
         ),
         (
             true,
             Some(CF_TOKEN),
-            "Cloudflare token set; Cloudflare account set",
+            "Cloudflare token set; Cloudflare account set; Cloudflare zones 0",
         ),
-        (true, None, "Cloudflare token unset; Cloudflare account set"),
+        (
+            true,
+            None,
+            "Cloudflare token unset; Cloudflare account set; Cloudflare zones 0",
+        ),
     ] {
         let mut text = common::config_text(&dir.join("hub.sqlite3"));
         if table {
@@ -295,6 +299,30 @@ fn binary_check_says_only_whether_the_cloudflare_token_and_account_are_set() {
         assert!(o.status.success() && all.contains(want), "{all}");
         assert!(!all.contains(CF_TOKEN) && !all.contains(&id), "{all}");
     }
+    // Zones are counted, never printed.
+    let zones = ["cd34".repeat(8), "ef56".repeat(8)];
+    let mut text = common::config_text(&dir.join("hub.sqlite3"));
+    text.push_str(&format!(
+        "[cloudflare]\naccount_id = \"{id}\"\nzones = [\"{}\", \"{}\"]\n",
+        zones[0], zones[1]
+    ));
+    fs::write(&cfg, text).unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        o.status.success() && all.contains("Cloudflare zones 2"),
+        "{all}"
+    );
+    assert!(!all.contains(&zones[0]) && !all.contains(&zones[1]) && !all.contains(&id));
     // A bad value fails and names the variable, not the value.
     fs::write(&cfg, common::config_text(&dir.join("hub.sqlite3"))).unwrap();
     let o = bin()

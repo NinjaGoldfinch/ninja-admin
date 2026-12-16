@@ -19,7 +19,7 @@ use http_body_util::Full;
 use hub::sources::SourceError;
 use hub::sources::cloudflare::{
     Cloudflare, GraphqlAnswer, GraphqlRequest, R2_BANDWIDTH, R2_OPERATIONS, R2_STORAGE,
-    parse_graphql_answer, r2_records,
+    ZONE_REQUESTS, parse_graphql_answer, query_cost, r2_records, zone_records,
 };
 use hub::sources::cloudflare_http::{AnalyticsToken, HttpCloudflare, request};
 use hub::sources::https::{
@@ -1231,4 +1231,129 @@ async fn two_refusals_in_flight_count_once() {
     assert_eq!(limited(client.analytics(&request).await), 300);
     advance(&now, 300);
     assert_eq!(limited(client.analytics(&request).await), 600);
+}
+
+// ---- the zone dataset (P4-03) ----
+//
+// The request and answer fixtures are hand-written; no real answer was seen.
+
+fn zone_ids() -> Vec<String> {
+    vec!["a".repeat(32), "b".repeat(32), "c".repeat(32)]
+}
+
+fn zones_of(
+    body: &str,
+    asked: &[String],
+) -> Result<(Vec<hub::traffic::TrafficRecord>, usize), SourceError> {
+    zone_records(
+        &parse_graphql_answer(body.as_bytes()).unwrap(),
+        asked,
+        period(),
+    )
+}
+
+fn zone_answer(zones: Value) -> String {
+    json!({"data": {"viewer": {"zones": zones}}}).to_string()
+}
+
+#[test]
+fn the_zones_fixture_maps_to_one_record_for_each_zone_in_the_answer() {
+    let (records, missing) = zones_of(&fixture("zones_answer.json"), &zone_ids()).unwrap();
+    assert_eq!(missing, 1);
+    assert_eq!(records.len(), 2);
+    let a = &records[0];
+    assert_eq!(a.zone, "a".repeat(32));
+    assert_eq!((a.requests, a.bytes), (1000, 5_242_880));
+    let s = a.statuses;
+    // 200; 301; 404 and 499; 503; and the status 0.
+    assert_eq!(
+        (s.c1xx, s.c2xx, s.c3xx, s.c4xx, s.c5xx, s.other),
+        (0, 900, 50, 35, 14, 1)
+    );
+    assert_eq!(a.period, period());
+    // A zone with no rows is a record of zeros.
+    let b = &records[1];
+    assert_eq!(b.zone, "b".repeat(32));
+    assert_eq!(
+        (b.requests, b.bytes, b.statuses),
+        (0, 0, Default::default())
+    );
+}
+
+#[test]
+fn rows_are_added_up_and_a_missing_status_map_is_empty() {
+    let z = "a".repeat(32);
+    let rows = json!([{"zoneTag": z, "httpRequests1hGroups": [
+        {"sum": {"requests": 3, "bytes": 30, "responseStatusMap": null}},
+        {"sum": {"requests": 4, "bytes": 40}},
+        {"sum": {"requests": 5, "bytes": 50, "responseStatusMap": [
+            {"edgeResponseStatus": 520, "requests": 2},
+            {"edgeResponseStatus": 100, "requests": 1},
+            {"edgeResponseStatus": 600, "requests": 7},
+        ]}},
+    ]}]);
+    let (records, missing) = zones_of(&zone_answer(rows), std::slice::from_ref(&z)).unwrap();
+    assert_eq!(missing, 0);
+    let r = &records[0];
+    assert_eq!((r.requests, r.bytes), (12, 120));
+    assert_eq!(
+        (r.statuses.c5xx, r.statuses.c1xx, r.statuses.other),
+        (2, 1, 7)
+    );
+    // No zones at all is a good answer, and every asked zone is missing.
+    let (records, missing) = zones_of(&zone_answer(json!([])), &zone_ids()).unwrap();
+    assert_eq!((records.len(), missing), (0, 3));
+}
+
+#[test]
+fn a_bad_zone_answer_is_malformed_and_the_text_holds_no_value_or_id() {
+    let z = "a".repeat(32);
+    let other = "d".repeat(32);
+    let group = |sum: Value| json!([{"zoneTag": z, "httpRequests1hGroups": [{"sum": sum}]}]);
+    let cases = [
+        group(json!({"bytes": 1})),
+        group(json!({"requests": 1})),
+        group(json!({"requests": "SECRETVALUE", "bytes": 1})),
+        group(json!({"requests": 1.5, "bytes": 1})),
+        group(json!({"requests": -1, "bytes": 1})),
+        group(json!({"requests": 1, "bytes": 1, "responseStatusMap": "SECRETVALUE"})),
+        group(json!({"requests": 1, "bytes": 1, "responseStatusMap": [{"requests": 1}]})),
+        group(
+            json!({"requests": 1, "bytes": 1, "responseStatusMap": [{"edgeResponseStatus": "SECRETVALUE", "requests": 1}]}),
+        ),
+        group(
+            json!({"requests": 1, "bytes": 1, "responseStatusMap": [{"edgeResponseStatus": 200}]}),
+        ),
+        // A tag that was not asked, is not a string, is not a zone id, or repeats.
+        json!([{"zoneTag": other, "httpRequests1hGroups": []}]),
+        json!([{"httpRequests1hGroups": []}]),
+        json!([{"zoneTag": 5, "httpRequests1hGroups": []}]),
+        json!([{"zoneTag": "SECRETVALUE", "httpRequests1hGroups": []}]),
+        json!([{"zoneTag": "A".repeat(32), "httpRequests1hGroups": []}]),
+        json!([{"zoneTag": z, "httpRequests1hGroups": []}, {"zoneTag": z, "httpRequests1hGroups": []}]),
+    ];
+    for case in cases {
+        let err = zones_of(&zone_answer(case.clone()), std::slice::from_ref(&z)).unwrap_err();
+        let SourceError::Malformed(text) = err else {
+            panic!("not malformed: {case}");
+        };
+        assert!(text.starts_with(ZONE_REQUESTS), "{text}");
+        for secret in ["SECRETVALUE", z.as_str(), other.as_str()] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}
+
+#[test]
+fn the_zones_request_costs_two_for_each_zone_and_eleven_zones_are_refused() {
+    let req: GraphqlRequest = serde_json::from_str(&fixture("zones_request.json")).unwrap();
+    assert_eq!(query_cost(&req), Ok(6));
+    for (n, cost) in [(1usize, 2u32), (2, 4), (10, 20)] {
+        let mut r = req.clone();
+        r.variables["zoneTags"] = json!((0..n).map(|i| format!("{i:032x}")).collect::<Vec<_>>());
+        assert_eq!(query_cost(&r), Ok(cost), "{n} zones");
+    }
+    let mut r = req;
+    r.variables["zoneTags"] = json!((0..11).map(|i| format!("{i:032x}")).collect::<Vec<_>>());
+    assert!(query_cost(&r).is_err());
 }

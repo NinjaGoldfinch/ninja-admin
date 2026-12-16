@@ -2,6 +2,7 @@
 //! reads as snapshots in the database.
 
 pub mod cloudflare;
+pub mod cloudflare_zones;
 pub mod contract;
 pub mod github;
 pub mod hosts;

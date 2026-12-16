@@ -1,7 +1,10 @@
 //! The Cloudflare R2 collector (P4-02).
 //!
 //! Every [`INTERVAL`] it sends one GraphQL request, of cost 3, for R2's three
-//! datasets over one whole UTC hour, and stores the answer as hourly and daily
+//! datasets over one whole UTC hour (and, when the config lists zones, a second
+//! request for their requests, of cost 2 for each zone, from
+//! [`super::cloudflare_zones`]; both go through the one client and its one
+//! budget), and stores the answer as hourly and daily
 //! rollups of each bucket's [`StorageRecord`](crate::storage::StorageRecord)
 //! (see [`crate::storage::write_hour`]). The newest hour is also kept as the
 //! snapshot `cloudflare`/`r2`, which the stream sends on the topic `storage`.
@@ -36,6 +39,7 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::watch;
 
+use crate::collectors::cloudflare_zones::ZonesPass;
 use crate::db::Db;
 use crate::sources::SourceError;
 use crate::sources::cloudflare::{
@@ -85,7 +89,7 @@ impl Default for Intervals {
     }
 }
 
-fn ms(t: u64) -> i64 {
+pub(crate) fn ms(t: u64) -> i64 {
     i64::try_from(t).unwrap_or(i64::MAX)
 }
 
@@ -111,7 +115,7 @@ pub fn hour_text(t: u64) -> Option<String> {
 }
 
 /// What a failure is called in a log line: never the text of the error.
-fn kind(e: &SourceError) -> &'static str {
+pub(crate) fn kind(e: &SourceError) -> &'static str {
     match e {
         SourceError::Unavailable(_) => "unavailable",
         SourceError::RateLimited { .. } => "rate limited",
@@ -120,15 +124,50 @@ fn kind(e: &SourceError) -> &'static str {
     }
 }
 
-/// The marker: digits on a whole hour, else `None`.
-fn read_marker(db: &Db) -> Option<u64> {
-    let text = db.meta(NEXT_HOUR_KEY).ok().flatten()?;
+/// The marker under `key`: digits on a whole hour, else `None`.
+pub(crate) fn read_marker(db: &Db, key: &str) -> Option<u64> {
+    let text = db.meta(key).ok().flatten()?;
     if text.is_empty() || text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     text.parse::<u64>()
         .ok()
         .filter(|n| n.is_multiple_of(HOUR_MS))
+}
+
+/// Which hour a pass reads (shared by the R2 and the zone pass, so their rules
+/// cannot drift).
+pub(crate) struct HourChoice {
+    /// The newest whole UTC hour.
+    pub latest: u64,
+    /// The marker, clamped to the catch-up window.
+    pub next: u64,
+    /// The hour this pass reads.
+    pub hour: u64,
+}
+
+/// Chooses the hour: the newest whole hour `latest`; the first pass after a
+/// start (`last_newest` is not `latest`) reads it; then, while the marker is
+/// before it, each pass reads the marker's hour, up to [`CATCH_UP_HOURS`] back.
+/// `None` when the clock is outside the range that allows `latest` and the 23
+/// hours before it.
+pub(crate) fn choose_hour(
+    now_ms: u64,
+    marker: Option<u64>,
+    last_newest: Option<u64>,
+) -> Option<HourChoice> {
+    if !(DAY_MS..=MAX_CLOCK_MS).contains(&now_ms) {
+        return None;
+    }
+    let latest = now_ms - now_ms % HOUR_MS - HOUR_MS;
+    let lowest = latest - (CATCH_UP_HOURS - 1) * HOUR_MS;
+    let next = marker.unwrap_or(lowest).clamp(lowest, latest + HOUR_MS);
+    let hour = if last_newest != Some(latest) || next >= latest {
+        latest
+    } else {
+        next
+    };
+    Some(HourChoice { latest, next, hour })
 }
 
 pub struct CloudflareCollector<C: Cloudflare> {
@@ -142,6 +181,8 @@ pub struct CloudflareCollector<C: Cloudflare> {
     catching_up: bool,
     /// Datasets that last came back at their limit.
     at_limit: BTreeSet<&'static str>,
+    /// The request collector, when the config lists zones.
+    zones: Option<ZonesPass>,
 }
 
 // Not derived: the account id is in there.
@@ -163,7 +204,21 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
             announced: false,
             catching_up: false,
             at_limit: BTreeSet::new(),
+            zones: None,
         }
+    }
+
+    /// Adds the request collector for `zones` (P4-03). An empty list adds
+    /// nothing, so the collector behaves as it did without.
+    #[must_use]
+    pub fn with_zones(mut self, zones: Vec<String>) -> Self {
+        self.zones = (!zones.is_empty()).then(|| ZonesPass::new(self.db.clone(), zones));
+        self
+    }
+
+    /// How many zones the request collector reads: 0 when it does not run.
+    pub fn zone_count(&self) -> usize {
+        self.zones.as_ref().map_or(0, ZonesPass::zone_count)
     }
 
     fn fail(&mut self, why: &str, kind: &'static str, now_ms: u64) {
@@ -209,23 +264,23 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
         }
     }
 
-    /// One pass: one request for one hour. See the module doc.
+    /// One pass: the R2 request for one hour, then the zone request when
+    /// zones are set. See the module doc.
     pub async fn pass(&mut self, now_ms: u64) {
-        // `latest` is the newest whole hour; the clock must allow it and the
-        // 23 hours before it.
-        if !(DAY_MS..=MAX_CLOCK_MS).contains(&now_ms) {
+        self.r2_pass(now_ms).await;
+        if let Some(zones) = self.zones.as_mut() {
+            zones.pass(&self.client, now_ms).await;
+        }
+    }
+
+    async fn r2_pass(&mut self, now_ms: u64) {
+        let Some(HourChoice { latest, next, hour }) = choose_hour(
+            now_ms,
+            read_marker(&self.db, NEXT_HOUR_KEY),
+            self.last_newest,
+        ) else {
             self.fail(CLOCK_TEXT, "clock", now_ms);
             return;
-        }
-        let latest = now_ms - now_ms % HOUR_MS - HOUR_MS;
-        let lowest = latest - (CATCH_UP_HOURS - 1) * HOUR_MS;
-        let next = read_marker(&self.db)
-            .unwrap_or(lowest)
-            .clamp(lowest, latest + HOUR_MS);
-        let hour = if self.last_newest != Some(latest) || next >= latest {
-            latest
-        } else {
-            next
         };
         if next < latest && !self.catching_up {
             tracing::info!(
@@ -246,6 +301,8 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
             }
         };
         let Some(period) = Period::new(hour, hour + HOUR_MS) else {
+            tracing::error!("the hour read is not a period; nothing is stored");
+            self.fail(CLOCK_TEXT, "clock", now_ms);
             return;
         };
         let parsed = r2_records(&answer, period)
@@ -277,7 +334,7 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
         if dropped > 0 {
             tracing::warn!(
                 dropped,
-                "some action types were left out of rollup rows (the most requested are kept)"
+                "action types left out of rollup rows (hour and day rows together; the most requested are kept)"
             );
         }
         if hour == latest {
@@ -294,6 +351,7 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
         let body = snapshot_body(Provider::R2, newest, &rows);
         if let Err(e) = self.db.put_snapshot(SOURCE, KEY, &body, ms(now_ms)) {
             tracing::error!(error = %e, "cannot store the Cloudflare snapshot");
+            self.fail("cannot store the snapshot", "storage", now_ms);
             return;
         }
         if self.catching_up && new_marker >= latest {
@@ -309,7 +367,7 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
 }
 
 /// The recorded error of a clock outside the range the collector reads.
-const CLOCK_TEXT: &str = "the clock is outside the range the collector reads";
+pub(crate) const CLOCK_TEXT: &str = "the clock is outside the range the collector reads";
 
 /// Runs the collector until `stop` turns true or its sender is dropped: one
 /// pass at once, then one each `intervals.pass` after the last ended.

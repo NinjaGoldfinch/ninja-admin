@@ -114,7 +114,7 @@ pub const MAX_OPERATION_TYPES: usize = 128;
 pub const NEXT_HOUR_KEY: &str = "cloudflare.r2.next_hour_ms";
 
 /// A value as SQLite's integer: above `i64::MAX` it is `i64::MAX`.
-fn sat(v: u64) -> i64 {
+pub(crate) fn sat(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
@@ -172,7 +172,8 @@ fn trim_operations(mut operations: BTreeMap<String, u64>) -> (BTreeMap<String, u
 ///
 /// Values above `i64::MAX` are stored as `i64::MAX` and sums saturate. A row
 /// keeps at most [`MAX_OPERATION_TYPES`] action types. The result is how many
-/// action types were left out of rows in all. `hour_start_ms` must be on a
+/// action types were left out of rows in all: hour rows and day rows are added
+/// together, so it is a sum over rows, not a count of types. `hour_start_ms` must be on a
 /// whole UTC hour. Nothing is logged here.
 pub fn write_hour(
     db: &Db,

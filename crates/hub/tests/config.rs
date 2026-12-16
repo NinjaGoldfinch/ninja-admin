@@ -240,3 +240,80 @@ fn bad_rp_ids_origins_and_hosts_are_refused() {
         );
     }
 }
+
+fn zone(n: usize) -> String {
+    format!("{n:02x}cd").repeat(8)
+}
+
+fn with_zones(zones: &[String]) -> Result<Config, String> {
+    let list: Vec<String> = zones.iter().map(|z| format!("\"{z}\"")).collect();
+    parse(&format!(
+        "{GOOD}[cloudflare]\naccount_id = \"{}\"\nzones = [{}]\n",
+        account(),
+        list.join(", ")
+    ))
+}
+
+#[test]
+fn zones_are_optional_and_parse() {
+    let c = with_cloudflare(&account()).unwrap();
+    assert!(c.cloudflare.unwrap().zones.is_empty());
+    assert!(
+        with_zones(&[])
+            .unwrap()
+            .cloudflare
+            .unwrap()
+            .zones
+            .is_empty()
+    );
+    let zones: Vec<String> = (0..10).map(zone).collect();
+    let c = with_zones(&zones).unwrap();
+    assert_eq!(c.cloudflare.unwrap().zones, zones);
+}
+
+#[test]
+fn a_bad_zones_list_is_refused_with_fixed_text_that_does_not_echo_a_value() {
+    let eleven: Vec<String> = (0..11).map(zone).collect();
+    assert_eq!(
+        with_zones(&eleven).unwrap_err(),
+        "cloudflare.zones has more than 10 entries"
+    );
+    let good = zone(1);
+    let not_hex = [
+        good.to_uppercase(),
+        format!("{}g", &good[..31]),
+        good[..31].to_string(),
+        format!("{good}a"),
+        String::new(),
+    ];
+    for bad in not_hex {
+        let err = with_zones(&[zone(2), bad.clone()]).unwrap_err();
+        assert_eq!(
+            err,
+            "cloudflare.zones has an entry that is not 32 lower-case hex characters"
+        );
+    }
+    let err = with_zones(&[zone(3), zone(4), zone(3)]).unwrap_err();
+    assert_eq!(err, "cloudflare.zones has a duplicate entry");
+    // A value of the wrong type is refused without the value, too.
+    let err = parse(&format!(
+        "{GOOD}[cloudflare]\naccount_id = \"{}\"\nzones = [\"{SECRET}\", 5]\n",
+        account()
+    ))
+    .unwrap_err();
+    assert!(!err.contains(SECRET), "{err}");
+}
+
+#[test]
+fn debug_of_the_config_prints_neither_the_account_id_nor_a_zone_id() {
+    let c = with_zones(&[zone(5), zone(6)]).unwrap();
+    for text in [format!("{c:?}"), format!("{:?}", c.cloudflare)] {
+        assert!(!text.contains(&account()), "{text}");
+        assert!(
+            !text.contains(&zone(5)) && !text.contains(&zone(6)),
+            "{text}"
+        );
+        assert!(text.contains("account_id: <set>"), "{text}");
+        assert!(text.contains("zones: [\"<set>\", \"<set>\"]"), "{text}");
+    }
+}

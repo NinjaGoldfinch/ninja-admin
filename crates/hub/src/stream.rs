@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::collectors::{cloudflare, contract, github, hosts};
+use crate::collectors::{cloudflare, cloudflare_zones, contract, github, hosts};
 use crate::db::{Db, Snapshot};
 
 /// A comment line goes out at least this often.
@@ -130,7 +130,11 @@ pub fn topic(source: &str, key: &str) -> Option<&'static str> {
         return key.starts_with("host/").then_some("hosts");
     }
     if source == cloudflare::SOURCE {
-        return (key == cloudflare::KEY).then_some("storage");
+        return match key {
+            k if k == cloudflare::KEY => Some("storage"),
+            k if k == cloudflare_zones::KEY => Some("traffic"),
+            _ => None,
+        };
     }
     if source != github::SOURCE {
         return None;

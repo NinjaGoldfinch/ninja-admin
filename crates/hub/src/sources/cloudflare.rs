@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::{SourceError, from_body};
 use crate::storage::{Egress, Period, Provider, StorageRecord};
+use crate::traffic::{StatusClasses, TrafficRecord};
 
 /// The `extensions.code` of an answer to an account-based request whose budget
 /// is spent.
@@ -317,6 +318,104 @@ pub fn r2_records(
             period,
         })
         .collect())
+}
+
+// ---- the zone dataset (P4-03) ----
+
+/// A zone's hourly request groups: `sum { requests bytes responseStatusMap {
+/// edgeResponseStatus requests } }`, under `viewer.zones[*]`, with the zone's
+/// `zoneTag` selected so a row can be matched to its zone.
+pub const ZONE_REQUESTS: &str = "httpRequests1hGroups";
+
+/// A zone id as the hub holds it: 32 lower-case hex characters.
+fn zone_id(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A required whole number, for the dataset of [`zone_records`].
+fn whole(value: &Value, label: &str) -> Result<u64, SourceError> {
+    match value {
+        Value::Null => Err(bad(ZONE_REQUESTS, label, "is missing")),
+        v => v
+            .as_u64()
+            .ok_or_else(|| bad(ZONE_REQUESTS, label, "is not a whole number")),
+    }
+}
+
+/// The zones in `answer` as one record each, sorted by zone, and how many of
+/// the `asked` zones the answer did not hold.
+///
+/// - A zone's `httpRequests1hGroups` rows are added up: `sum.requests`,
+///   `sum.bytes`, and each `sum.responseStatusMap` entry's `requests` under the
+///   class of its `edgeResponseStatus` (see
+///   [`StatusClasses::add`](crate::traffic::StatusClasses::add)). A null or
+///   missing `responseStatusMap` is empty.
+/// - A zone in the answer with no rows is a record of zeros: no traffic.
+/// - A zone that was asked but is not in the answer has no record. It is
+///   counted, and nothing is stored for it.
+///
+/// `zoneTag` must be a string of 32 lower-case hex characters, one of `asked`,
+/// and seen once; else `Malformed`. A `Malformed` text names the dataset and
+/// the field and never holds a value or a zone id from the answer.
+pub fn zone_records(
+    answer: &GraphqlAnswer,
+    asked: &[String],
+    period: Period,
+) -> Result<(Vec<TrafficRecord>, usize), SourceError> {
+    let mut found: BTreeMap<String, TrafficRecord> = BTreeMap::new();
+    let zones = answer.data["viewer"]["zones"].as_array();
+    for entry in zones.into_iter().flatten() {
+        let tag = entry["zoneTag"]
+            .as_str()
+            .filter(|t| zone_id(t))
+            .ok_or_else(|| bad(ZONE_REQUESTS, "zoneTag", "is missing or not a zone id"))?;
+        if !asked.iter().any(|a| a == tag) {
+            return Err(bad(
+                ZONE_REQUESTS,
+                "zoneTag",
+                "is not a zone that was asked",
+            ));
+        }
+        if found.contains_key(tag) {
+            return Err(bad(ZONE_REQUESTS, "zoneTag", "is repeated"));
+        }
+        let mut record = TrafficRecord {
+            zone: tag.to_string(),
+            requests: 0,
+            bytes: 0,
+            statuses: StatusClasses::default(),
+            period,
+        };
+        for row in entry[ZONE_REQUESTS].as_array().into_iter().flatten() {
+            let requests = required_number(ZONE_REQUESTS, row, "sum", "requests", "sum.requests")?;
+            let bytes = required_number(ZONE_REQUESTS, row, "sum", "bytes", "sum.bytes")?;
+            record.requests = record.requests.saturating_add(requests);
+            record.bytes = record.bytes.saturating_add(bytes);
+            let map = &row["sum"]["responseStatusMap"];
+            match map {
+                Value::Null => {}
+                Value::Array(items) => {
+                    for item in items {
+                        let status = whole(
+                            &item["edgeResponseStatus"],
+                            "sum.responseStatusMap.edgeResponseStatus",
+                        )?;
+                        let n = whole(&item["requests"], "sum.responseStatusMap.requests")?;
+                        record.statuses.add(status, n);
+                    }
+                }
+                _ => {
+                    return Err(bad(ZONE_REQUESTS, "sum.responseStatusMap", "is not a list"));
+                }
+            }
+        }
+        found.insert(tag.to_string(), record);
+    }
+    let missing = asked.iter().filter(|a| !found.contains_key(*a)).count();
+    Ok((found.into_values().collect(), missing))
 }
 
 // ---- the cost of a query ----
@@ -890,7 +989,11 @@ mod tests {
 
     #[test]
     fn every_prefix_of_the_fixture_query_is_refused_without_a_panic() {
-        for name in ["analytics_request.json", "r2_request.json"] {
+        for name in [
+            "analytics_request.json",
+            "r2_request.json",
+            "zones_request.json",
+        ] {
             let full = fixture(name);
             let query = full.query.clone();
             assert!(query_cost(&full).is_ok());

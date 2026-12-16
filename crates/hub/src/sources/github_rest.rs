@@ -20,10 +20,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SourceError;
 use super::github::{
-    CheckRun, CiState, Comparison, Deployment, DeploymentStatus, GitHub, Job, PullRequest,
-    RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, parse_check_runs,
-    parse_compare, parse_deployment_statuses, parse_deployments, parse_job, parse_pulls,
-    parse_ref_statuses, parse_release, parse_repositories, parse_tags, rate_limit,
+    CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
+    RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, is_repo_path,
+    parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments,
+    parse_file_contents, parse_job, parse_pulls, parse_ref_statuses, parse_release,
+    parse_repositories, parse_tags, rate_limit,
 };
 
 /// The most pages one list may take. Reaching it is an error, not a short list.
@@ -336,6 +337,18 @@ impl<T: Transport + Sync> ReleaseReads for RestGitHub<T> {
         }
         let path = format!("/repos/{repo}/commits/{commit}/check-runs?per_page=100");
         self.pages(path, "check runs", parse_check_runs).await
+    }
+
+    async fn file_at(&self, repo: &str, path: &str, commit: &str) -> Result<FileAt, SourceError> {
+        check_repo(repo)?;
+        if !is_repo_path(path) || !is_full_commit_id(commit) {
+            return Err(bad_name());
+        }
+        let url = format!("/repos/{repo}/contents/{path}?ref={commit}");
+        match self.fetch(&url, "file", true).await? {
+            Some(answer) => parse_file_contents(&answer.body),
+            None => Ok(FileAt::Missing),
+        }
     }
 }
 

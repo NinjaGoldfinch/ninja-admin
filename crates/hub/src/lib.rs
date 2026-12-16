@@ -21,6 +21,7 @@ pub mod storage;
 pub mod stream;
 pub mod traffic;
 pub mod trends;
+pub mod version_file;
 pub mod web;
 
 use std::sync::Arc;

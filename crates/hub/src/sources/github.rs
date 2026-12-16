@@ -83,6 +83,114 @@ pub trait ReleaseReads {
         repo: &str,
         commit: &str,
     ) -> impl Future<Output = Result<Vec<CheckRun>, SourceError>> + Send;
+    /// One file at one commit
+    /// (`GET /repos/{o}/{r}/contents/{path}?ref={commit}`). `commit` is a full
+    /// commit id only and `ref` is always sent. `path` must pass
+    /// [`is_repo_path`].
+    ///
+    /// GitHub answers 404 for a missing file, for a commit it does not know
+    /// and for a repository the App cannot see, so all three are
+    /// [`FileAt::Missing`]; P3-03 reads the compare for the same commit first.
+    /// Any other status keeps the usual mapping (a 403 is an error, never
+    /// `Missing`). No collector and no route calls this until P3-03.
+    fn file_at(
+        &self,
+        repo: &str,
+        path: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<FileAt, SourceError>> + Send;
+}
+
+/// The most bytes of a file the hub reads: 64 KiB, decoded.
+pub const FILE_MAX: usize = 64 * 1024;
+
+/// Whether `text` is a relative path in a repository that is safe to put in a
+/// URL: 1 to 200 bytes, parts joined by `/`, each part made only of ASCII
+/// letters, digits, `.`, `_` and `-`, no empty part, no part equal to `.` or
+/// `..`, and no `..` anywhere.
+pub fn is_repo_path(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 200
+        && !text.contains("..")
+        && text.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
+
+/// What reading one file at one commit gave.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FileAt {
+    /// The decoded bytes, at most [`FILE_MAX`].
+    Found(Vec<u8>),
+    /// No such file (a 404, a directory, or something that is not a file).
+    Missing,
+    /// The file is over [`FILE_MAX`], or GitHub did not send its content.
+    TooLarge,
+}
+
+// Not derived: it prints the case and the length only, never the bytes.
+impl std::fmt::Debug for FileAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Found(bytes) => write!(f, "Found({} bytes)", bytes.len()),
+            Self::Missing => f.write_str("Missing"),
+            Self::TooLarge => f.write_str("TooLarge"),
+        }
+    }
+}
+
+/// Parses `GET /repos/{o}/{r}/contents/{path}?ref={commit}`.
+///
+/// The body is read as a JSON value and decided by its kind: an array is a
+/// directory (`Missing`), an object whose `type` is not `file` is `Missing`.
+/// A `size` over [`FILE_MAX`] or an `encoding` of `none` is `TooLarge`, before
+/// the content is looked at. Line feeds and carriage returns are removed from
+/// `content` and nothing else, then it is decoded as base64 and its length must
+/// equal `size`. Every error is fixed text and holds nothing from the body.
+pub fn parse_file_contents(body: &[u8]) -> Result<FileAt, SourceError> {
+    let bad = || SourceError::Malformed("file contents".into());
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad())?;
+    let object = match value {
+        serde_json::Value::Array(_) => return Ok(FileAt::Missing),
+        serde_json::Value::Object(object) => object,
+        _ => return Err(bad()),
+    };
+    let kind = object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(bad)?;
+    if kind != "file" {
+        return Ok(FileAt::Missing);
+    }
+    let size = object
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(bad)?;
+    if size > FILE_MAX as u64 {
+        return Ok(FileAt::TooLarge);
+    }
+    match object.get("encoding").and_then(serde_json::Value::as_str) {
+        Some("base64") => {}
+        Some("none") => return Ok(FileAt::TooLarge),
+        _ => return Err(bad()),
+    }
+    let content = object
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(bad)?;
+    let joined: String = content
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r'))
+        .collect();
+    let bytes = crate::base64::decode_std(&joined).map_err(|_| bad())?;
+    if bytes.len() as u64 != size {
+        return Err(bad());
+    }
+    Ok(FileAt::Found(bytes))
 }
 
 /// Whether `text` is a full commit id: exactly 40 or 64 characters of `0-9a-f`.

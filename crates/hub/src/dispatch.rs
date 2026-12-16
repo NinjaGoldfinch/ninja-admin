@@ -16,6 +16,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -585,6 +586,16 @@ struct Job {
     version: String,
     break_glass: Option<String>,
     summary: Summary,
+    who: Option<i64>,
+    /// The `now` the slot was taken with; the give-back must use the same value.
+    now_ms: u64,
+}
+
+/// What the spawned task gives back.
+enum Done {
+    Answer(Answer),
+    /// The table already had the request id: the handler builds the answer.
+    Repeat(Box<StoredDispatch>),
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -863,8 +874,9 @@ impl Dispatch {
             }
             break_glass = Some(reason.as_str().to_string());
         }
-        // Reserve the slot before the insert; give it back when no token
-        // request follows.
+        // Reserve the slot before the insert. The task gives it back when the
+        // table refuses the row or the insert fails, so no token request
+        // follows.
         if !self.take_attempt(now) {
             return Answer::refused(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -875,35 +887,8 @@ impl Dispatch {
             .into_response();
         }
 
-        let who = session.as_ref().map(Session::passkey_id);
-        let (rid, svc, env, ver) = (
-            b.request_id.clone(),
-            b.service.clone(),
-            allowed.environment.clone(),
-            allowed.version.clone(),
-        );
-        let inserted = self
-            .on_db(move |d| d.dispatch_insert(&rid, &svc, &env, &ver, who, now))
-            .await;
-        match inserted {
-            Ok(Inserted::New) => {}
-            Ok(Inserted::Repeat(rec)) => {
-                self.release_attempt(now);
-                return self.repeat(&rec, service, &b).into_response();
-            }
-            Ok(Inserted::Live) => {
-                self.release_attempt(now);
-                return Answer::check_failed(StatusCode::CONFLICT, "under_way", summary)
-                    .into_response();
-            }
-            Err(()) => {
-                self.release_attempt(now);
-                return Self::unavailable(summary).into_response();
-            }
-        }
-
         let job = Job {
-            request_id: b.request_id,
+            request_id: b.request_id.clone(),
             repo: service.repo.clone(),
             workflow: deploy.map(|d| d.workflow.clone()).unwrap_or_default(),
             git_ref: branch,
@@ -912,20 +897,85 @@ impl Dispatch {
             version: allowed.version,
             break_glass,
             summary: summary.clone(),
+            who: session.as_ref().map(Session::passkey_id),
+            now_ms: now,
         };
-        // The work outlives the request: a dropped request cannot stop it
-        // between GitHub's answer and the row.
+        // The insert and everything after it run in a task that outlives the
+        // request: a dropped request cannot leave a row in `dispatching` or
+        // lose the slot's give-back.
+        let inserted = Arc::new(AtomicBool::new(false));
         let me = self.clone();
-        let handle = tokio::spawn(async move { me.run_dispatch(backend, job).await });
+        let flag = inserted.clone();
+        let handle = tokio::spawn(async move { me.insert_and_dispatch(backend, job, &flag).await });
         match handle.await {
-            Ok(answer) => answer.into_response(),
-            Err(_) => Answer::refused(
-                StatusCode::BAD_GATEWAY,
-                unknown_body(false),
-                Reason::Unavailable,
-                summary.flag("maybe_started", true),
-            )
-            .into_response(),
+            Ok(Done::Answer(answer)) => answer.into_response(),
+            Ok(Done::Repeat(rec)) => self.repeat(&rec, service, &b).into_response(),
+            Err(_) => {
+                if inserted.load(Ordering::SeqCst) {
+                    // The task died after it inserted the row: store the end
+                    // state. A token may have been asked for, so the slot stays.
+                    let (rid, now2) = (b.request_id.clone(), self.clock.now_ms());
+                    let body = unknown_body(false).to_string();
+                    let _ = self
+                        .on_db(move |d| {
+                            d.dispatch_answered(&rid, RunState::Lost, None, 502, &body, now2)
+                        })
+                        .await;
+                    self.notify.notify_one();
+                } else {
+                    // No row of ours and no token request.
+                    self.release_attempt(now);
+                }
+                Answer::refused(
+                    StatusCode::BAD_GATEWAY,
+                    unknown_body(false),
+                    Reason::Unavailable,
+                    summary.flag("maybe_started", true),
+                )
+                .into_response()
+            }
+        }
+    }
+
+    /// The insert, the slot's give-back when the table refuses the row, and on
+    /// a new row the dispatch.
+    async fn insert_and_dispatch(
+        &self,
+        backend: Arc<dyn Backend>,
+        job: Job,
+        inserted: &AtomicBool,
+    ) -> Done {
+        let (rid, svc, env, ver) = (
+            job.request_id.clone(),
+            job.service.clone(),
+            job.env.clone(),
+            job.version.clone(),
+        );
+        let (who, now) = (job.who, job.now_ms);
+        match self
+            .on_db(move |d| d.dispatch_insert(&rid, &svc, &env, &ver, who, now))
+            .await
+        {
+            Ok(Inserted::New) => {
+                inserted.store(true, Ordering::SeqCst);
+                Done::Answer(self.run_dispatch(backend, job).await)
+            }
+            Ok(Inserted::Repeat(rec)) => {
+                self.release_attempt(now);
+                Done::Repeat(Box::new(rec))
+            }
+            Ok(Inserted::Live) => {
+                self.release_attempt(now);
+                Done::Answer(Answer::check_failed(
+                    StatusCode::CONFLICT,
+                    "under_way",
+                    job.summary,
+                ))
+            }
+            Err(()) => {
+                self.release_attempt(now);
+                Done::Answer(Self::unavailable(job.summary))
+            }
         }
     }
 

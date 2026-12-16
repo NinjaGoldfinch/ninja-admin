@@ -635,8 +635,9 @@ step-up is the approval.
 GitHub write: the body (4 KiB, no unknown field), the `request_id`, the GitHub
 App, the service by exact name, a repeat of the `request_id`, the stale rule,
 the live commit statuses, `deploy_checks::check`, the attempt limit, the table
-insert, and then the token and the dispatch. From the insert to the row's final
-state the work runs in its own task, so a client that goes away cannot drop it.
+insert, and then the token and the dispatch. The attempt is counted at the check
+and given back when the table refuses the row; from the insert on the work runs
+in its own task, so a client that goes away cannot drop it.
 
 - **Dispatch.** `POST /repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches`
   on the repository's default branch (from the stored `repos` snapshot, checked

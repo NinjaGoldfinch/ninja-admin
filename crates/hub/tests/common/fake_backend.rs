@@ -27,6 +27,8 @@ pub struct FakeBackend {
     pub dispatch_answer: Mutex<Result<DispatchedRun, DispatchError>>,
     /// When set, a dispatch signals `entered` and waits for `release`.
     pub hold: Mutex<bool>,
+    /// When set, a dispatch panics inside its future (all locks released).
+    pub panic: Mutex<bool>,
     pub entered: Notify,
     pub release: Notify,
     pub statuses: Mutex<Result<RefStatuses, SourceError>>,
@@ -68,6 +70,7 @@ impl FakeBackend {
             seen: Mutex::new(Vec::new()),
             dispatch_answer: Mutex::new(Ok(DispatchedRun { run_id: 7000 })),
             hold: Mutex::new(false),
+            panic: Mutex::new(false),
             entered: Notify::new(),
             release: Notify::new(),
             statuses: Mutex::new(Ok(statuses_of(Some(StatusState::Success)))),
@@ -141,7 +144,9 @@ impl Backend for FakeBackend {
         });
         let hold = *self.hold.lock().unwrap();
         let a = *self.dispatch_answer.lock().unwrap();
+        let boom = *self.panic.lock().unwrap();
         Box::pin(async move {
+            assert!(!boom, "the fake dispatch panics on request");
             if hold {
                 self.entered.notify_one();
                 self.release.notified().await;

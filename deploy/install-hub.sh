@@ -269,7 +269,8 @@ prompt_secret() {
 
 # Reads one line into $secret with the input visible, for a value that is not
 # secret, such as a file path. Under a real run it uses the terminal and does not
-# touch its echo setting. Under a test root it reads standard input.
+# touch its echo setting. Under a test root it reads standard input. It trims
+# whitespace (and a carriage return) from both ends.
 prompt_line() {
     if real; then
         printf '%s' "$1" > /dev/tty
@@ -279,6 +280,7 @@ prompt_line() {
         IFS= read -r secret || secret=
         printf '\n' >&2
     fi
+    secret=$(printf '%s' "$secret" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 }
 
 # Sets or adds NAME=value in the env file. The value goes to awk through the

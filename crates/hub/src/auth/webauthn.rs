@@ -401,8 +401,7 @@ mod tests {
         let nested = r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://x.test","extra":{"a":1,"a":2}}"#;
         let in_array = r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://x.test","extra":[{"a":1,"a":1}]}"#;
         // The escaped spelling of the same key is the same key.
-        let escaped =
-            r#"{"type":"webauthn.get","type":"x","challenge":"AAAA","origin":"https://x.test"}"#;
+        let escaped = r#"{"type":"webauthn.get","ty\u0070e":"x","challenge":"AAAA","origin":"https://x.test"}"#;
         for text in [top, nested, in_array, escaped] {
             assert_eq!(
                 parse_client_data(text.as_bytes()),

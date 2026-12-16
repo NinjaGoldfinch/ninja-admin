@@ -298,7 +298,19 @@ impl Writes {
         self.writes.is_empty()
     }
 
+    /// Adds the routes of `other`. Panics, at start-up, when a path is declared
+    /// twice (as a read or a write, in either table), so two routers cannot
+    /// silently replace one another.
     pub fn merge(&mut self, other: Writes) {
+        for path in other.writes.keys() {
+            assert!(
+                !self.knows(path) && !other.reads.contains(path),
+                "route {path} is declared by two routers"
+            );
+        }
+        for path in &other.reads {
+            assert!(!self.knows(path), "route {path} is declared by two routers");
+        }
         self.writes.extend(other.writes);
         self.reads.extend(other.reads);
     }
@@ -731,6 +743,46 @@ async fn page(State(audit): State<Arc<Audit>>, req: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::routing::{get, post};
+
+    fn writes_of(write: Option<&'static str>, read: Option<&'static str>) -> Writes {
+        let mut r = Routes::<()>::new();
+        if let Some(p) = write {
+            r = r.write(p, "x", StepUp::No, post(|| async {}));
+        }
+        if let Some(p) = read {
+            r = r.read(p, get(|| async {}));
+        }
+        r.into_parts().1
+    }
+
+    #[test]
+    fn disjoint_routers_merge() {
+        let mut a = writes_of(Some("/api/x"), None);
+        a.merge(writes_of(None, Some("/api/y")));
+        assert!(a.knows("/api/x") && a.knows("/api/y"));
+    }
+
+    #[test]
+    #[should_panic(expected = "declared by two routers")]
+    fn two_routers_with_one_write_path_panic() {
+        let mut a = writes_of(Some("/api/x"), None);
+        a.merge(writes_of(Some("/api/x"), None));
+    }
+
+    #[test]
+    #[should_panic(expected = "declared by two routers")]
+    fn two_routers_with_one_read_path_panic() {
+        let mut a = writes_of(None, Some("/api/y"));
+        a.merge(writes_of(None, Some("/api/y")));
+    }
+
+    #[test]
+    #[should_panic(expected = "declared by two routers")]
+    fn a_read_and_a_write_on_one_path_panic() {
+        let mut a = writes_of(None, Some("/api/x"));
+        a.merge(writes_of(Some("/api/x"), None));
+    }
 
     #[test]
     fn a_summary_is_a_json_object_of_fixed_values() {

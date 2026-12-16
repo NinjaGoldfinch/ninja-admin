@@ -123,6 +123,6 @@ fi
 restore=no
 
 echo "version $old -> $new"
-echo "Next: commit Cargo.toml and Cargo.lock, then"
+echo "Next: commit Cargo.toml and Cargo.lock and push the commit to main first, then"
 echo "  git tag -s v$new -m v$new"
-echo "push the commit and the tag, and run deploy.yml (docs/DEPLOY.md section 8)."
+echo "push the signed tag, and run deploy.yml (docs/DEPLOY.md section 8)."

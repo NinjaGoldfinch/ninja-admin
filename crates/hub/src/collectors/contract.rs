@@ -22,8 +22,8 @@
 //! - Services do not wait for each other: [`run_loop`] runs one task for each.
 //!
 //! The service intervals were agreed by the owner on 2026-12-14 (see
-//! "Collection intervals (proposed)" in `docs/ARCHITECTURE.md`). The clock and the intervals are inputs, so tests
-//! need no real waiting. A log line names a service by its configured name
+//! "Collection intervals" in `docs/ARCHITECTURE.md`). The clock and the
+//! intervals are inputs, so tests need no real waiting. A log line names a service by its configured name
 //! only, and no error text holds a URL or a token.
 
 use std::sync::Arc;

@@ -27,7 +27,7 @@
 //!   change from pass to pass, so it sends no event.
 //!
 //! The 30 second interval, and so the stream's stale rule of 90 seconds, were
-//! agreed by the owner on 2026-12-14 (see "Collection intervals (proposed)" in
+//! agreed by the owner on 2026-12-14 (see "Collection intervals" in
 //! `docs/ARCHITECTURE.md`). The clock and the intervals are inputs, so tests
 //! need no real waiting.
 

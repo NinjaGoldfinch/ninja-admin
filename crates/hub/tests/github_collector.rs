@@ -878,7 +878,8 @@ fn long_dir(name: &str, pages: &[(&str, Vec<Entry>)]) -> std::path::PathBuf {
 }
 
 /// Staging: the live version, a repeat of it, a failed entry whose deploy
-/// step failed, a bad tag, a version twice, then more versions than five.
+/// step failed, a version that is not a release tag, a version twice, then
+/// more versions than five.
 /// Prod: a short page that ends before five versions are known.
 fn long_pages() -> Vec<(&'static str, Vec<Entry>)> {
     vec![
@@ -893,7 +894,7 @@ fn long_pages() -> Vec<(&'static str, Vec<Entry>)> {
                     state: "failure",
                     step_ok: false,
                 },
-                entry(103, "main", "inactive"),
+                entry(103, "vnext", "inactive"),
                 entry(104, "v2.11.0", "inactive"),
                 entry(105, "v2.11.0", "inactive"),
                 entry(106, "v2.10.0", "inactive"),
@@ -945,6 +946,8 @@ async fn older_entries_are_read_down_to_five_distinct_live_versions_and_no_furth
         ids_of(&history),
         [100, 101, 102, 103, 104, 105, 106, 107, 108]
     );
+    // The entry for "vnext" is read, but its version is not a release tag.
+    assert_eq!(history[3]["job"]["version"], "vnext");
     // v2.13.0, v2.11.0, v2.10.0, v2.9.0 and v2.8.0 are the five. The status of
     // the entry after the fifth is never asked.
     let log = gh.log();

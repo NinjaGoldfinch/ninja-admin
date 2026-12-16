@@ -458,6 +458,7 @@ fn the_pem_path_prompt_is_visible_and_leaves_the_terminal_mode_alone() {
     let line = &t[start..end];
     assert!(!line.contains("stty"), "{line}");
     assert!(!line.contains("echo_off"), "{line}");
+    assert!(line.contains(TRIM), "{line}");
     let start = t
         .find("github_app_prompts() {")
         .expect("github_app_prompts");
@@ -1725,5 +1726,31 @@ mod scripts {
         for v in [CLIENT, INSTALLATION, b64.as_str()] {
             assert!(!all.contains(v), "a value was printed: {v}");
         }
+    }
+
+    #[test]
+    fn github_app_trims_a_pasted_pem_path() {
+        const CLIENT: &str = "Iv1.testclientid";
+        const INSTALLATION: &str = "987654321012";
+        let sb = Sandbox::install_fakes("deploy_github_trim_pem");
+        let o = sb.install(&["--deploy-key", KEY]);
+        assert!(o.status.success(), "{}", text(&o));
+        let pem = sb.dir.join("fake-app-key.pem");
+        fs::write(&pem, "FAKE PRIVATE KEY for tests\nnot a real key\n").unwrap();
+        let input = format!("{CLIENT}\n{INSTALLATION}\n  {} \t\r\n", pem.display());
+        let o = sb.install_with(&["--github-app"], &input);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!err.contains("that is not a readable file"), "{err}");
+        let env = fs::read_to_string(sb.etc().join("env")).unwrap();
+        let b64 = Command::new("sh")
+            .arg("-c")
+            .arg("base64 -w0 < \"$1\"")
+            .arg("sh")
+            .arg(&pem)
+            .run();
+        let b64 = String::from_utf8_lossy(&b64.stdout).to_string();
+        assert!(!b64.is_empty());
+        assert!(env.contains(&format!("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64={b64}\n")));
     }
 }

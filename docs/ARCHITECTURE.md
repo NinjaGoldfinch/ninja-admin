@@ -187,13 +187,14 @@ it and a gate step fails when they are out of date.
     answered yet does have one, with the state `unknown`), and no error text is
     ever sent.
   - **Topics so far.** For `github`, the keys `repos`, `ci/`, `pulls/` and
-    `release/` are `repos`, and `deployments/` and `statuses/` are `deploys` (`history/` has no topic).
-    For `contract`, the keys that begin with `service/` are `services`. Any
-    other `contract` key has no topic. For `ingest`, the keys that begin with
-    `host/` are `hosts`, and any other `ingest` key has no topic. For `board`,
-    the keys that begin with `deploys/` are `deploys`, and any other `board` key
-    has no topic. For `runs` (P2-03), the keys that begin with `run/` are
-    `deploys`; the key is `run/{service}/{env}`.
+    `release/` are `repos`, and `deployments/` and `statuses/` are `deploys`
+    (`history/` has no topic). For `contract`, the keys that begin with
+    `service/` are `services`. Any other `contract` key has no topic. For
+    `ingest`, the keys that begin with `host/` are `hosts`, and any other
+    `ingest` key has no topic. For `board`, the keys that begin with `deploys/`
+    are `deploys`, and any other `board` key has no topic. For `runs` (P2-03),
+    the keys that begin with `run/` are `deploys`; the key is
+    `run/{service}/{env}`.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -290,7 +291,11 @@ it and a gate step fails when they are out of date.
     in the same transaction that inserts a row or sets its outcome. A row is
     therefore pushed out only by 2,000 newer rows of the same action, outcome and
     signed-in state, so a flood of requests with no session cannot remove
-    signed-in history, and the table stays small.
+    signed-in history, and the table stays small. The owner agreed the 2,000 for
+    each kind (card, 2026-12-15). A known limit: a reservation still in flight
+    could be pruned by 2,000 newer reservations of the same kind, and its finish
+    then fails closed with an empty `503`; with one owner this cannot happen in
+    practice.
   - **Fail closed.** The guard reserves the row (as `unfinished`) before the
     handler runs. If it cannot, the answer is an empty `503` and the handler does
     not run. After the handler it sets the outcome; if it cannot, the answer is a
@@ -431,45 +436,53 @@ is "connecting". The header has a "Sign out" button: on success the stream is
 closed and sign-in shows; on failure it shows a fixed text and checks the
 session again. There is no "sign out everywhere" button yet. A sign-in opens a
 new stream. A first-run registration is followed at once by a sign-in, because
-registering does not sign in. The setup code goes only in POST bodies. The Deploys screen shows, under each service, one block for each of the hub's `offers`: a "Deploy to staging" or "Deploy to production" button, the version it would deploy, and the reason in fixed text when it is off (see "The deploy button (P2-04)"). The Audit screen reads `GET /api/audit` over HTTP when it opens and on Refresh (it is not on the stream), lists the rows newest first with "Load older" for the next page, shows an `unfinished` row as a warning, and shows sign-in on a `401`.
+registering does not sign in. The setup code goes only in POST bodies. The
+Deploys screen shows, under each service, one block for each of the hub's
+`offers`: a "Deploy to staging" or "Deploy to production" button, the version it
+would deploy, and the reason in fixed text when it is off (see "The deploy
+button (P2-04)"). The Audit screen reads `GET /api/audit` over HTTP when it
+opens and on Refresh (it is not on the stream), lists the rows newest first with
+"Load older" for the next page, shows an `unfinished` row as a warning, and
+shows sign-in on a `401`.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed when a finish handler reads it, whether the
 check passes or fails; a refusal by the guard before the handler leaves it),
-valid for 5 minutes, at most 16 at a time (a new one drops the oldest). `clientDataJSON` is
-at most 4 KiB, is verified as received and never re-serialised: `type` is
-`webauthn.create` or `webauthn.get`, the challenge is compared over every byte,
-`origin` equals `origin`, `crossOrigin` is absent or false, and `topOrigin` is
-refused; unknown fields are ignored, but an object with a repeated key, at any
-depth, is refused. `authenticatorData`: `rpIdHash` equals
-`SHA-256(rp_id)`; UP and UV are required; BE, BS and the reserved bits are
-ignored; a registration needs AT and a sign-in refuses it; ED is allowed, and
-then exactly one well-formed CBOR map must follow and reach the end, otherwise
-nothing may follow. The credential id is 1 to 1023 bytes. The COSE key must hold
-1 = 2, 3 = -7, -1 = 1 and 32-byte x and y. The attestation object is one CBOR
-map with exactly `fmt` (`none` or `packed`), `attStmt` (a well-formed map, never
-read) and `authData`. The signature is checked by `ring` over `authenticatorData`
-and `SHA-256(clientDataJSON)` (`ECDSA_P256_SHA256_ASN1`) against the stored
-65-byte key. Signature counter: if the stored or the new counter is not zero,
-the new one must be greater, otherwise the sign-in is refused and logged as
-possible cloning; two zeros are allowed, because synced passkeys report 0. The
-CBOR reader (`auth/cbor.rs`) reads definite lengths only, refuses tags, floats,
-a repeated map key, nesting over 8 and input over 8 KiB, and checks each length
-against the bytes left before it allocates. Hand-written parsing is acceptable
-here because only two formats and one algorithm are accepted, the attestation
-statement is never trusted (trust comes from the setup code or a session, not
-from the maker), and the vectors of the W3C specification and byte-flipping
-tests pin it.
+valid for 5 minutes, at most 16 at a time (a new one drops the oldest).
+`clientDataJSON` is at most 4 KiB, is verified as received and never
+re-serialised: `type` is `webauthn.create` or `webauthn.get`, the challenge is
+compared over every byte, `origin` equals `origin`, `crossOrigin` is absent or
+false, and `topOrigin` is refused; unknown fields are ignored, but an object
+with a repeated key, at any depth, is refused. `authenticatorData`: `rpIdHash`
+equals `SHA-256(rp_id)`; UP and UV are required; BE, BS and the reserved bits
+are ignored; a registration needs AT and a sign-in refuses it; ED is allowed,
+and then exactly one well-formed CBOR map must follow and reach the end,
+otherwise nothing may follow. The credential id is 1 to 1023 bytes. The COSE key
+must hold 1 = 2, 3 = -7, -1 = 1 and 32-byte x and y. The attestation object is
+one CBOR map with exactly `fmt` (`none` or `packed`), `attStmt` (a well-formed
+map, never read) and `authData`. The signature is checked by `ring` over
+`authenticatorData` and `SHA-256(clientDataJSON)` (`ECDSA_P256_SHA256_ASN1`)
+against the stored 65-byte key. Signature counter: if the stored or the new
+counter is not zero, the new one must be greater, otherwise the sign-in is
+refused and logged as possible cloning; two zeros are allowed, because synced
+passkeys report 0. The CBOR reader (`auth/cbor.rs`) reads definite lengths only,
+refuses tags, floats, a repeated map key, nesting over 8 and input over 8 KiB,
+and checks each length against the bytes left before it allocates. Hand-written
+parsing is acceptable here because only two formats and one algorithm are
+accepted, the attestation statement is never trusted (trust comes from the setup
+code or a session, not from the maker), and the vectors of the W3C specification
+and byte-flipping tests pin it.
 
 **Limits.** One limiter for the whole hub, on the injected clock, never keyed on
 an address or a header (behind a proxy every request has one peer): 30 `/auth`
-POSTs per 10 minutes, and after 5 failed finishes or setup codes, finishes and
-setup codes are refused for 15 minutes. A refusal is `429` with `Retry-After`.
-Any device that can reach the hub can therefore hold sign-in closed for 15
-minutes; on a tailnet of the owner's devices that is acceptable. Step-up POSTs
-count in the same budget and the lockout applies to `step-up/finish`, so any
-device that can reach the hub can hold step-up closed in the same way. The owner
-can still deploy by hand with `deploy.yml`.
+write requests (any method but GET and HEAD on a declared write path) per 10
+minutes, and after 5 failed finishes or setup codes, finishes and setup codes
+are refused for 15 minutes. A refusal is `429` with `Retry-After`. Any device
+that can reach the hub can therefore hold sign-in closed for 15 minutes; on a
+tailnet of the owner's devices that is acceptable. Step-up requests count in the
+same budget and the lockout applies to `step-up/finish`, so any device that can
+reach the hub can hold step-up closed in the same way. The owner can still
+deploy by hand with `deploy.yml`.
 
 **Step-up.** `step-up/start` needs a valid session (else `401`) and issues a
 challenge of its own kind, bound to the digest of that session. `step-up/finish`

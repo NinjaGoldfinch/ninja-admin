@@ -56,8 +56,8 @@ use crate::sources::github::{
 pub const SOURCE: &str = "github";
 
 /// How often this collector is meant to sweep. It is the 60 seconds of the
-/// "Collection intervals (proposed)" table in `docs/ARCHITECTURE.md`, so it is
-/// still proposed. The stream's stale rule is this times three.
+/// "Collection intervals" table in `docs/ARCHITECTURE.md`, so it is still
+/// proposed. The stream's stale rule is this times three.
 pub const INTERVAL: Duration = Duration::from_secs(60);
 
 /// With no retry time from GitHub, the first pause and the one after a streak.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start the built hub on loopback and check that it reports the release and
-# serves the embedded UI byte for byte.
+# serves the embedded UI byte for byte, with its security headers.
 set -euo pipefail
 
 if [ "$#" -ne 4 ]; then
@@ -74,11 +74,33 @@ case "$ready" in
   *) echo "::error::/readyz does not report commit $commit: $ready"; exit 1 ;;
 esac
 
-fetch "http://$listen/" -o "$tmp/index.html"
+# Whether the header dump in $1 holds the header $2 with exactly the value $3.
+# The name is matched without regard to case, the value exactly, and a carriage
+# return at the line end is ignored.
+has_header() {
+  tr -d '\r' <"$1" | NAME="$2" VALUE="$3" awk '
+    BEGIN { name = tolower(ENVIRON["NAME"]); value = ENVIRON["VALUE"]; found = 0 }
+    {
+      i = index($0, ":")
+      if (i == 0 || tolower(substr($0, 1, i - 1)) != name) next
+      v = substr($0, i + 1)
+      sub(/^[ \t]+/, "", v)
+      sub(/[ \t]+$/, "", v)
+      if (v == value) found = 1
+    }
+    END { exit found ? 0 : 1 }'
+}
+
+fetch "http://$listen/" -D "$tmp/index.headers" -o "$tmp/index.html"
 if ! cmp -s "$tmp/index.html" "$dist/index.html"; then
   echo "::error::/ is not web/dist/index.html"
   exit 1
 fi
+
+csp="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+has_header "$tmp/index.headers" Content-Security-Policy "$csp" || { echo "::error::/ lacks Content-Security-Policy"; exit 1; }
+has_header "$tmp/index.headers" X-Frame-Options DENY || { echo "::error::/ lacks X-Frame-Options"; exit 1; }
+has_header "$tmp/index.headers" Referrer-Policy no-referrer || { echo "::error::/ lacks Referrer-Policy"; exit 1; }
 
 count=0
 if [ -d "$dist/assets" ]; then
@@ -93,4 +115,4 @@ if [ -d "$dist/assets" ]; then
   done < <(find "$dist/assets" -type f -print0)
 fi
 
-echo "smoke ok: $version ($commit), index.html and $count assets served"
+echo "smoke ok: $version ($commit), index.html and $count assets served, security headers present"

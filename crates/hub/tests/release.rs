@@ -581,6 +581,54 @@ fn smoke_script_is_loopback_and_cleans_up() {
 }
 
 #[test]
+fn smoke_script_checks_the_page_headers() {
+    use hub::web::{CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_FRAME_OPTIONS};
+    let t = repo_file("scripts/release-smoke.sh");
+    for (name, value) in [
+        ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
+        ("X-Frame-Options", X_FRAME_OPTIONS),
+        ("Referrer-Policy", REFERRER_POLICY),
+    ] {
+        assert!(t.contains(value), "{name}: {value}");
+        assert!(t.contains(&format!("{name} ")), "{name}");
+    }
+    let start = t.find("has_header() {").expect("has_header");
+    let end = start + t[start..].find("\n}\n").expect("end of has_header") + 3;
+    let func = &t[start..end];
+
+    let dir = common::test_dir("smoke_headers");
+    let good = format!(
+        "HTTP/1.1 200 OK\r\ncontent-security-policy: {CONTENT_SECURITY_POLICY}\r\nX-FRAME-OPTIONS: {X_FRAME_OPTIONS}\r\nReferrer-Policy: {REFERRER_POLICY}\r\n\r\n"
+    );
+    let bad = good.replace("X-FRAME-OPTIONS: DENY\r\n", "");
+    let wrong = good.replace("no-referrer", "origin");
+    fs::write(dir.join("good"), good).unwrap();
+    fs::write(dir.join("bad"), bad).unwrap();
+    fs::write(dir.join("wrong"), wrong).unwrap();
+    let run = |file: &str, name: &str, value: &str| {
+        std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("{func}\nhas_header \"$1\" \"$2\" \"$3\""))
+            .arg("bash")
+            .arg(dir.join(file))
+            .arg(name)
+            .arg(value)
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(run(
+        "good",
+        "Content-Security-Policy",
+        CONTENT_SECURITY_POLICY
+    ));
+    assert!(run("good", "X-Frame-Options", X_FRAME_OPTIONS));
+    assert!(run("good", "Referrer-Policy", REFERRER_POLICY));
+    assert!(!run("bad", "X-Frame-Options", X_FRAME_OPTIONS));
+    assert!(!run("wrong", "Referrer-Policy", REFERRER_POLICY));
+}
+
+#[test]
 fn bump_version_never_runs_git_and_has_a_just_recipe() {
     let script = repo_file("scripts/bump-version.sh");
     for l in script.lines() {
@@ -1007,6 +1055,11 @@ mod scripts {
         let out = text(&o);
         assert!(out.contains("0.1.0") && out.contains("0.2.0"), "{out}");
         assert!(!out.contains("git push"), "{out}");
+        let first = out
+            .find("push the commit to main first")
+            .expect("main first");
+        let tag = out.find("git tag -s v0.2.0").expect("tag line");
+        assert!(first < tag, "{out}");
 
         let after = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
         let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());

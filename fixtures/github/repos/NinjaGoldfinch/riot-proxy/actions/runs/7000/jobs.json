@@ -1,0 +1,17 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 8000,
+      "name": "Smoke",
+      "conclusion": "success",
+      "check_run_url": "https://api.github.com/repos/NinjaGoldfinch/riot-proxy/check-runs/8000"
+    },
+    {
+      "id": 8100,
+      "name": "Deploy v1.4.0 to staging",
+      "conclusion": "failure",
+      "check_run_url": "https://api.github.com/repos/NinjaGoldfinch/riot-proxy/check-runs/8100"
+    }
+  ]
+}

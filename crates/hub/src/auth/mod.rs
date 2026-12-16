@@ -543,7 +543,7 @@ impl Auth {
             status: Some(res.status().as_u16()),
             summary: Summary::new(),
         };
-        match audit.record(row).await {
+        match audit.record_refusal(row).await {
             Ok(_) => res,
             Err(AuditError) => empty(StatusCode::SERVICE_UNAVAILABLE),
         }

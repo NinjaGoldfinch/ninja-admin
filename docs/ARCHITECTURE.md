@@ -124,19 +124,25 @@ The other tables are still proposed:
   holds that service's `read` token, in memory only: never in the config file,
   the database, a log line, an error or a `Debug` output. An `act` token is
   never put there; it will have its own variable.
-- A GitHub token that can start a workflow, until P2 asks for one. The hub
-  exchanges its App's signed token for an installation token that is narrowed to
-  `read` on `metadata`, `contents`, `pull_requests`, `checks`, `statuses`,
-  `deployments` and `actions`, and refuses an answer that grants more. The
-  installation token is held in memory only, is never logged, stored or put in
-  an error, and is made again after 50 minutes.
+- A GitHub token that can start a workflow, held. The everyday installation
+  token is narrowed to `read` on `metadata`, `contents`, `pull_requests`,
+  `checks`, `statuses`, `deployments` and `actions`, refuses an answer that
+  grants more, and is held in memory only and made again after 50 minutes. It is
+  unchanged by P2-03. For each dispatch the hub asks for a separate installation
+  token narrowed to the one repository and `actions: write` (GitHub adds
+  `metadata: read`), refuses an answer that grants anything else or another
+  repository, uses it for that one POST and drops it. It is never stored,
+  cached, logged, put in an error, a row or a snapshot, and it never goes on a
+  GET. Until the owner gives the App Actions write, the token request is
+  refused, and the hub says so with one fixed text ("the GitHub App cannot
+  start workflows yet"), audits it and does not retry.
 
 ## Collection intervals
 
 | Source | Interval |
 |---|---|
 | Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. The owner agreed all three on 2026-12-14. |
-| GitHub runs in progress | 5 seconds while a run the panel started is live. **Proposed**, not agreed. |
+| GitHub runs in progress | 5 seconds while a run the panel started is live. **Proposed**, not agreed. The P2-03 follower uses 5 seconds. |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds, agreed by the owner on 2026-12-14. |
 | `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The limit of 20 seconds for each host's calls (`HOST_DEADLINE` in `collectors/hosts.rs`) is the hub's current value and is still **proposed**, not agreed. |
 | Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request. **Proposed**, not agreed. |
@@ -171,7 +177,8 @@ it and a gate step fails when they are out of date.
     other `contract` key has no topic. For `ingest`, the keys that begin with
     `host/` are `hosts`, and any other `ingest` key has no topic. For `board`,
     the keys that begin with `deploys/` are `deploys`, and any other `board` key
-    has no topic.
+    has no topic. For `runs` (P2-03), the keys that begin with `run/` are
+    `deploys`; the key is `run/{service}/{env}`.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -200,8 +207,10 @@ it and a gate step fails when they are out of date.
 - Write routes (P2-01 on): each is declared with an action name where its route
   is built (`audit::Routes::write`), and each request on it gets one audit row,
   allowed or refused. Today they are the `/auth` ceremony routes, the two step-up
-  routes, `/api/sign-out` and `/api/sign-out-everywhere`. P2-03's deploy routes
-  declare an action the same way.
+  routes, `/api/sign-out`, `/api/sign-out-everywhere` and `POST /api/deploys`
+  (action `deploy`, P2-03). The board's `GET /api/deploys` shares that path:
+  axum joins the two methods, and the guard looks a route up in the writes only
+  for methods other than GET and HEAD, so a GET is never audited.
 
 ## Security
 
@@ -247,10 +256,15 @@ it and a gate step fails when they are out of date.
   - **Reason.** Set for a refusal only, from a fixed list: `wrong_host`,
     `no_session`, `csrf`, `rate_limited`, `locked_out`, `step_up_required`,
     `not_allowed`, `check_failed`, `bad_request`, `method_not_allowed`,
-    `unavailable`, `other`.
+    `unavailable`, `github_refused`, `other`.
   - **Summary.** A JSON object of at most 512 bytes built only from fixed keys
     and values that are static text, integers or booleans (the type has no way to
-    take text made at run time). It holds the name of the check that failed
+    take text made at run time), with one exception: `Checked` text, whose type
+    has a private field and three constructors only: the registry's service name
+    (at most 64 bytes), a version that passes `is_release_tag`, and a validated
+    break-glass reason, cut on a character boundary so that its JSON-escaped form
+    is at most 200 bytes (`reason_cut: true` when cut). Nothing else can become
+    checked text, and its `Debug` prints none. It holds the name of the check that failed
     (`{"check":"setup code"}`), `{"authority":"first_run"|"session"}` for
     registration, `{"passkey":<row id>}` for sign-in and step-up, and
     `{"sessions":<n>}` for sign-out-everywhere. Never a body, a header, a cookie,
@@ -267,7 +281,11 @@ it and a gate step fails when they are out of date.
     not run. After the handler it sets the outcome; if it cannot, the answer is a
     new empty `503` that carries nothing from the handler's answer (no cookie, no
     body) and one fixed error line is logged. A refusal by the guard needs its row
-    too, or the answer is `503`.
+    too, or the answer is `503`, with one exception: past 30 refused rows with no
+    session in a minute (`ANON_REFUSED_PER_MINUTE`, the hub's own value, on the
+    injected clock) a further such refusal is answered as before without a row,
+    and one fixed log line a minute counts the dropped rows. A row with a session,
+    a reserved row and a finish are never dropped.
   - **Read-only.** `GET /api/audit` needs a session and no step-up. No route
     edits or deletes a row. Rows keep their `who` after `--forget-passkeys`
     (there is no foreign key), and passkey ids start again after it.
@@ -358,6 +376,7 @@ are at most 32 KiB):
 | `POST /auth/step-up/finish` | as `login/finish`, with the same session | `200 {"ok": true}`, no `Set-Cookie`; sets `step_up_at_ms` on this session. `403` for any failure, `401` when the session is gone. |
 | `GET /api/audit` | `?limit=1..200` (default 50), `?before=<id>` | `200 {"items": [{id, at_ms, who, route, action, outcome, reason, status, summary}], "next_before": id or null}`, newest first. `before` is 1 to 19 digits; anything else, an unknown or repeated key, or a `limit` outside 1 to 200 is an empty `400`. |
 | `GET /api/session` | none | `200 {"signed_in": true}`; `401` when there is no valid session. The UI calls it after a stream error, because `EventSource` cannot see the status. |
+| `POST /api/deploys` | `{service, env, version, request_id, break_glass_reason?}`, at most 4 KiB, unknown fields refused | `202 {request_id, service, env, version, run_id, run_url}`; every other answer is in "Dispatch and follow (P2-03)". |
 | `POST /api/sign-out` | `{}` | `200`, deletes this session, clears the cookie. |
 | `POST /api/sign-out-everywhere` | `{}` | `200`, deletes every session, clears the cookie. |
 
@@ -600,7 +619,7 @@ step-up is the approval.
   reason given for a version that has passed is not used: the result is
   `Gate::Passed` and the reason is dropped. The text is never logged;
   `BreakGlassReason` prints as redacted, and `as_str` is for P2-03's audit row.
-- **For P2-03.** Pass `break_glass` to the workflow only for
+- **For P2-03 (done, see below).** Pass `break_glass` to the workflow only for
   `Gate::BreakGlass` (a no-staging service's `deploy.yml` has no such input);
   answer `step_up_required` with the existing 403 body; read the requested
   tag's statuses before calling the check, so that a rollback to a version
@@ -609,6 +628,100 @@ step-up is the approval.
   was never read, or is stale, from a true "nothing live, nothing running"
   (P2-03 decides what a stale row means). There is no force. A host changed by
   hand with `ngf-host` is not seen.
+
+### Dispatch and follow (P2-03)
+
+`crates/hub/src/dispatch.rs`. The handler checks in this order, all before any
+GitHub write: the body (4 KiB, no unknown field), the `request_id`, the GitHub
+App, the service by exact name, a repeat of the `request_id`, the stale rule,
+the live commit statuses, `deploy_checks::check`, the attempt limit, the table
+insert, and then the token and the dispatch. From the insert to the row's final
+state the work runs in its own task, so a client that goes away cannot drop it.
+
+- **Dispatch.** `POST /repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches`
+  on the repository's default branch (from the stored `repos` snapshot, checked
+  as a ref), body exactly `ref`, `inputs` (`env`, `version`, and `break_glass`
+  only for `Gate::BreakGlass`) and `return_run_details: true`. A service with no
+  staging never gets `break_glass`. Only a `200` with a whole `workflow_run_id`
+  above 0 is a run. The run link is built by the hub, never taken from an answer.
+  The token request and the dispatch POST each have 10 seconds.
+- **Stale rule.** The board row, the `deployments/{repo}/{env}` snapshot and the
+  `repos` snapshot must each exist and be under 180 seconds old, or the answer is
+  `503 board_stale`. The board stores the oldest input time, or "now" when it has
+  none, so the deployments snapshot is what shows a row was never read. For
+  production on a service with staging the tag's commit statuses are read at that
+  moment (10 seconds); a failed read is `502 statuses_unread`.
+- **Answers.** Each refusal before the insert stores nothing, so the same
+  `request_id` works after a step-up. Statuses and bodies are the hub's own.
+
+  | Outcome | Status, body | Audit reason | Row |
+  |---|---|---|---|
+  | Run started | `202 {request_id, service, env, version, run_id, run_url}` | allowed | `queued` |
+  | Bad JSON, unknown field, bad `request_id`, over 4 KiB | `400 bad_request` | `bad_request` | none |
+  | No GitHub App | `503 github_not_set` | `unavailable` | none |
+  | Unknown service | `422 unknown_service` | `check_failed` | none |
+  | A repeat | the stored answer (or `409 under_way` while `dispatching`) | allowed or the stored one, `repeat: true` | unchanged |
+  | Same id, other body | `409 request_id_reused` | `check_failed` | unchanged |
+  | Stale or never read | `503 board_stale` | `check_failed` | none |
+  | Statuses not read | `502 statuses_unread` | `check_failed` | none |
+  | `no_deploy`, `environment`, `version`, `no_gate`, `break_glass_reason` | `422 {error, message}` | `check_failed` | none |
+  | `already_live`, `under_way`, `not_passed_staging`, `statuses_unknown` | `409 {error, message}` | `check_failed` | none |
+  | Step-up needed | `403 {"error":"step_up_required"}` | `step_up_required` | none |
+  | Over 10 token requests a minute | `429 rate_limited` | `rate_limited` | none |
+  | Another dispatch live for the service and environment | `409 under_way` | `check_failed` | none |
+  | Token answer 403, 404 or 422 | `503 app_cannot_dispatch`, "the GitHub App cannot start workflows yet" | `github_refused` (step `token`) | `refused` |
+  | Token answer too wide | `502 token_refused` | `github_refused` (step `token_scope`) | `refused` |
+  | Token 401, 429, 5xx, timeout | `502 github_unavailable` | `unavailable` (step `token`) | `refused` |
+  | Dispatch answered 4xx | `502 dispatch_refused` | `github_refused` (step `dispatch`) | `refused` |
+  | Dispatch 2xx with no run id, 3xx, 5xx, timeout | `502 dispatch_unknown` | `unavailable`, `maybe_started` | `lost` |
+
+  Nothing is retried, and no `request_id` ever gets a second POST.
+- **Table `dispatches` (migration 5).** Keyed by `request_id` (16 to 64 of
+  `A-Za-z0-9-`), with service, environment, version, run id, state, the stored
+  answer and times. A unique index allows one live dispatch (`dispatching`,
+  `queued`, `waiting`, `deploying`) for each service and environment; the insert
+  is the arbiter. The break-glass reason and the token are never in it.
+  Retention is the hub's own: final rows older than 90 days, or past the newest
+  1,000, are pruned on insert; a live row never is. A row left in `dispatching`
+  by a stop becomes `lost` at start.
+- **States and what the hub read.** `dispatching` (the call is in flight),
+  `queued` (run `queued`, `requested` or `pending`), `waiting` (run `waiting`,
+  shown as "waiting for approval"; the pending deployments are read and decide
+  nothing), `deploying` (`in_progress`), `live` (`completed` with `success`),
+  `failed` (`completed` with any other conclusion), `rolled_back` (as `failed`,
+  and a failed job's check-run annotation has the title `ninja-deploy rolled
+  back` at level `failure`), `refused` (GitHub or a check refused the dispatch;
+  nothing started) and `lost` (see below). A status the hub does not know
+  changes nothing.
+- **Rolled back.** GitHub shows a rollback exactly like any failure of the deploy
+  step. `rolled_back` therefore needs the deploy action in `ninja-actions` to
+  emit the annotation `::error title=ninja-deploy rolled back::…`; nothing emits
+  it today, so every failed deploy shows `failed` until it does. The reader is
+  one trait method (`Runs::annotations`), one function (`is_rollback`) and one
+  fixture, so it can be removed alone.
+- **Follower.** One task, one `pass(now)` function. Every 5 seconds (or on a new
+  dispatch) it reads each live run once, through the read client; with no live
+  row it makes no GitHub call. It uses its own `RestGitHub` over its own
+  `HttpsTransport`, whose read token still comes only from the unchanged read
+  sign-in. A read error changes nothing. A rate limit pauses it for the time
+  GitHub gave (an hour at most, a minute when none was given). Three refusals in
+  a row for one run, a live row whose service or environment left the config, or
+  a live row over 35 days old make it `lost`. `failed` is final once the failed
+  job's annotations were read, or after three passes that could not read them.
+  At start every non-final row is followed again, which matters because
+  deploying ninja-admin restarts the hub.
+- **Snapshots.** Source `runs`, key `run/{service}/{env}` (the latest dispatch
+  that was not refused), topic `deploys`, body exactly `service`, `env`,
+  `version`, `state`, `run_id`, `run_url`, `request_id`. It is put again at least
+  every 60 seconds, so the stale flag means the follower stopped.
+- **Limits.** A run re-run by hand after it finished is not followed again.
+  `failed` also covers a job whose deploy step succeeded and a later step
+  failed (the version is live and the board shows it). A `lost` dispatch may be
+  running: the board shows it within a sweep and the workflow's concurrency group
+  holds a second one back.
+- **The hub's own values (not agreed).** The `request_id` shape, the retention,
+  the budget of 30 rows a minute, the 10 token requests a minute, the answer
+  statuses and bodies, the state `lost` and the source `runs`.
 
 ## Dependencies
 

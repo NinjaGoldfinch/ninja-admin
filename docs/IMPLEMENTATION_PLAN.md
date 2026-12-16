@@ -33,11 +33,14 @@ These need the owner, an account, a host or a decision.
 
 - Creating the repository and choosing its name and visibility (O1).
 - Answering O2 to O6 and moving a Proposed decision to Agreed.
-- Creating the hub's GitHub App and installing it. The hub asks for exactly
-  seven permissions, all read-only: Metadata, Contents, Pull requests, Checks,
-  Commit statuses, Deployments and Actions
+- Creating the hub's GitHub App and installing it. The hub's everyday token asks
+  for exactly seven permissions, all read-only: Metadata, Contents, Pull
+  requests, Checks, Commit statuses, Deployments and Actions
   (`crates/hub/src/sources/github_app.rs`), and it refuses a token that grants
-  more. Write access for starting a workflow is decided when P2-03 is planned.
+  more. The App itself gets Actions read and write (the other six stay
+  read-only), so that the hub can ask for a separate token for one dispatch,
+  narrowed to one repository and `actions: write`. The owner adds Actions write
+  after P2-03 merges and accepts it on the installation.
 - Creating the Cloudflare API token with analytics read only.
 - Joining hosts to the tailnet and writing the ACLs.
 - Registering the hub on its host with `infra/deploy-host-setup.sh` and
@@ -346,12 +349,15 @@ Notes: "in progress" means a run of any version in that environment, which is wi
 Read: GitHub's workflow dispatch route (see Sources). After: P2-01, P2-02.
 Checked by: the gate.
 
-- [ ] `POST /api/deploys` dispatches the service's `deploy.yml` with `env` and
+- [x] `POST /api/deploys` dispatches the service's `deploy.yml` with `env` and
       `version`, asking for the run's details in the response.
-- [ ] The hub follows the run and publishes each state on the stream: queued,
+- [x] The hub follows the run and publishes each state on the stream: queued,
       waiting for approval, deploying, live, failed, rolled back.
-- [ ] A repeat of one `request_id` starts nothing new.
-- [ ] A dispatch that GitHub refuses is reported and audited, not retried.
+- [x] A repeat of one `request_id` starts nothing new.
+- [x] A dispatch that GitHub refuses is reported and audited, not retried.
+
+A rollback shows as `rolled back` only once the deploy action marks it; until
+then it shows as `failed`.
 
 ## P2-04 The deploy button
 
@@ -494,7 +500,7 @@ relying on one.
 
 | Fact | Source | Checked |
 |---|---|---|
-| The workflow dispatch route can return the new run's details with `return_run_details`. | https://github.blog/changelog/2026-02-19-workflow-dispatch-api-now-returns-run-ids | 2026-12-09 |
+| The workflow dispatch route takes `ref`, `inputs` and `return_run_details`; it answers 200 with `workflow_run_id`, `run_url` and `html_url` when `return_run_details` is true, else 204, and needs Actions write. | https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event | 2026-12-15 |
 | The "create a tag object" route takes a name, message, object, type and tagger, and no key or signature. | https://docs.github.com/en/rest/git/tags | 2026-12-09 |
 | Only a required reviewer can approve a pending deployment through the API. | GitHub REST, "Review pending deployments for a workflow run". Unverified against the primary page. | 2026-12-09 |
 | R2 analytics datasets: `r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`, `r2BandwidthUsageAdaptiveGroups`. | https://developers.cloudflare.com/r2/platform/metrics-analytics/ | 2026-12-15 |

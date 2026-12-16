@@ -1,0 +1,10 @@
+[
+  {
+    "path": ".github",
+    "title": "ninja-deploy rolled back",
+    "message": "deploy of riot-proxy v1.4.0 failed; the host rolled back",
+    "annotation_level": "failure",
+    "start_line": 1,
+    "end_line": 1
+  }
+]

@@ -77,6 +77,8 @@ Status: Agreed (by the owner on 2026-12-15).
 
 2026-12-15: a service whose configured environments have no staging (today only ninja-admin itself) is not held to the passed-staging rule; a production deploy of it needs a fresh step-up check instead, and no written reason. Every other service keeps the rule (P2-02).
 
+2026-12-15: the GitHub App gets Actions read and write, but the hub's everyday installation token stays read-only (seven read permissions, refusing more). For each dispatch the hub asks for a separate short-lived installation token narrowed to the one repository and `actions: write`, refuses an answer that grants anything else or another repository, uses it for that dispatch only, never stores, logs or caches it, and drops it. Until the owner adds Actions write to the App, the token request is refused and the hub says "the GitHub App cannot start workflows yet" and audits it (P2-03). A fresh passkey check is the approval for every production deploy started from the panel (O4).
+
 ### D11
 
 `ninja-monitor` stays read-only. Every privileged change on a host goes through `ninja-deploy`.

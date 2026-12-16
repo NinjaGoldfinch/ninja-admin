@@ -55,7 +55,10 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::SourceError;
 use super::github::rate_limit;
 use super::github_app::{self, GitHubApp, TokenCache};
-use super::github_rest::{HttpAnswer, Transport};
+use super::github_rest::{
+    DispatchError, DispatchRequest, DispatchedRun, HttpAnswer, Transport, dispatch_body,
+    dispatch_path, parse_dispatch_answer,
+};
 use crate::build_info::VERSION;
 
 /// GitHub's base URL: not configurable. (The services are the other peers,
@@ -68,6 +71,8 @@ pub const API_VERSION: &str = "2026-03-10";
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The token request and the dispatch POST each get this long of their own.
+pub const DISPATCH_STEP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The pool drops an idle connection after this, so that each 60 second sweep
 /// starts on a fresh one and not on one GitHub has closed.
 pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -174,6 +179,38 @@ pub fn token_request(installation_id: u64, jwt: &str) -> Result<Request<Vec<u8>>
     )?
     .header(CONTENT_TYPE, "application/json")
     .body(github_app::token_request_body().into_bytes())
+    .map_err(|_| fixed("cannot build the request"))
+}
+
+/// The POST that asks for the token of one dispatch: one repository and
+/// `actions: write`.
+pub fn dispatch_token_request(
+    installation_id: u64,
+    jwt: &str,
+    repo_name: &str,
+) -> Result<Request<Vec<u8>>, SourceError> {
+    let path = format!("/app/installations/{installation_id}/access_tokens");
+    common_headers(
+        Request::builder().method(Method::POST).uri(url(&path)?),
+        jwt,
+    )?
+    .header(CONTENT_TYPE, "application/json")
+    .body(github_app::dispatch_token_request_body(repo_name).into_bytes())
+    .map_err(|_| fixed("cannot build the request"))
+}
+
+/// The POST of one dispatch, signed with the dispatch token.
+pub fn dispatch_post_request(
+    path: &str,
+    token: &str,
+    body: String,
+) -> Result<Request<Vec<u8>>, SourceError> {
+    common_headers(
+        Request::builder().method(Method::POST).uri(url(path)?),
+        token,
+    )?
+    .header(CONTENT_TYPE, "application/json")
+    .body(body.into_bytes())
     .map_err(|_| fixed("cannot build the request"))
 }
 
@@ -494,6 +531,52 @@ impl<W: Wire> HttpsTransport<W> {
                 Ok(answer)
             }
             status => Ok(to_http_answer(status, &raw.headers, raw.body)),
+        }
+    }
+}
+
+impl<W: Wire + Sync> HttpsTransport<W> {
+    /// Starts one workflow with a token made for this dispatch alone: narrowed
+    /// to the one repository and `actions: write`, refused when GitHub grants
+    /// more, used for the one POST and dropped. It never touches the sign-in
+    /// state, the token cache, the cooldown or the `ETag` store, and a 401 is
+    /// not retried. Nothing is sent twice.
+    pub async fn dispatch(
+        &self,
+        req: &DispatchRequest<'_>,
+    ) -> Result<DispatchedRun, DispatchError> {
+        let path = dispatch_path(req.repo, req.workflow).map_err(|_| DispatchError::BadName)?;
+        let body = dispatch_body(req).map_err(|_| DispatchError::BadName)?;
+        let repo_name = req
+            .repo
+            .split_once('/')
+            .map(|(_, n)| n)
+            .ok_or(DispatchError::BadName)?;
+        let unavailable = DispatchError::TokenUnavailable(None);
+        let jwt = github_app::jwt(&self.app, self.now()).map_err(|_| unavailable)?;
+        let request = dispatch_token_request(self.app.installation_id, &jwt, repo_name)
+            .map_err(|_| unavailable)?;
+        let raw = with_timeout(DISPATCH_STEP_TIMEOUT, self.wire.send(request))
+            .await
+            .map_err(|_| unavailable)?;
+        match raw.status {
+            201 => {}
+            403 | 404 | 422 => return Err(DispatchError::AppCannotDispatch(raw.status)),
+            other => return Err(DispatchError::TokenUnavailable(Some(other))),
+        }
+        let token =
+            github_app::parse_dispatch_token_answer(&raw.body, req.repo).map_err(|e| match e {
+                github_app::DispatchTokenError::TooWide => DispatchError::TokenTooWide,
+                github_app::DispatchTokenError::Malformed => unavailable,
+            })?;
+        let request =
+            dispatch_post_request(&path, token.expose(), body).map_err(|_| unavailable)?;
+        // The token is in the request now and goes with it.
+        drop(token);
+        let sent = with_timeout(DISPATCH_STEP_TIMEOUT, self.wire.send(request)).await;
+        match sent {
+            Ok(raw) => parse_dispatch_answer(raw.status, &raw.body),
+            Err(_) => Err(DispatchError::Unknown(None)),
         }
     }
 }

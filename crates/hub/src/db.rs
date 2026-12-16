@@ -43,6 +43,23 @@ pub const MIGRATIONS: &[&str] = &[
      summary TEXT NOT NULL CHECK (length(summary) <= 512), \
      CHECK ((outcome = 'refused') = (reason IS NOT NULL))) STRICT; \
      CREATE INDEX audit_kind ON audit (action, outcome, (who IS NULL), id);",
+    // Deploy dispatches (P2-03), keyed by the caller's request id so a repeat
+    // starts nothing new. The unique index allows one live dispatch for each
+    // service and environment. No token and no break-glass reason is stored.
+    "CREATE TABLE dispatches (request_id TEXT PRIMARY KEY \
+     CHECK (length(request_id) BETWEEN 16 AND 64 AND request_id NOT GLOB '*[^A-Za-z0-9-]*'), \
+     service TEXT NOT NULL CHECK (length(service) BETWEEN 1 AND 63), \
+     env TEXT NOT NULL CHECK (env IN ('staging','prod')), \
+     version TEXT NOT NULL CHECK (length(version) BETWEEN 1 AND 64), \
+     who INTEGER, \
+     state TEXT NOT NULL CHECK (state IN ('dispatching','queued','waiting','deploying','live',\
+     'failed','rolled_back','refused','lost')), \
+     run_id INTEGER CHECK (run_id IS NULL OR run_id > 0), \
+     answer_status INTEGER, \
+     answer_body TEXT CHECK (answer_body IS NULL OR length(answer_body) <= 1024), \
+     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
+     CREATE UNIQUE INDEX dispatches_one_live ON dispatches (service, env) \
+     WHERE state IN ('dispatching','queued','waiting','deploying');",
 ];
 
 /// One row of the `snapshots` table.

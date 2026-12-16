@@ -372,21 +372,23 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_five_are_unchanged_and_migration_six_is_the_discord_outbox() {
-    // The digests of entries 1 to 4 as they shipped (entry 4 in v0.3.0).
+fn entries_one_to_six_are_unchanged_and_migration_seven_is_the_storage_rollups() {
+    // The digests of entries 1 to 6 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
         "02447895c85970b121c59536bac9c920ee8c6b944cf97a8e723dc17877b717bf",
         "eb24f77d7f25fd91a813d44f7b4877ca92917ec455949c6652f1c07a05d3827c",
         "fad44c13c83a496061eeb761cfc8601056064b8a9474572c96325befa7cb54f4",
         "5b78bf09a317ee4ef0e09918d6ced7ddebc28fb0eb3cef2f314fa7ee6edae172",
+        "d530efeaef9a74f628300239d3accc8ceea5a4ad995c6198952eccfa97ab7dd7",
     ];
-    assert_eq!(MIGRATIONS.len(), 6);
-    let have: Vec<String> = MIGRATIONS[..5].iter().map(|m| sha256_hex_of(m)).collect();
+    assert_eq!(MIGRATIONS.len(), 7);
+    let have: Vec<String> = MIGRATIONS[..6].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
     assert!(MIGRATIONS[4].starts_with("CREATE TABLE dispatches "));
     assert!(MIGRATIONS[5].starts_with("CREATE TABLE discord_outbox "));
+    assert!(MIGRATIONS[6].starts_with("CREATE TABLE storage_rollups "));
 }
 
 #[test]
@@ -559,11 +561,175 @@ fn migration_six_applies_on_a_version_five_file_and_keeps_the_dispatches() {
         .unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 6);
+    assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
     let c = Connection::open(&path).unwrap();
     let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(n("SELECT count(*) FROM dispatches"), 1);
     assert_eq!(n("SELECT count(*) FROM discord_outbox"), 0);
+}
+
+#[test]
+fn migration_seven_applies_on_a_version_six_file_and_keeps_what_it_holds() {
+    let dir = common::test_dir("db_rollups_migrate");
+    let path = dir.join("hub.sqlite3");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrate_with(&mut c, &MIGRATIONS[..6]).unwrap();
+        assert_eq!(version(&c), 6);
+        c.execute(
+            "INSERT INTO discord_outbox (request_id, state, body, queued_at_ms, next_at_ms) \
+             VALUES ('req-0000000000000001', 'live', 'a line', 1, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO dispatches (request_id, service, env, version, state, run_id, \
+             created_at_ms, updated_at_ms) VALUES ('req-0000000000000001', 'svc', 'staging', \
+             'v1.0.0', 'live', 5, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 7);
+    let c = Connection::open(&path).unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM dispatches"), 1);
+    assert_eq!(n("SELECT count(*) FROM discord_outbox"), 1);
+    assert_eq!(n("SELECT count(*) FROM storage_rollups"), 0);
+}
+
+#[test]
+fn the_rollup_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_rollup_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    // provider, bucket, grain, start, end, hours, bytes, objects, down, up, operations
+    let insert = |p: &str,
+                  b: &str,
+                  g: &str,
+                  s: i64,
+                  e: i64,
+                  h: i64,
+                  bytes: Option<i64>,
+                  objects: Option<i64>,
+                  down: i64,
+                  up: i64,
+                  ops: &str| {
+        c.execute(
+            "INSERT INTO storage_rollups (provider, bucket, grain, start_ms, end_ms, hours, \
+             bytes, objects, download_bytes, upload_bytes, operations, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+            rusqlite::params![p, b, g, s, e, h, bytes, objects, down, up, ops],
+        )
+    };
+    let good = |b: &str, g: &str, s: i64, h: i64| {
+        insert("r2", b, g, s, s + 1000, h, Some(1), Some(1), 0, 0, "{}")
+    };
+    assert!(good("abc", "hour", 0, 1).is_ok());
+    // The key is (provider, bucket, grain, start).
+    assert!(good("abc", "hour", 0, 1).is_err());
+    assert!(good("abc", "day", 0, 24).is_ok());
+    assert!(good("eu_my-bucket", "hour", 0, 1).is_ok());
+    assert!(good("ab", "hour", 0, 1).is_err());
+    assert!(good("Abc", "hour", 0, 1).is_err());
+    assert!(good("a.bc", "hour", 0, 1).is_err());
+    assert!(good(&"a".repeat(81), "hour", 0, 1).is_err());
+    assert!(good(&"a".repeat(80), "hour", 0, 1).is_ok());
+    assert!(good("abc", "week", 1, 1).is_err());
+    assert!(good("abc", "hour", -1, 1).is_err());
+    assert!(good("abc", "hour", 5, 0).is_err());
+    assert!(good("abc", "day", 5, 25).is_err());
+    // An hour row is one hour.
+    assert!(good("abc", "hour", 7, 2).is_err());
+    assert!(insert("b2", "abc", "hour", 9, 10, 1, Some(1), Some(1), 0, 0, "{}").is_err());
+    assert!(insert("r2", "abc", "hour", 11, 11, 1, Some(1), Some(1), 0, 0, "{}").is_err());
+    assert!(
+        insert(
+            "r2",
+            "abc",
+            "hour",
+            13,
+            14,
+            1,
+            Some(-1),
+            Some(1),
+            0,
+            0,
+            "{}"
+        )
+        .is_err()
+    );
+    assert!(
+        insert(
+            "r2",
+            "abc",
+            "hour",
+            15,
+            16,
+            1,
+            Some(1),
+            Some(-1),
+            0,
+            0,
+            "{}"
+        )
+        .is_err()
+    );
+    assert!(
+        insert(
+            "r2",
+            "abc",
+            "hour",
+            17,
+            18,
+            1,
+            Some(1),
+            Some(1),
+            -1,
+            0,
+            "{}"
+        )
+        .is_err()
+    );
+    assert!(
+        insert(
+            "r2",
+            "abc",
+            "hour",
+            19,
+            20,
+            1,
+            Some(1),
+            Some(1),
+            0,
+            -1,
+            "{}"
+        )
+        .is_err()
+    );
+    // Not known: both are NULL, never one.
+    assert!(insert("r2", "abc", "hour", 21, 22, 1, None, None, 0, 0, "{}").is_ok());
+    assert!(insert("r2", "abc", "hour", 23, 24, 1, None, Some(1), 0, 0, "{}").is_err());
+    assert!(insert("r2", "abc", "hour", 25, 26, 1, Some(1), None, 0, 0, "{}").is_err());
+    assert!(insert("r2", "abc", "hour", 27, 28, 1, Some(1), Some(1), 0, 0, "").is_err());
+    assert!(
+        insert(
+            "r2",
+            "abc",
+            "hour",
+            29,
+            30,
+            1,
+            Some(1),
+            Some(1),
+            0,
+            0,
+            &format!("{{{}}}", "x".repeat(16383))
+        )
+        .is_err()
+    );
 }
 
 #[test]

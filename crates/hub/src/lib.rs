@@ -25,13 +25,15 @@ use std::sync::Arc;
 use axum::Router;
 use tokio::sync::watch;
 
+use crate::collectors::cloudflare::{self as cloudflare_collector, CloudflareCollector};
 use crate::collectors::contract::{self as contract_collector, ContractPoller, Entry};
 use crate::collectors::github::{self as github_collector, GitHubCollector, ServiceRepo};
 use crate::collectors::hosts::{self as hosts_collector, HostsCollector};
 use crate::config::Config;
 use crate::db::Db;
 use crate::registry::{Service, service_token_var};
-use crate::secrets::{DISCORD_WEBHOOK_VAR, READ_TOKEN_VAR, Secrets};
+use crate::secrets::{CLOUDFLARE_TOKEN_VAR, DISCORD_WEBHOOK_VAR, READ_TOKEN_VAR, Secrets};
+use crate::sources::cloudflare_http::HttpCloudflare;
 use crate::sources::contract_http::HttpContractService;
 use crate::sources::github_rest::RestGitHub;
 use crate::sources::https::HttpsTransport;
@@ -46,6 +48,9 @@ type RealPoller = ContractPoller<HttpContractService>;
 
 /// The collector `startup` builds when the config has `[ingest]`.
 type RealHosts = HostsCollector<HttpIngest>;
+
+/// The collector `startup` builds when `[cloudflare]` and its token are set.
+type RealCloudflare = CloudflareCollector<HttpCloudflare>;
 
 /// What `startup` builds: the two routers, ready to be served.
 pub struct Hub {
@@ -64,6 +69,7 @@ pub struct Hub {
     github: Option<RealCollector>,
     contract: Option<RealPoller>,
     hosts: Option<RealHosts>,
+    cloudflare: Option<RealCloudflare>,
 }
 
 impl Hub {
@@ -83,6 +89,12 @@ impl Hub {
     /// has an `[ingest]` table.
     pub fn runs_hosts(&self) -> bool {
         self.hosts.is_some()
+    }
+
+    /// Whether `startup` built the Cloudflare collector, that is, whether the
+    /// config has `[cloudflare]` and the token variable is set.
+    pub fn runs_cloudflare(&self) -> bool {
+        self.cloudflare.is_some()
     }
 
     /// Whether `startup` built the Discord sender, that is, whether the
@@ -136,6 +148,14 @@ impl Hub {
                 collector,
                 stream::SystemClock,
                 hosts_collector::Intervals::default(),
+                stop.clone(),
+            ));
+        }
+        if let Some(collector) = self.cloudflare.take() {
+            tokio::spawn(cloudflare_collector::run_loop(
+                collector,
+                stream::SystemClock,
+                cloudflare_collector::Intervals::default(),
                 stop,
             ));
         }
@@ -248,6 +268,32 @@ pub fn startup_with_backend(
             None
         }
     };
+    let cloudflare = match (&config.cloudflare, secrets.cloudflare_token()) {
+        (Some(cfg), Some(token)) => {
+            tracing::info!("the Cloudflare collector runs");
+            Some(CloudflareCollector::new(
+                HttpCloudflare::new(token.clone()),
+                db.clone(),
+                cfg.account_id.clone(),
+            ))
+        }
+        (table, token) => {
+            match (table.is_some(), token.is_some()) {
+                (true, false) => tracing::warn!(
+                    "{CLOUDFLARE_TOKEN_VAR} is not set: the Cloudflare collector does not run"
+                ),
+                (false, true) => {
+                    tracing::warn!("[cloudflare] is not set: the Cloudflare collector does not run")
+                }
+                _ => tracing::info!("Cloudflare is not set: the Cloudflare collector does not run"),
+            }
+            // The rollups stay; the snapshot of a collector that is off goes.
+            if let Err(e) = db.prune_snapshots(cloudflare_collector::SOURCE, &[]) {
+                tracing::error!(error = %e, "cannot prune old Cloudflare snapshots");
+            }
+            None
+        }
+    };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     let clock_for_audit = clock.clone();
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -325,6 +371,7 @@ pub fn startup_with_backend(
         github,
         contract,
         hosts,
+        cloudflare,
     })
 }
 

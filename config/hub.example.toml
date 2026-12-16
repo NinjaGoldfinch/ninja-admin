@@ -34,3 +34,11 @@ database = "/var/lib/ninja-admin/hub.sqlite3"
 # Without this table the hosts collector does not run.
 # [ingest]
 # url = "http://<INGEST_TAILNET_NAME>:9091"
+
+# Cloudflare R2 summaries (P4-02). The account id is not a secret: it is 32
+# lower-case hex characters, shown in the Cloudflare dashboard. The analytics
+# token is NOT here: it comes from NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN in the
+# environment file only. Without both the table and the variable the collector
+# does not run. The key name is proposed, not agreed.
+# [cloudflare]
+# account_id = "<ACCOUNT_ID>"

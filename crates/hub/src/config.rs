@@ -1,6 +1,6 @@
 //! The config file. Every struct refuses unknown keys. No field holds a
-//! secret (a service's token and the Discord webhook URL come from the environment
-//! only), and an error never prints the file's text.
+//! secret (a service's token, the Discord webhook URL and the Cloudflare token
+//! come from the environment only), and an error never prints the file's text.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,35 @@ pub struct Config {
     /// refused with 401.
     #[serde(default)]
     pub auth: Option<AuthConfig>,
+    /// Cloudflare R2 summaries (P4-02). Absent: the collector does not run. It
+    /// also needs the token variable.
+    #[serde(default)]
+    pub cloudflare: Option<CloudflareConfig>,
+}
+
+/// The `[cloudflare]` table. The account id is not a secret, but it is never
+/// logged or stored. The token is not here: it comes from the environment only,
+/// so a `token` key is an unknown key. The key name is **Proposed**.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareConfig {
+    /// The account id: 32 lower-case hex characters.
+    pub account_id: String,
+}
+
+impl CloudflareConfig {
+    fn validate(&self) -> Result<(), String> {
+        let ok = self.account_id.len() == 32
+            && self
+                .account_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if ok {
+            Ok(())
+        } else {
+            Err("cloudflare.account_id is not 32 lower-case hex characters".into())
+        }
+    }
 }
 
 /// The `[auth]` table. No field holds a secret.
@@ -209,6 +238,9 @@ impl Config {
         }
         if let Some(auth) = &self.auth {
             auth.validate()?;
+        }
+        if let Some(cloudflare) = &self.cloudflare {
+            cloudflare.validate()?;
         }
         registry::validate(&self.services)?;
         Ok(())

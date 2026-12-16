@@ -284,6 +284,7 @@ fn config_template_and_env_example_hold_no_secret_and_no_wildcard_address() {
         hub::secrets::GITHUB_CLIENT_ID_VAR,
         hub::secrets::GITHUB_INSTALLATION_ID_VAR,
         hub::secrets::GITHUB_APP_KEY_VAR,
+        hub::secrets::CLOUDFLARE_TOKEN_VAR,
         "NINJA_ADMIN_HUB_LOG",
         "NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_",
     ] {

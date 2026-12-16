@@ -859,6 +859,20 @@ async fn an_ingest_host_row_is_on_the_hosts_topic_and_nothing_else_of_ingest_is(
 }
 
 #[tokio::test]
+async fn the_cloudflare_r2_row_is_on_the_storage_topic_and_nothing_else_of_it_is() {
+    assert_eq!(topic("cloudflare", "r2"), Some("storage"));
+    for key in ["", "R2", "r2/", "r2x", "b2", "storage", "hosts", "host/r2"] {
+        assert_eq!(topic("cloudflare", key), None, "{key}");
+    }
+    assert_eq!(topic("r2", "r2"), None);
+    assert_eq!(Intervals::default().get("cloudflare"), Some(300_000));
+    assert_eq!(
+        hub::collectors::cloudflare::INTERVAL,
+        Duration::from_secs(300)
+    );
+}
+
+#[tokio::test]
 async fn a_collector_pass_gives_one_hosts_event_per_real_change() {
     use hub::collectors::hosts::{HostsCollector, Intervals as HostIntervals};
     use hub::sources::fake::FakeIngest;

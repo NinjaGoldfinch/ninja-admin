@@ -475,9 +475,9 @@ gate.
 
 After: P4-01. Checked by: the gate.
 
-- [ ] The collector reads storage, operations and bandwidth per bucket.
-- [ ] It writes hourly and daily rollups and never lists a bucket's objects.
-- [ ] A fetch that fails keeps the last values and marks them stale.
+- [x] The collector reads storage, operations and bandwidth per bucket.
+- [x] It writes hourly and daily rollups and never lists a bucket's objects.
+- [x] A fetch that fails keeps the last values and marks them stale.
 
 ## P4-03 Request summaries
 
@@ -509,6 +509,8 @@ relying on one.
 | Only a required reviewer can approve a pending deployment through the API. | GitHub REST, "Review pending deployments for a workflow run". Unverified against the primary page. | 2026-12-09 |
 | R2 analytics datasets: `r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`, `r2BandwidthUsageAdaptiveGroups`. | https://developers.cloudflare.com/r2/platform/metrics-analytics/ | 2026-12-15 |
 | The GraphQL Analytics API allows 300 queries in five minutes by default for each user, counted as scopes times dataset nodes. | https://developers.cloudflare.com/analytics/graphql-api/limits/ | 2026-12-15 |
+| A bucket in a jurisdiction is named with the jurisdiction and an underscore before it (`eu_bucket-name`), also in the bandwidth dataset's `bucketName`; metrics can be queried for a maximum range of 31 days. | https://developers.cloudflare.com/r2/platform/metrics-analytics/ | 2026-12-16 |
+| An analytics token is made with Account API tokens, Create Token, Custom token, with the permission Account, Account Analytics, Read. | https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/ | 2026-12-16 |
 | Tailscale node keys expire after 180 days by default; tagged devices do not expire. | https://tailscale.com/docs/features/access-control/key-expiry | 2026-12-08 |
 | Cloudflare Access sessions can last up to one month; the default is 24 hours. | https://developers.cloudflare.com/cloudflare-one/identity/users/session-management | 2026-12-08 |
 

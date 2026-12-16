@@ -389,6 +389,14 @@ fn a_bad_bucket_name_is_malformed_in_every_dataset() {
         "-abc",
         "abc-",
         "a_bcd",
+        "eu_ab",
+        "eu__abc",
+        "EU_abc",
+        "eu_abc_def",
+        "_abc",
+        "eu_",
+        "abcdefghijklmnopq_abc",
+        "eu_-abc",
         "a.bcd",
         "a bcd",
         "abcé",
@@ -412,7 +420,15 @@ fn a_bad_bucket_name_is_malformed_in_every_dataset() {
     }
     // The edges of the rule are accepted.
     let ok = "a".repeat(63);
-    for name in ["abc", "a-c", "a1b", ok.as_str()] {
+    // A jurisdiction prefix is part of the name.
+    for name in [
+        "abc",
+        "a-c",
+        "a1b",
+        ok.as_str(),
+        "eu_abc",
+        "fedramp_my-bucket",
+    ] {
         let answer = rows(R2_STORAGE, storage_row(json!(name), GOOD_MAX()));
         assert_eq!(r2_records(&answer, period()).unwrap()[0].bucket, name);
     }
@@ -652,6 +668,7 @@ fn the_token_is_checked_without_echoing_it() {
 
 #[tokio::test]
 async fn one_call_sends_one_post_with_all_three_datasets() {
+    log_buffer();
     let (client, rec, _) = setup(good());
     let answer = client.analytics(&r2_request()).await.unwrap();
     let seen = rec.seen();
@@ -694,6 +711,7 @@ async fn one_call_sends_one_post_with_all_three_datasets() {
 
 #[tokio::test]
 async fn each_status_maps_to_its_own_error_and_sends_once() {
+    log_buffer();
     let cases: Vec<(Reply, SourceError)> = vec![
         (status(401), SourceError::Refused("HTTP 401".into())),
         (status(403), SourceError::Refused("HTTP 403".into())),
@@ -739,6 +757,7 @@ async fn each_status_maps_to_its_own_error_and_sends_once() {
 
 #[tokio::test]
 async fn a_200_that_is_not_json_is_malformed_with_a_position_only() {
+    log_buffer();
     let (client, _, _) = setup(Reply::Raw(200, vec![], "PLANTEDMARKER not json".into()));
     let err = client.analytics(&r2_request()).await.unwrap_err();
     assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
@@ -748,6 +767,7 @@ async fn a_200_that_is_not_json_is_malformed_with_a_position_only() {
 
 #[tokio::test]
 async fn a_query_whose_cost_cannot_be_counted_sends_nothing() {
+    log_buffer();
     let (client, rec, _) = setup(good());
     for query in [
         "query { viewer { other { x } } }",
@@ -774,6 +794,7 @@ const MESSAGE: &str = "PlantedErrorMessageMarker";
 
 #[tokio::test]
 async fn no_error_debug_output_or_log_line_holds_the_token_or_anything_from_a_request_or_answer() {
+    log_buffer();
     let (client, rec, now) = setup(good());
     let query = GraphqlRequest {
         query: format!(
@@ -854,6 +875,8 @@ async fn the_cloudflare_wire_refuses_anything_but_its_one_post_without_connectin
             "https://api.cloudflare.com.example.com/client/v4/graphql",
         ),
         (Method::POST, "https://example.com/client/v4/graphql"),
+        (Method::POST, "https://API.CLOUDFLARE.COM/client/v4/graphql"),
+        (Method::POST, "https://api.cloudflare.com/CLIENT/v4/graphql"),
         (Method::POST, "https://api.cloudflare.com/client/v4/other"),
         (
             Method::POST,
@@ -892,8 +915,23 @@ async fn the_cloudflare_wire_refuses_anything_but_its_one_post_without_connectin
     }
 }
 
+/// The `http` crate lower-cases the scheme, so `HTTPS://` is the same URL, to
+/// the same fixed host, as `https://`: the wire cannot see the difference, and
+/// it does no harm. The host and the path keep their case and are refused.
+#[test]
+fn an_upper_case_scheme_is_the_same_url_after_parsing() {
+    for url in [
+        "HTTPS://api.cloudflare.com/client/v4/graphql",
+        "Https://api.cloudflare.com/client/v4/graphql",
+    ] {
+        let uri: axum::http::Uri = url.parse().unwrap();
+        assert_eq!(uri.to_string(), CLOUDFLARE_GRAPHQL_URL);
+    }
+}
+
 #[tokio::test]
 async fn the_cloudflare_peer_gives_its_own_fixed_text_and_limits() {
+    log_buffer();
     let timed_out = with_timeout_from(
         CLOUDFLARE,
         Duration::from_millis(5),
@@ -926,6 +964,7 @@ async fn the_cloudflare_peer_gives_its_own_fixed_text_and_limits() {
 
 #[tokio::test]
 async fn the_budget_allows_33_queries_of_cost_3_and_refuses_the_34th_without_sending() {
+    log_buffer();
     let (client, rec, now) = setup(good());
     for _ in 0..33 {
         client.analytics(&r2_request()).await.unwrap();
@@ -943,6 +982,7 @@ async fn the_budget_allows_33_queries_of_cost_3_and_refuses_the_34th_without_sen
 
 #[tokio::test]
 async fn the_wait_is_until_enough_cost_has_left_the_window() {
+    log_buffer();
     let (client, rec, now) = setup(good());
     client.analytics(&r2_request()).await.unwrap();
     advance(&now, 100);
@@ -959,6 +999,7 @@ async fn the_wait_is_until_enough_cost_has_left_the_window() {
 
 #[tokio::test]
 async fn a_query_costing_more_than_the_whole_budget_is_refused_without_sending() {
+    log_buffer();
     let (client, rec, _) = setup(good());
     let zones: Vec<String> = (0..10).map(|n| format!("zone{n}")).collect();
     let request = GraphqlRequest {
@@ -975,6 +1016,7 @@ async fn a_query_costing_more_than_the_whole_budget_is_refused_without_sending()
 
 #[tokio::test]
 async fn a_429_pauses_for_300_600_1200_2400_then_3600_and_never_retries() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     let mut sent = 0;
     for pause in [300, 600, 1200, 2400, 3600, 3600] {
@@ -992,6 +1034,7 @@ async fn a_429_pauses_for_300_600_1200_2400_then_3600_and_never_retries() {
 
 #[tokio::test]
 async fn a_good_answer_sets_the_pause_back_to_300() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     assert_eq!(limited(client.analytics(&r2_request()).await), 300);
     advance(&now, 300);
@@ -1005,6 +1048,7 @@ async fn a_good_answer_sets_the_pause_back_to_300() {
 
 #[tokio::test]
 async fn the_budget_code_backs_off_the_same_way() {
+    log_buffer();
     let (client, rec, now) = setup(budget_code());
     for (n, pause) in [300, 600, 1200].into_iter().enumerate() {
         assert_eq!(limited(client.analytics(&r2_request()).await), pause);
@@ -1021,6 +1065,7 @@ async fn the_budget_code_backs_off_the_same_way() {
 
 #[tokio::test]
 async fn only_a_clean_200_resets_the_count() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     assert_eq!(limited(client.analytics(&r2_request()).await), 300);
     advance(&now, 300);
@@ -1048,6 +1093,7 @@ async fn only_a_clean_200_resets_the_count() {
 
 #[tokio::test]
 async fn a_503_is_unavailable_and_starts_no_pause() {
+    log_buffer();
     let (client, rec, _) = setup(status(503));
     for n in 1..=5 {
         assert_eq!(
@@ -1060,6 +1106,7 @@ async fn a_503_is_unavailable_and_starts_no_pause() {
 
 #[tokio::test]
 async fn a_hundred_refusals_in_a_row_still_pause_3600_seconds() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     let mut last = 0;
     for _ in 0..100 {
@@ -1073,6 +1120,7 @@ async fn a_hundred_refusals_in_a_row_still_pause_3600_seconds() {
 
 #[tokio::test]
 async fn retry_after_can_lengthen_a_pause_up_to_3600_and_never_shorten_it() {
+    log_buffer();
     // (header, the seconds it asks for once capped; 0 when it is ignored)
     let cases = [
         ("1000", 1000),
@@ -1112,6 +1160,7 @@ async fn retry_after_can_lengthen_a_pause_up_to_3600_and_never_shorten_it() {
 
 #[tokio::test]
 async fn the_retry_after_text_is_never_logged() {
+    log_buffer();
     let (client, _, _) = setup(limited_429_after("424242"));
     assert_eq!(limited(client.analytics(&r2_request()).await), 3600);
     assert!(logged().contains("pause_secs=3600"));
@@ -1119,6 +1168,7 @@ async fn the_retry_after_text_is_never_logged() {
 
 #[tokio::test]
 async fn a_clock_that_goes_back_a_day_cannot_stretch_a_pause() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     assert_eq!(limited(client.analytics(&r2_request()).await), 300);
     now.store(T0 - DAY, Ordering::SeqCst);
@@ -1135,6 +1185,7 @@ async fn a_clock_that_goes_back_a_day_cannot_stretch_a_pause() {
 
 #[tokio::test]
 async fn a_clock_that_goes_forward_a_day_ends_the_pause_and_empties_the_window() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     assert_eq!(limited(client.analytics(&r2_request()).await), 300);
     rec.set(good());
@@ -1151,6 +1202,7 @@ async fn a_clock_that_goes_forward_a_day_ends_the_pause_and_empties_the_window()
 
 #[tokio::test]
 async fn spending_stamped_later_than_now_counts_as_spent_now() {
+    log_buffer();
     let (client, rec, now) = setup(good());
     advance(&now, 1000);
     for _ in 0..33 {
@@ -1166,6 +1218,7 @@ async fn spending_stamped_later_than_now_counts_as_spent_now() {
 
 #[tokio::test]
 async fn two_refusals_in_flight_count_once() {
+    log_buffer();
     let (client, rec, now) = setup(limited_429());
     rec.gate(Some(Arc::new(Barrier::new(2))));
     let request = r2_request();

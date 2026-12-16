@@ -15,6 +15,7 @@ fn bin() -> Command {
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_CLIENT_ID");
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID");
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64");
+    c.env_remove(hub::secrets::CLOUDFLARE_TOKEN_VAR);
     c
 }
 

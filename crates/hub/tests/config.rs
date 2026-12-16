@@ -83,6 +83,56 @@ fn example_and_dev_configs_parse_and_validate() {
     }
 }
 
+/// An account id put together at run time: 32 lower-case hex characters.
+fn account() -> String {
+    "ab12".repeat(8)
+}
+
+fn with_cloudflare(id: &str) -> Result<Config, String> {
+    parse(&format!("{GOOD}[cloudflare]\naccount_id = \"{id}\"\n"))
+}
+
+#[test]
+fn cloudflare_is_optional_and_takes_an_account_id() {
+    assert!(parse(GOOD).unwrap().cloudflare.is_none());
+    let c = with_cloudflare(&account()).unwrap();
+    assert_eq!(c.cloudflare.unwrap().account_id, account());
+}
+
+#[test]
+fn a_bad_account_id_is_refused_with_fixed_text_that_does_not_echo_it() {
+    let good = account();
+    let bad = [
+        good[..31].to_string(),
+        format!("{good}a"),
+        good.to_uppercase(),
+        format!("{}g", &good[..31]),
+        String::new(),
+        format!("{} ", &good[..31]),
+        format!("{}é", &good[..30]),
+    ];
+    for id in bad {
+        let err = with_cloudflare(&id).unwrap_err();
+        assert_eq!(
+            err,
+            "cloudflare.account_id is not 32 lower-case hex characters"
+        );
+    }
+}
+
+#[test]
+fn a_token_key_in_the_cloudflare_table_is_refused_without_its_value() {
+    let err = parse(&format!(
+        "{GOOD}[cloudflare]\naccount_id = \"{}\"\ntoken = \"{SECRET}\"\n",
+        account()
+    ))
+    .unwrap_err();
+    assert!(err.contains("token"), "{err}");
+    assert!(!err.contains(SECRET) && !err.contains(&account()), "{err}");
+    let err = parse(&format!("{GOOD}[cloudflare]\n")).unwrap_err();
+    assert!(err.contains("account_id"), "{err}");
+}
+
 #[test]
 fn missing_file_is_an_error_naming_the_path() {
     let err = Config::load(std::path::Path::new("/nonexistent/hub.toml")).unwrap_err();

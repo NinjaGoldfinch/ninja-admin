@@ -77,6 +77,26 @@ pub const MIGRATIONS: &[&str] = &[
      CHECK ((outcome = 'pending') = (done_at_ms IS NULL)), \
      UNIQUE (request_id, state)) STRICT; \
      CREATE INDEX discord_outbox_pending ON discord_outbox (outcome, id);",
+    // Storage rollups (P4-02). One row for each bucket and each UTC hour, and
+    // one for each bucket and UTC day made from its hours. `bytes` and `objects`
+    // are NULL when Cloudflare sent no size for that hour. `operations` is a
+    // JSON object of action type to count. Times are milliseconds.
+    "CREATE TABLE storage_rollups (provider TEXT NOT NULL CHECK (provider IN ('r2')), \
+     bucket TEXT NOT NULL CHECK (length(bucket) BETWEEN 3 AND 80 AND bucket NOT GLOB '*[^a-z0-9_-]*'), \
+     grain TEXT NOT NULL CHECK (grain IN ('hour','day')), \
+     start_ms INTEGER NOT NULL CHECK (start_ms >= 0), \
+     end_ms INTEGER NOT NULL CHECK (end_ms > start_ms), \
+     hours INTEGER NOT NULL CHECK (hours BETWEEN 1 AND 24), \
+     bytes INTEGER CHECK (bytes IS NULL OR bytes >= 0), \
+     objects INTEGER CHECK (objects IS NULL OR objects >= 0), \
+     download_bytes INTEGER NOT NULL CHECK (download_bytes >= 0), \
+     upload_bytes INTEGER NOT NULL CHECK (upload_bytes >= 0), \
+     operations TEXT NOT NULL CHECK (length(operations) BETWEEN 2 AND 16384), \
+     updated_at_ms INTEGER NOT NULL, \
+     CHECK ((bytes IS NULL) = (objects IS NULL)), \
+     CHECK (grain = 'day' OR hours = 1), \
+     PRIMARY KEY (provider, bucket, grain, start_ms)) STRICT; \
+     CREATE INDEX storage_rollups_age ON storage_rollups (grain, start_ms);",
 ];
 
 /// One row of the `snapshots` table.

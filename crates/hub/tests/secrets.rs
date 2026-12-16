@@ -75,6 +75,7 @@ fn bin() -> Command {
         GITHUB_INSTALLATION_ID_VAR,
         GITHUB_APP_KEY_VAR,
         hub::secrets::SETUP_CODE_VAR,
+        hub::secrets::CLOUDFLARE_TOKEN_VAR,
     ] {
         c.env_remove(var);
     }
@@ -195,6 +196,145 @@ fn non_unicode_value_is_an_error_naming_the_variable() {
         .unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains(READ_TOKEN_VAR));
+}
+
+// ---- the Cloudflare analytics token (P4-02) ----
+
+const CF_TOKEN: &str = "cfat_PlantedCloudflareTokenMarker0123456789";
+
+fn cf_lookup(value: &str) -> impl Fn(&str) -> Option<String> + '_ {
+    move |k| (k == hub::secrets::CLOUDFLARE_TOKEN_VAR).then(|| value.to_string())
+}
+
+#[test]
+fn the_cloudflare_token_is_unset_blank_or_held_and_never_shown() {
+    use hub::secrets::CLOUDFLARE_TOKEN_VAR;
+    assert_eq!(CLOUDFLARE_TOKEN_VAR, "NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN");
+    let none = Secrets::from_lookup(|_| None).unwrap();
+    assert!(!none.cloudflare_token_set() && none.cloudflare_token().is_none());
+    let blank = Secrets::from_lookup(cf_lookup("  \n")).unwrap();
+    assert!(!blank.cloudflare_token_set());
+    let set = Secrets::from_lookup(cf_lookup(CF_TOKEN)).unwrap();
+    assert!(set.cloudflare_token_set() && set.cloudflare_token().is_some());
+    let shown = format!("{set:?} {:?}", set.cloudflare_token().unwrap());
+    assert!(
+        !shown.contains(CF_TOKEN) && !shown.contains("PlantedCloudflare"),
+        "{shown}"
+    );
+    assert!(shown.contains("cloudflare_token: <set>"), "{shown}");
+    assert!(format!("{none:?}").contains("cloudflare_token: <unset>"));
+}
+
+#[test]
+fn a_bad_cloudflare_token_is_an_error_naming_the_variable_and_never_the_value() {
+    use hub::secrets::CLOUDFLARE_TOKEN_VAR;
+    for bad in [
+        "has a space inside",
+        "tab\tinside",
+        "é-accent",
+        &"a".repeat(4097),
+    ] {
+        let err = Secrets::from_lookup(cf_lookup(bad)).expect_err("must fail");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(text.contains(CLOUDFLARE_TOKEN_VAR), "{text}");
+            assert!(!text.contains(bad) && !text.contains("4097"), "{text}");
+        }
+    }
+    // 4096 visible characters are fine.
+    assert!(
+        Secrets::from_lookup(cf_lookup(&"a".repeat(4096)))
+            .unwrap()
+            .cloudflare_token_set()
+    );
+}
+
+#[test]
+fn binary_check_says_only_whether_the_cloudflare_token_and_account_are_set() {
+    use hub::secrets::CLOUDFLARE_TOKEN_VAR;
+    let dir = common::test_dir("secrets_cf_bin");
+    let cfg = dir.join("hub.toml");
+    let id = "ab12".repeat(8);
+    for (table, value, want) in [
+        (
+            false,
+            None,
+            "Cloudflare token unset; Cloudflare account unset",
+        ),
+        (
+            false,
+            Some(CF_TOKEN),
+            "Cloudflare token set; Cloudflare account unset",
+        ),
+        (
+            true,
+            Some(CF_TOKEN),
+            "Cloudflare token set; Cloudflare account set",
+        ),
+        (true, None, "Cloudflare token unset; Cloudflare account set"),
+    ] {
+        let mut text = common::config_text(&dir.join("hub.sqlite3"));
+        if table {
+            text.push_str(&format!("[cloudflare]\naccount_id = \"{id}\"\n"));
+        }
+        fs::write(&cfg, text).unwrap();
+        let mut cmd = bin();
+        cmd.arg("--config")
+            .arg(&cfg)
+            .arg("--check")
+            .env("NINJA_ADMIN_HUB_LOG", "trace");
+        cmd.env_remove(CLOUDFLARE_TOKEN_VAR);
+        if let Some(v) = value {
+            cmd.env(CLOUDFLARE_TOKEN_VAR, v);
+        }
+        let o = cmd.output().unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(o.status.success() && all.contains(want), "{all}");
+        assert!(!all.contains(CF_TOKEN) && !all.contains(&id), "{all}");
+    }
+    // A bad value fails and names the variable, not the value.
+    fs::write(&cfg, common::config_text(&dir.join("hub.sqlite3"))).unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .env(CLOUDFLARE_TOKEN_VAR, "bad value with spaces")
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!o.status.success());
+    assert!(
+        all.contains(CLOUDFLARE_TOKEN_VAR) && !all.contains("bad value"),
+        "{all}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_cloudflare_token_is_an_error_naming_the_variable() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = common::test_dir("secrets_cf_non_unicode");
+    let cfg = dir.join("hub.toml");
+    fs::write(&cfg, common::config_text(&dir.join("hub.sqlite3"))).unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .env(
+            hub::secrets::CLOUDFLARE_TOKEN_VAR,
+            std::ffi::OsStr::from_bytes(b"\xff\xfe"),
+        )
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains(hub::secrets::CLOUDFLARE_TOKEN_VAR));
 }
 
 // ---- the GitHub App variables ----

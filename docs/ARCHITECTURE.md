@@ -126,10 +126,32 @@ line, never the webhook URL), `queued_at_ms`, `attempts`, `next_at_ms`,
 of them, a unique key on `(request_id, state)` and an index on `(outcome, id)`.
 Migrations only go forward: once a version with a new migration has run, an older binary refuses to
 start, so going back past it needs a copy of the database made before the deploy.
-The other tables are still proposed:
-
-- `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
-  for a limited time.
+Migration 7 (P4-02) adds `storage_rollups`, the stored form of a bucket's
+`StorageRecord`, kept because Cloudflare keeps analytics for a limited time. One
+row for each provider (`r2`), bucket, grain (`hour` or `day`) and start (the
+key), with `start_ms` and `end_ms`, `hours` (1 for an hour row, the count for a
+day row), `bytes` and `objects`, `download_bytes` and `upload_bytes`,
+`operations` (a JSON object of action type to count, at most 128 action types:
+the most requested stay, ties by name, the rest are dropped and counted in one
+warning) and `updated_at_ms`. Times are milliseconds and days are UTC days. The
+bucket name is 3 to 80 characters of `a-z`, `0-9`, `_` and `-`, because
+Cloudflare puts a jurisdiction prefix and an underscore before the name of a
+bucket in a jurisdiction (`eu_my-bucket`); the prefix is part of the name
+everywhere. `bytes` and `objects` are NULL, both or neither, when Cloudflare
+sent no storage row for that bucket in that hour: not known, which is not zero.
+A day row's `bytes` and `objects` are the largest of the hours that know them
+(NULL when none does), and its operations and egress are sums, saturating; a
+value above SQLite's integer range is stored as its largest. One write is one
+transaction: the hour's rows are replaced, that UTC day's rows are made again
+from the day's hour rows, the marker `cloudflare.r2.next_hour_ms` in `meta`
+moves, and rows past their keep time are deleted. **Proposed**, not agreed:
+hour rows are kept 14 days and day rows 400 days, counted from each row's start.
+The snapshot `cloudflare`/`r2` holds the newest whole hour that was read:
+`{"provider":"r2","start_ms","end_ms","buckets":[{"bucket","bytes","objects",
+"operations","operations_total","download_bytes","upload_bytes"}]}`, buckets
+sorted by name, `bytes` and `objects` null when not known. It holds no time from
+the hub's clock, so it changes only when the data does. No other table is
+proposed.
 
 ## What the hub never holds
 
@@ -160,6 +182,15 @@ The other tables are still proposed:
   memory: never in the config file, the database (the outbox holds the line's
   text only), a log line, an error, an audit row, a snapshot, `--check` output
   or a `Debug` output.
+- The Cloudflare analytics token outside memory (P4-02). It is read from
+  `NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN` (**Proposed** name) into an
+  `AnalyticsToken` and reaches one place, the `Authorization` header: never the
+  config file, the database, a log line, an error, a snapshot, `--check` output
+  (which says only `set` or `unset`) or a `Debug` output. The collector reads
+  Cloudflare's analytics datasets only and never lists a bucket's objects: the
+  hub holds no R2 or S3 key (D7), and the one query names no object dimension.
+  The account id is not a secret but is used in one place, the request's
+  `accountTag` variable, and is in no log line, error, row or snapshot.
 
 ## Collection intervals
 
@@ -169,7 +200,7 @@ The other tables are still proposed:
 | GitHub runs in progress | 5 seconds while a run the panel started is live. **Proposed**, not agreed. The P2-03 follower uses 5 seconds. |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds, agreed by the owner on 2026-12-14. The `history/` rows (P2-04) are read in the same sweep and add no interval. At start, each older entry read costs one status call and, when it has a job, one job call: at most 28 for each environment (14 entries, two calls each), once. Later, an entry whose status is `inactive`, `failure` or `error` with a finished job is settled and costs nothing; each older entry that never settles costs one conditional status call a sweep, and a 304 does not count against GitHub's limit. |
 | `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The limit of 20 seconds for each host's calls (`HOST_DEADLINE` in `collectors/hosts.rs`) is the hub's current value and is still **proposed**, not agreed. |
-| Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request. **Proposed**, not agreed. |
+| Cloudflare analytics | 5 minutes (P4-02), one GraphQL request of cost 3 for the three R2 datasets in each pass, stale after 15 minutes (three intervals). **Proposed**, not agreed: ARCHITECTURE's earlier "1 to 5 minutes" stays proposed until the owner agrees. A read is of the newest whole UTC hour, so a value is one to two hours old, and data that Cloudflare adds more than about 55 minutes after an hour ends is missed (the hour is read again each pass until it turns). At 5 minutes the hub spends 6 of the client's 100 queries in a window of 300 seconds. |
 
 ## The hub's API for the UI
 
@@ -203,7 +234,8 @@ it and a gate step fails when they are out of date.
     `ingest` key has no topic. For `board`, the keys that begin with `deploys/`
     are `deploys`, and any other `board` key has no topic. For `runs` (P2-03),
     the keys that begin with `run/` are `deploys`; the key is
-    `run/{service}/{env}`.
+    `run/{service}/{env}`. For `cloudflare` (P4-02), the key `r2` is `storage`
+    and any other `cloudflare` key has no topic.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -1003,6 +1035,9 @@ asked for first.
   `https_or_http()`, which is a builder method and not a feature.
 - For the hub, P2-05 adds no crate and changes no feature. The Discord client
   is a fourth wire over the same `hyper-util` and `hyper-rustls`.
+- For the hub, P4-02 adds no crate and changes no feature. The Cloudflare client
+  and the collector use what P4-01 used. The token reaches only the
+  `Authorization` header.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
   `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
   `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
@@ -1024,7 +1059,13 @@ still compiles. The OpenAPI crate is not chosen.
 - **Config file.** `--config <path>`, default `/etc/ninja-admin/hub.toml`.
   Keys: `server.listen`, `server.admin_listen` and `storage.database`, and the
   `[[service]]` tables of the registry (see below), which live in this file.
-  Unknown keys are errors. No key holds a secret, and an error names the key and the
+  The optional `[cloudflare]` table (P4-02) has one key, `account_id` (**Proposed**
+  name): exactly 32 lower-case hex characters, with a fixed error that never
+  holds the value. The Cloudflare collector starts only when the table and the
+  variable `NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN` are both set; with one of them the
+  hub logs one warning that names what is missing, and with neither it logs one
+  info line, and the hub runs as before. When the collector does not run, the
+  `cloudflare` snapshot is removed and the rollups stay. Unknown keys are errors. No key holds a secret, and an error names the key and the
   line but never prints the file's text. Examples: `config/hub.example.toml`
   and `config/hub.dev.toml`.
 - **Sign-in.** An optional `[auth]` table: `rp_id`, `origin` and `hosts` (see
@@ -1222,10 +1263,14 @@ deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
 ## The Cloudflare client (P4-01)
 
 The client reads Cloudflare's GraphQL Analytics API for the storage and traffic
-screens. It is not wired into the hub until P4-02. Every fixture it is tested
-with is hand-written from Cloudflare's pages: **no real answer has been seen**,
-and P4-02 should record one (trimmed, with placeholders) and correct the
-mapping where it guessed wrong.
+screens. P4-02 wires it in (see "What the hub stores" and "Collection
+intervals"). Every fixture it is tested with is hand-written from Cloudflare's
+pages: **no real answer has been seen**, and these are still guesses: the one
+hour window with no `datetime` dimension, the row limits (100, 1000 and 100),
+the empty bucket name, and how often storage rows appear (a bucket with none in
+an hour is stored with its size not known). A later task should record a real
+answer (trimmed, with placeholders) and correct the mapping where it guessed
+wrong.
 
 **The record.** `StorageRecord` (`crates/hub/src/storage.rs`) is one bucket over
 one period: provider (`R2`; B2 may follow), bucket, `bytes` (payload plus
@@ -1234,13 +1279,16 @@ metadata size, the largest value in the period), `objects` (the largest count),
 them, not split into pricing classes), `egress` and `period` (unix
 milliseconds, half open). Egress holds `download_bytes`, the egress the screens
 mean, and `upload_bytes` beside it. Both are a lower bound, because Cloudflare
-leaves out transfers under 100 KiB. The record is not serialised yet; P4-02
-decides the stored form. `r2_records` maps the three R2 datasets
+leaves out transfers under 100 KiB. Its stored form is `storage_rollups` (see
+"What the hub stores"). `r2_records` maps the three R2 datasets
 (`r2StorageAdaptiveGroups`, `r2OperationsAdaptiveGroups`,
 `r2BandwidthUsageAdaptiveGroups`) into records. A row whose `bucketName` is the
 empty string is skipped: **this is a guess**, that such a row is an operation
 on the account itself, such as listing buckets. A row with no `bucketName`, or
-a bad name, is an error. Requests are summed over every `actionStatus`. An
+a bad name, is an error. A name is R2's own rule (3 to 63 lower-case letters,
+digits and `-`) or, for a bucket in a jurisdiction, 2 to 16 lower-case letters,
+one `_` and then such a name (`eu_my-bucket`, from Cloudflare's metrics page);
+the prefix stays in the name. Requests are summed over every `actionStatus`. An
 error text names the dataset and the field and never holds a value from the
 answer.
 
@@ -1256,8 +1304,8 @@ no `X-Rate-Limit-Type`: the hub stays in Cloudflare's default per-user mode.
 
 **The token.** It is an analytics-read token (D7). The client cannot check what
 a token may do, so the owner must create it with Account Analytics read (and
-Zone Analytics read for P4-03) and nothing else, limited to his account and
-zones. It is held in memory in `AnalyticsToken`, which has no `Display`, no
+Zone Analytics read for P4-03) and nothing else, limited to the owner's account
+and zones. It is held in memory in `AnalyticsToken`, which has no `Display`, no
 `Serialize` and a redacted `Debug`. It reaches one place, the `Authorization`
 header. It is never in a log line, an error, the body or the URL. An error
 message inside a GraphQL answer is never kept: the answer's `extensions.code`
@@ -1270,7 +1318,7 @@ dataset nodes they apply to. `query_cost` counts the same way, so
 one). It reads only one form, and P4-02 and P4-03 must write their queries in
 it: a single `query` with the root field `viewer`, whose children are
 `accounts(filter: {accountTag: ...})` and `zones(filter: ...)` blocks. A
-`zones` filter is `{zoneTag: <one value>}`, or `{zoneTag_in: $name}` where
+`zones` filter is `{zoneTag: <one value>}` (a `$name` there must name a string), or `{zoneTag_in: $name}` where
 `variables[name]` is an array of 1 to 10 strings. Each block holds the dataset
 nodes; their arguments and selections are skipped by depth and never read. The
 cost is the sum of each block's scopes times its nodes. The client refuses,
@@ -1281,6 +1329,12 @@ with no filter or no dataset node or nested in another, any child of `viewer`
 other than `accounts` and `zones`, an `accounts` filter that is not a single
 `accountTag`, a `zones` filter in any other form, and unbalanced brackets or an
 unterminated string.
+
+**The scheme.** The wire compares the text of the parsed URI with the one fixed
+URL. The `http` crate lower-cases the scheme when it parses, so `HTTPS://` is
+the same URL and goes to the same fixed host: the wire cannot tell it apart and
+it does no harm. The host and the path keep their case, so an upper-case host
+or path is refused (tests pin both).
 
 **The budget and the back-off.** These numbers are the client's own safety
 values and are not owner decisions; the collection interval in "Collection

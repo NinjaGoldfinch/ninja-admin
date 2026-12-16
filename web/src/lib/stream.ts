@@ -33,7 +33,14 @@ export type EventSourceLike = {
 	readonly readyState: number;
 };
 
-export const TOPICS = ["repos", "services", "deploys", "hosts", "storage"];
+export const TOPICS = [
+	"repos",
+	"services",
+	"deploys",
+	"hosts",
+	"storage",
+	"traffic",
+];
 
 export type StreamStatus = "connecting" | "live" | "closed" | "signed_out";
 

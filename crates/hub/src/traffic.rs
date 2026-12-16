@@ -10,6 +10,7 @@
 //! writes: nothing in this module logs.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use rusqlite::params;
 use serde::Serialize;
@@ -51,7 +52,7 @@ impl StatusClasses {
 }
 
 /// One zone over one period.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TrafficRecord {
     /// The zone id: 32 lower-case hex characters.
     pub zone: String,
@@ -64,7 +65,7 @@ pub struct TrafficRecord {
 }
 
 /// One row of `traffic_rollups`, as read back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TrafficRow {
     pub zone: String,
     pub start_ms: i64,
@@ -79,6 +80,38 @@ pub struct TrafficRow {
     pub c4xx: i64,
     pub c5xx: i64,
     pub other: i64,
+}
+
+// Written by hand so a zone id never reaches a log line or a failed assertion.
+impl fmt::Debug for TrafficRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrafficRecord")
+            .field("zone", &format_args!("<set>"))
+            .field("requests", &self.requests)
+            .field("bytes", &self.bytes)
+            .field("statuses", &self.statuses)
+            .field("period", &self.period)
+            .finish()
+    }
+}
+
+impl fmt::Debug for TrafficRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrafficRow")
+            .field("zone", &format_args!("<set>"))
+            .field("start_ms", &self.start_ms)
+            .field("end_ms", &self.end_ms)
+            .field("hours", &self.hours)
+            .field("requests", &self.requests)
+            .field("bytes", &self.bytes)
+            .field("c1xx", &self.c1xx)
+            .field("c2xx", &self.c2xx)
+            .field("c3xx", &self.c3xx)
+            .field("c4xx", &self.c4xx)
+            .field("c5xx", &self.c5xx)
+            .field("other", &self.other)
+            .finish()
+    }
 }
 
 /// Writes one UTC hour, in one transaction:
@@ -330,5 +363,36 @@ mod tests {
         assert_eq!((s.c4xx, s.c5xx, s.other), (13, 17, 22));
         s.add(200, u64::MAX);
         assert_eq!(s.c2xx, u64::MAX);
+    }
+
+    #[test]
+    fn debug_shows_no_zone_id() {
+        let id = "0123456789abcdef".repeat(2);
+        let record = TrafficRecord {
+            zone: id.clone(),
+            requests: 1,
+            bytes: 2,
+            statuses: StatusClasses::default(),
+            period: Period::new(0, 1).unwrap(),
+        };
+        let row = TrafficRow {
+            zone: id.clone(),
+            start_ms: 0,
+            end_ms: 1,
+            hours: 1,
+            requests: 1,
+            bytes: 2,
+            c1xx: 0,
+            c2xx: 0,
+            c3xx: 0,
+            c4xx: 0,
+            c5xx: 0,
+            other: 0,
+        };
+        for text in [format!("{record:?}"), format!("{row:?}")] {
+            assert!(!text.contains(&id), "{text}");
+            assert!(!text.contains("0123456789abcdef"), "{text}");
+            assert!(text.contains("<set>"), "{text}");
+        }
     }
 }

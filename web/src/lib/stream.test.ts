@@ -44,6 +44,20 @@ describe("connectStream", () => {
 		expect(stream.item("github", "b")?.body).toBe(2);
 	});
 
+	test("a traffic event updates items", () => {
+		const { src, stream } = setup();
+		src.emit(
+			"traffic",
+			item("cloudflare", "zones", { zones: [] }, { topic: "traffic" }),
+		);
+		expect(stream.item("cloudflare", "zones")?.topic).toBe("traffic");
+		src.emit(
+			"traffic",
+			item("cloudflare", "zones", null, { topic: "traffic", removed: true }),
+		);
+		expect(stream.item("cloudflare", "zones")).toBeUndefined();
+	});
+
 	test("removed deletes the item, and a null body is kept", () => {
 		const { src, stream } = setup();
 		src.emit("repos", item("github", "a", null));

@@ -490,10 +490,10 @@ After: P4-01. Checked by: the gate.
 
 After: P4-02, P4-03. Checked by: the gate, then the owner with the real token.
 
-- [ ] Storage shows each bucket's size, object count and operations, with a
+- [x] Storage shows each bucket's size, object count and operations, with a
       trend from the rollups.
-- [ ] Traffic shows each zone's requests and bytes, with a trend.
-- [ ] Screenshot tests cover both from fixtures.
+- [x] Traffic shows each zone's requests and bytes, with a trend.
+- [x] Screenshot tests cover both from fixtures.
 
 ---
 
@@ -511,6 +511,7 @@ relying on one.
 | The GraphQL Analytics API allows 300 queries in five minutes by default for each user, counted as scopes times dataset nodes. | https://developers.cloudflare.com/analytics/graphql-api/limits/ | 2026-12-15 |
 | A bucket in a jurisdiction is named with the jurisdiction and an underscore before it (`eu_bucket-name`), also in the bandwidth dataset's `bucketName`; metrics can be queried for a maximum range of 31 days. | https://developers.cloudflare.com/r2/platform/metrics-analytics/ | 2026-12-16 |
 | An analytics token is made with Account API tokens, Create Token, Custom token, with the permission Account, Account Analytics, Read. | https://developers.cloudflare.com/analytics/graphql-api/getting-started/authentication/api-token-auth/ | 2026-12-16 |
+| Zone request analytics: `httpRequests1hGroups` with `sum { requests bytes responseStatusMap { edgeResponseStatus requests } }`, under `zones(filter: {zoneTag_in: ...})` (up to 10 zones), the zone filter taking a list. Not seen in a real answer. | https://developers.cloudflare.com/analytics/graphql-api/migration-guides/zone-analytics/ , https://developers.cloudflare.com/analytics/graphql-api/features/filtering/ and Cloudflare's GraphQL launch post | 2026-12-16 |
 | Tailscale node keys expire after 180 days by default; tagged devices do not expire. | https://tailscale.com/docs/features/access-control/key-expiry | 2026-12-08 |
 | Cloudflare Access sessions can last up to one month; the default is 24 hours. | https://developers.cloudflare.com/cloudflare-one/identity/users/session-management | 2026-12-08 |
 
@@ -527,4 +528,3 @@ spelling. Add no AI attribution of any kind to a commit, pull request or
 document. If the plan is unclear or contradicts itself, list the points in
 your reply and do not guess.
 ```
-| Zone request analytics: `httpRequests1hGroups` with `sum { requests bytes responseStatusMap { edgeResponseStatus requests } }`, under `zones(filter: {zoneTag_in: ...})` (up to 10 zones), the zone filter taking a list. Not seen in a real answer. | https://developers.cloudflare.com/analytics/graphql-api/migration-guides/zone-analytics/ , https://developers.cloudflare.com/analytics/graphql-api/features/filtering/ and Cloudflare's GraphQL launch post | 2026-12-16 |

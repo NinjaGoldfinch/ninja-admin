@@ -353,7 +353,9 @@ fn whole(value: &Value, label: &str) -> Result<u64, SourceError> {
 ///   class of its `edgeResponseStatus` (see
 ///   [`StatusClasses::add`](crate::traffic::StatusClasses::add)). A null or
 ///   missing `responseStatusMap` is empty.
-/// - A zone in the answer with no rows is a record of zeros: no traffic.
+/// - A zone in the answer with no rows is a record of zeros: no traffic. A
+///   missing `httpRequests1hGroups` is no rows; one that is present but not a
+///   list (`null` included) is [`SourceError::Malformed`].
 /// - A zone that was asked but is not in the answer has no record. It is
 ///   counted, and nothing is stored for it.
 ///
@@ -389,7 +391,12 @@ pub fn zone_records(
             statuses: StatusClasses::default(),
             period,
         };
-        for row in entry[ZONE_REQUESTS].as_array().into_iter().flatten() {
+        let groups: &[Value] = match entry.get(ZONE_REQUESTS) {
+            None => &[],
+            Some(Value::Array(rows)) => rows,
+            Some(_) => return Err(bad(ZONE_REQUESTS, ZONE_REQUESTS, "is not a list")),
+        };
+        for row in groups {
             let requests = required_number(ZONE_REQUESTS, row, "sum", "requests", "sum.requests")?;
             let bytes = required_number(ZONE_REQUESTS, row, "sum", "bytes", "sum.bytes")?;
             record.requests = record.requests.saturating_add(requests);

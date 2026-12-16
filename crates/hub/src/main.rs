@@ -131,8 +131,13 @@ fn main() -> ExitCode {
         } else {
             "unset"
         };
+        let discord = if secrets.discord_webhook_set() {
+            "set"
+        } else {
+            "unset"
+        };
         println!(
-            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract",
+            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}",
             config.services.len()
         );
         return ExitCode::SUCCESS;

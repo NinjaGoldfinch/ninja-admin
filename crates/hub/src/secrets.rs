@@ -23,6 +23,9 @@ pub const GITHUB_INSTALLATION_ID_VAR: &str = "NINJA_ADMIN_HUB_GITHUB_INSTALLATIO
 /// single lines).
 pub const GITHUB_APP_KEY_VAR: &str = "NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64";
 
+/// The Discord webhook URL for deploy lines. Optional: unset means no lines.
+pub const DISCORD_WEBHOOK_VAR: &str = "NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL";
+
 const GITHUB_VARS: [&str; 3] = [
     GITHUB_CLIENT_ID_VAR,
     GITHUB_INSTALLATION_ID_VAR,
@@ -38,6 +41,69 @@ pub struct Secrets {
     github_app: Option<GitHubApp>,
     /// One `read` token for each service that has an `admin_url`, by name.
     service_tokens: HashMap<String, ServiceToken>,
+    discord_webhook: Option<DiscordWebhook>,
+}
+
+/// The Discord webhook: its id and token, checked at start. The URL the hub
+/// posts to is always built from the two as
+/// `https://discord.com/api/webhooks/{id}/{token}?wait=true`, so a value that
+/// named `discordapp.com` is still sent to `discord.com`. It has no `Display`,
+/// no `Serialize`, no comparison with text and no derived `Debug`.
+#[derive(Clone)]
+pub struct DiscordWebhook {
+    id: String,
+    token: String,
+}
+
+/// The longest id (digits of a `u64`) and the token's length range.
+const WEBHOOK_ID_MAX: usize = 20;
+const WEBHOOK_TOKEN_LEN: std::ops::RangeInclusive<usize> = 32..=128;
+
+impl DiscordWebhook {
+    /// Parses a webhook URL: trimmed, `https`, host `discord.com` or
+    /// `discordapp.com` in lower case, the path `/api/webhooks/{id}/{token}` and
+    /// nothing else (no port, user, query, fragment or trailing slash). The
+    /// error is fixed text and never holds the value.
+    pub fn parse(value: &str) -> Result<DiscordWebhook, SecretsReason> {
+        let value = value.trim();
+        let rest = [
+            "https://discord.com/api/webhooks/",
+            "https://discordapp.com/api/webhooks/",
+        ]
+        .iter()
+        .find_map(|p| value.strip_prefix(p))
+        .ok_or(SecretsReason::BadWebhook)?;
+        let (id, token) = rest.split_once('/').ok_or(SecretsReason::BadWebhook)?;
+        let id_ok = (1..=WEBHOOK_ID_MAX).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && id.parse::<u64>().is_ok_and(|n| n > 0);
+        let token_ok = WEBHOOK_TOKEN_LEN.contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if id_ok && token_ok {
+            Ok(DiscordWebhook {
+                id: id.to_string(),
+                token: token.to_string(),
+            })
+        } else {
+            Err(SecretsReason::BadWebhook)
+        }
+    }
+
+    /// The URL of the one request builder. Nothing else may call it.
+    pub(crate) fn expose_url(&self) -> String {
+        format!(
+            "https://discord.com/api/webhooks/{}/{}?wait=true",
+            self.id, self.token
+        )
+    }
+}
+
+impl fmt::Debug for DiscordWebhook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DiscordWebhook(<redacted>)")
+    }
 }
 
 /// A service's `read` token. It has no `Debug` that prints it and no
@@ -128,6 +194,8 @@ pub enum SecretsReason {
     BadKey,
     /// Not 64 hex characters.
     BadDigest,
+    /// Not a Discord webhook URL of the expected form.
+    BadWebhook,
 }
 
 impl fmt::Display for SecretsReason {
@@ -142,6 +210,9 @@ impl fmt::Display for SecretsReason {
             SecretsReason::NotDigits => f.write_str("is not a number above zero in digits"),
             SecretsReason::BadKey => f.write_str("is not a base64 line of a usable RSA key"),
             SecretsReason::BadDigest => f.write_str("is not 64 hex characters"),
+            SecretsReason::BadWebhook => f.write_str(
+                "is not a Discord webhook URL of the form https://discord.com/api/webhooks/<ID>/<TOKEN>",
+            ),
         }
     }
 }
@@ -175,6 +246,7 @@ impl Secrets {
             setup_code: setup_code(&lookup)?,
             github_app: github_app(&lookup)?,
             service_tokens: HashMap::new(),
+            discord_webhook: discord_webhook(&lookup)?,
         })
     }
 
@@ -182,6 +254,7 @@ impl Secrets {
         for variable in [READ_TOKEN_VAR, SETUP_CODE_VAR]
             .into_iter()
             .chain(GITHUB_VARS)
+            .chain([DISCORD_WEBHOOK_VAR])
         {
             if std::env::var_os(variable).is_some_and(|v| v.to_str().is_none()) {
                 return Err(SecretsError {
@@ -266,6 +339,15 @@ impl Secrets {
         self.github_app.as_ref()
     }
 
+    /// The Discord webhook, when its variable is set.
+    pub fn discord_webhook(&self) -> Option<&DiscordWebhook> {
+        self.discord_webhook.as_ref()
+    }
+
+    pub fn discord_webhook_set(&self) -> bool {
+        self.discord_webhook.is_some()
+    }
+
     pub fn tokens(&self) -> Tokens {
         self.tokens.clone()
     }
@@ -297,6 +379,17 @@ impl fmt::Debug for Secrets {
                 ),
             )
             .field("github_app", &format_args!("{app}"))
+            .field(
+                "discord_webhook",
+                &format_args!(
+                    "{}",
+                    if self.discord_webhook.is_some() {
+                        "<set>"
+                    } else {
+                        "<unset>"
+                    }
+                ),
+            )
             .field(
                 "service_tokens",
                 &format_args!("{} set", self.service_tokens.len()),
@@ -368,4 +461,20 @@ fn setup_code(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<[u8; 32
         *byte = u8::try_from(nibble(pair[0])? * 16 + nibble(pair[1])?).map_err(|_| bad())?;
     }
     Ok(Some(out))
+}
+
+/// The Discord webhook: unset or blank is `None`. A value that is not a webhook
+/// URL is an error that names the variable and never holds the value.
+fn discord_webhook(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<DiscordWebhook>, SecretsError> {
+    let Some(value) = lookup(DISCORD_WEBHOOK_VAR).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    DiscordWebhook::parse(&value)
+        .map(Some)
+        .map_err(|reason| SecretsError {
+            variable: DISCORD_WEBHOOK_VAR,
+            reason,
+        })
 }

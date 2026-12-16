@@ -11,6 +11,7 @@ pub mod config;
 pub mod db;
 pub mod deploy_checks;
 pub mod dispatch;
+pub mod notify;
 pub mod registry;
 pub mod routes;
 pub mod secrets;
@@ -30,7 +31,7 @@ use crate::collectors::hosts::{self as hosts_collector, HostsCollector};
 use crate::config::Config;
 use crate::db::Db;
 use crate::registry::{Service, service_token_var};
-use crate::secrets::{READ_TOKEN_VAR, Secrets};
+use crate::secrets::{DISCORD_WEBHOOK_VAR, READ_TOKEN_VAR, Secrets};
 use crate::sources::contract_http::HttpContractService;
 use crate::sources::github_rest::RestGitHub;
 use crate::sources::https::HttpsTransport;
@@ -57,6 +58,7 @@ pub struct Hub {
     pub dispatch: Arc<dispatch::Dispatch>,
     /// The sign-in state, when `[auth]` is set.
     pub auth: Option<Arc<auth::Auth>>,
+    discord: Option<notify::Sender>,
     board: Option<board::Deriver>,
     pump: Option<stream::Pump>,
     github: Option<RealCollector>,
@@ -83,6 +85,12 @@ impl Hub {
         self.hosts.is_some()
     }
 
+    /// Whether `startup` built the Discord sender, that is, whether the
+    /// webhook variable is set.
+    pub fn runs_discord(&self) -> bool {
+        self.discord.is_some()
+    }
+
     /// The services the GitHub collector was given, `None` when it does not
     /// run.
     pub fn github_services(&self) -> Option<&[ServiceRepo]> {
@@ -98,6 +106,9 @@ impl Hub {
         }
         if let Some(pump) = self.pump.take() {
             stream::spawn(pump);
+        }
+        if let Some(sender) = self.discord.take() {
+            tokio::spawn(notify::run_sender(Arc::new(sender), stop.clone()));
         }
         if self.dispatch.has_backend() {
             tokio::spawn(dispatch::run_follower(self.dispatch.clone(), stop.clone()));
@@ -239,8 +250,29 @@ pub fn startup_with_backend(
     };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     let clock_for_audit = clock.clone();
-    let dispatch =
-        dispatch::Dispatch::new(db.clone(), clock.clone(), config.services.clone(), backend);
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let discord = match secrets.discord_webhook() {
+        Some(webhook) => {
+            tracing::info!("Discord lines are on");
+            Some(notify::Sender::new(
+                db.clone(),
+                webhook.clone(),
+                clock.clone(),
+                wake.clone(),
+            ))
+        }
+        None => {
+            tracing::info!("{DISCORD_WEBHOOK_VAR} is not set: no Discord lines");
+            None
+        }
+    };
+    let dispatch = dispatch::Dispatch::with_lines(
+        db.clone(),
+        clock.clone(),
+        config.services.clone(),
+        backend,
+        discord.is_some().then_some(wake),
+    );
     let live = dispatch.resume(now_ms)?;
     if live > 0 {
         tracing::info!(live, "following deploy runs left from before the stop");
@@ -287,6 +319,7 @@ pub fn startup_with_backend(
         db,
         feed,
         dispatch,
+        discord,
         board: Some(board),
         pump: Some(pump),
         github,

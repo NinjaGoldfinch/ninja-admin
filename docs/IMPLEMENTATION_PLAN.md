@@ -375,10 +375,10 @@ step-up is the approval). Checked by: the gate.
 Read: the factory's `src/factory/notify.py` for the outbox pattern. After:
 P2-03. Checked by: the gate.
 
-- [ ] A deploy that goes live, fails or rolls back queues one line in the
+- [x] A deploy that goes live, fails or rolls back queues one line in the
       outbox, keyed so that it is sent once.
-- [ ] The sender retries with a pause and never blocks a deploy.
-- [ ] The webhook address is a secret and never appears in a log or audit row.
+- [x] The sender retries with a pause and never blocks a deploy.
+- [x] The webhook address is a secret and never appears in a log or audit row.
 
 ## P2-06 A real deploy
 

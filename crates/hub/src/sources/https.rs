@@ -6,8 +6,8 @@
 //! keeps the installation token and the `ETag` store, and maps answers. It
 //! talks to the network only through the small [`Wire`] seam, so tests run it
 //! over a double with no connection. [`HyperWire`] is the thin layer that
-//! alone opens sockets, with [`ServiceWire`] and [`CloudflareWire`]. They are
-//! the only code in the hub that names a hyper client.
+//! alone opens sockets, with [`ServiceWire`], [`CloudflareWire`] and
+//! [`DiscordWire`]. They are the only code in the hub that names a hyper client.
 //!
 //! - GitHub's base URL is the constant [`BASE`]: no config key, no environment
 //!   variable, HTTPS only, and no redirect is followed. The roots are the
@@ -22,6 +22,12 @@
 //!   fixed text, any request that is not a POST to exactly that URL. HTTPS
 //!   only, the compiled-in roots, HTTP/1, no proxy and no redirect, with its
 //!   own total timeout and body cap.
+//! - [`DiscordWire`] is a fourth client with its own pool, for the deploy lines
+//!   (P2-05). Before it builds anything it refuses, with fixed text that does
+//!   not echo the URI, any request that is not a POST to
+//!   `https://discord.com/api/webhooks/{id}/{token}?wait=true`. HTTPS only, the
+//!   compiled-in roots, HTTP/1, no proxy and no redirect, with its own
+//!   timeouts and a small body cap.
 //! - A path is joined to the base as plain text, never with URL-join rules,
 //!   after a check that it begins with exactly one `/` and holds printable
 //!   ASCII only.
@@ -628,6 +634,12 @@ pub const CLOUDFLARE: Peer = Peer {
     possessive: "Cloudflare's",
 };
 
+/// Discord.
+pub const DISCORD: Peer = Peer {
+    name: "Discord",
+    possessive: "Discord's",
+};
+
 /// The error for a failure to connect, to verify TLS or to send.
 fn cannot_reach(peer: Peer) -> SourceError {
     SourceError::Unavailable(format!("cannot reach {}", peer.name))
@@ -869,6 +881,113 @@ impl Wire for CloudflareWire {
                 .map_err(|_| cannot_reach(CLOUDFLARE))?;
             let (parts, body) = response.into_parts();
             let body = read_capped_from(CLOUDFLARE, body, CLOUDFLARE_MAX_BODY).await?;
+            Ok(RawAnswer {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                body,
+            })
+        })
+        .await
+    }
+}
+
+/// The Discord wire's connect timeout.
+pub const DISCORD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The Discord wire's total timeout, for the connection, the request and the
+/// body.
+pub const DISCORD_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// The largest Discord answer read. It is read and dropped.
+pub const DISCORD_MAX_BODY: usize = 64 * 1024;
+
+const DISCORD_PREFIX: &str = "https://discord.com/api/webhooks/";
+const DISCORD_QUERY: &str = "?wait=true";
+
+/// The connection to Discord's webhook API: HTTPS only, HTTP/1, its own pool,
+/// no proxy and no redirect (the legacy client follows none). It sends the
+/// deploy line POST and nothing else.
+///
+/// The webhook's secret token is in the URL path. hyper-util 0.1.21's legacy
+/// client logs no path for an absolute URI (its events print the scheme and
+/// authority, a host, a port, a socket address and error text), and hyper and
+/// rustls log nothing through `tracing` in this build. That holds only because
+/// [`check_discord_request`] refuses any URI that is not absolute before the
+/// client sees it. An upgrade of hyper-util needs that read again.
+pub struct DiscordWire {
+    client: Client<Connector, Full<Bytes>>,
+}
+
+impl Default for DiscordWire {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Not derived: nothing of the wire is printed.
+impl fmt::Debug for DiscordWire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DiscordWire(<Discord>)")
+    }
+}
+
+impl DiscordWire {
+    /// Opens no connection until the first request and needs no running
+    /// runtime to be built.
+    pub fn new() -> Self {
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(DISCORD_CONNECT_TIMEOUT));
+        let https = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_only()
+            .enable_http1()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build(https);
+        Self { client }
+    }
+}
+
+/// Refuses, with fixed text that does not echo the URI, a request that is not
+/// a POST to exactly `https://discord.com/api/webhooks/{id}/{token}?wait=true`,
+/// with an id of 1 to 20 digits and a token of 32 to 128 characters of
+/// `A-Za-z0-9_-`. The text is compared, not the parsed `Uri`.
+pub fn check_discord_request(request: &Request<Vec<u8>>) -> Result<(), SourceError> {
+    let uri = request.uri().to_string();
+    let ok = request.method() == Method::POST
+        && uri
+            .strip_prefix(DISCORD_PREFIX)
+            .and_then(|r| r.strip_suffix(DISCORD_QUERY))
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(id, token)| {
+                (1..=20).contains(&id.len())
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                    && (32..=128).contains(&token.len())
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            });
+    if ok {
+        Ok(())
+    } else {
+        Err(fixed("the Discord wire sends only its webhook POST"))
+    }
+}
+
+impl Wire for DiscordWire {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<RawAnswer, SourceError> {
+        check_discord_request(&request)?;
+        let (parts, body) = request.into_parts();
+        let request = Request::from_parts(parts, Full::new(Bytes::from(body)));
+        with_timeout_from(DISCORD, DISCORD_TOTAL_TIMEOUT, async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|_| cannot_reach(DISCORD))?;
+            let (parts, body) = response.into_parts();
+            let body = read_capped_from(DISCORD, body, DISCORD_MAX_BODY).await?;
             Ok(RawAnswer {
                 status: parts.status.as_u16(),
                 headers: parts.headers,

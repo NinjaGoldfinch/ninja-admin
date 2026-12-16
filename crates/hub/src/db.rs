@@ -60,6 +60,23 @@ pub const MIGRATIONS: &[&str] = &[
      created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
      CREATE UNIQUE INDEX dispatches_one_live ON dispatches (service, env) \
      WHERE state IN ('dispatching','queued','waiting','deploying');",
+    // Discord lines (P2-05). One line for each final state of a dispatch the
+    // panel started, queued in the transaction that changes the state. `body`
+    // is the rendered line only: the webhook URL is never stored. Times are
+    // milliseconds.
+    "CREATE TABLE discord_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+     request_id TEXT NOT NULL \
+     CHECK (length(request_id) BETWEEN 16 AND 64 AND request_id NOT GLOB '*[^A-Za-z0-9-]*'), \
+     state TEXT NOT NULL CHECK (state IN ('live','failed','rolled_back')), \
+     body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 2000), \
+     queued_at_ms INTEGER NOT NULL, \
+     attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0), \
+     next_at_ms INTEGER NOT NULL, \
+     outcome TEXT NOT NULL DEFAULT 'pending' CHECK (outcome IN ('pending','sent','given_up')), \
+     done_at_ms INTEGER, \
+     CHECK ((outcome = 'pending') = (done_at_ms IS NULL)), \
+     UNIQUE (request_id, state)) STRICT; \
+     CREATE INDEX discord_outbox_pending ON discord_outbox (outcome, id);",
 ];
 
 /// One row of the `snapshots` table.

@@ -372,19 +372,21 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_four_are_unchanged_and_migration_five_is_the_dispatches_table() {
+fn entries_one_to_five_are_unchanged_and_migration_six_is_the_discord_outbox() {
     // The digests of entries 1 to 4 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
         "02447895c85970b121c59536bac9c920ee8c6b944cf97a8e723dc17877b717bf",
         "eb24f77d7f25fd91a813d44f7b4877ca92917ec455949c6652f1c07a05d3827c",
         "fad44c13c83a496061eeb761cfc8601056064b8a9474572c96325befa7cb54f4",
+        "5b78bf09a317ee4ef0e09918d6ced7ddebc28fb0eb3cef2f314fa7ee6edae172",
     ];
-    assert_eq!(MIGRATIONS.len(), 5);
-    let have: Vec<String> = MIGRATIONS[..4].iter().map(|m| sha256_hex_of(m)).collect();
+    assert_eq!(MIGRATIONS.len(), 6);
+    let have: Vec<String> = MIGRATIONS[..5].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
     assert!(MIGRATIONS[4].starts_with("CREATE TABLE dispatches "));
+    assert!(MIGRATIONS[5].starts_with("CREATE TABLE discord_outbox "));
 }
 
 #[test]
@@ -409,7 +411,7 @@ fn migration_five_applies_on_a_version_four_file_and_keeps_what_it_holds() {
         .unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
     assert_eq!(db.passkey_count().unwrap(), 1);
     let c = Connection::open(&path).unwrap();
     let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
@@ -538,4 +540,65 @@ fn forgetting_passkeys_keeps_the_audit_rows() {
         })
         .unwrap();
     assert_eq!(n, 1);
+}
+
+#[test]
+fn migration_six_applies_on_a_version_five_file_and_keeps_the_dispatches() {
+    let dir = common::test_dir("db_outbox_migrate");
+    let path = dir.join("hub.sqlite3");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrate_with(&mut c, &MIGRATIONS[..5]).unwrap();
+        assert_eq!(version(&c), 5);
+        c.execute(
+            "INSERT INTO dispatches (request_id, service, env, version, state, run_id, \
+             created_at_ms, updated_at_ms) VALUES ('req-0000000000000001', 'svc', 'staging', \
+             'v1.0.0', 'live', 5, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 6);
+    let c = Connection::open(&path).unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM dispatches"), 1);
+    assert_eq!(n("SELECT count(*) FROM discord_outbox"), 0);
+}
+
+#[test]
+fn the_outbox_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_outbox_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let insert = |id: &str, state: &str, body: &str| {
+        c.execute(
+            "INSERT INTO discord_outbox (request_id, state, body, queued_at_ms, next_at_ms) \
+             VALUES (?1, ?2, ?3, 1, 1)",
+            rusqlite::params![id, state, body],
+        )
+    };
+    let id = |n: u32| format!("req-{n:016}");
+    assert!(insert(&id(1), "live", "a line").is_ok());
+    // One row for each request id and state.
+    assert!(insert(&id(1), "live", "again").is_err());
+    assert!(insert(&id(1), "failed", "another state").is_ok());
+    assert!(insert("short", "live", "x").is_err());
+    assert!(insert("has_underscore_0123456789", "live", "x").is_err());
+    assert!(insert(&id(2), "queued", "x").is_err());
+    assert!(insert(&id(2), "refused", "x").is_err());
+    assert!(insert(&id(2), "live", "").is_err());
+    assert!(insert(&id(2), "live", &"x".repeat(2001)).is_err());
+    assert!(insert(&id(2), "rolled_back", &"x".repeat(2000)).is_ok());
+    let update = |sql: &str| c.execute(sql, []);
+    assert!(update("UPDATE discord_outbox SET attempts = -1 WHERE id = 1").is_err());
+    assert!(update("UPDATE discord_outbox SET outcome = 'other' WHERE id = 1").is_err());
+    // A done row has a time and a pending row has none.
+    assert!(update("UPDATE discord_outbox SET outcome = 'sent' WHERE id = 1").is_err());
+    assert!(update("UPDATE discord_outbox SET done_at_ms = 5 WHERE id = 1").is_err());
+    assert!(
+        update("UPDATE discord_outbox SET outcome = 'given_up', done_at_ms = 5 WHERE id = 1")
+            .is_ok()
+    );
 }

@@ -246,6 +246,48 @@ is still on the host if it is one of the last five, so it only activates it.
 ninja-deploy also rolls back on its own when a new release fails its health
 check.
 
+## Discord lines
+
+The hub can post one line to a Discord channel when a deploy you started from
+the panel goes live, fails or rolls back. It is optional: with no webhook the
+hub makes no lines.
+
+1. In Discord, open the server's settings, then Integrations > Webhooks > New
+   webhook. Pick a text channel, name the webhook, and use "Copy Webhook URL".
+   The URL looks like `https://discord.com/api/webhooks/<WEBHOOK_ID>/<WEBHOOK_TOKEN>`.
+2. Add one line to `/etc/ninja-admin/env` with an editor, as root, so that the
+   URL stays out of the shell history (do not use `echo`):
+
+   ```text
+   NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL=<the webhook URL>
+   ```
+
+3. Restart the hub: `systemctl restart ninja-admin-hub`. This release adds
+   database migration 6, so copy `/var/lib/ninja-admin/hub.sqlite3*` before the
+   first deploy of it.
+4. Check that the hub reads it. `--check` never prints the URL:
+
+   ```sh
+   systemd-run --pipe --wait -p User=ninja-admin -p EnvironmentFile=/etc/ninja-admin/env \
+     /srv/ninja-admin-hub/current/ninja-admin-hub --check --config /etc/ninja-admin/hub.toml
+   ```
+
+   The line ends with `Discord webhook set`. A value that is not a Discord
+   webhook URL stops the hub at start and the error names the variable only.
+5. To test, deploy a service to staging from the Deploys screen. One line
+   appears in the channel when the run goes live, and only one.
+   `journalctl -u ninja-admin-hub -n 50` shows "Discord lines are on" and no
+   URL.
+
+A line is sent at least once: if the hub stops at the wrong moment, the same
+line can appear twice. A line that Discord does not accept is tried again for
+about 90 minutes and then given up; a line older than 2 hours is never sent. If
+Discord answers 401, 403 or 404, the webhook was deleted or is wrong: no more
+lines are sent until you fix the URL and restart the hub.
+
+Anyone who has the URL can post to the channel. If it leaks, delete the webhook
+in Discord and make a new one.
+
 ## Your own domain
 
 By default the hub is reached at `https://<HUB_NAME>.<TAILNET>.ts.net` through

@@ -231,25 +231,34 @@ pub fn start_hub(
     backend: &Arc<FakeBackend>,
     services: &str,
 ) -> hub::Hub {
+    start_hub_with_secrets(path, clock, backend, services, &secrets_with_setup_code())
+}
+
+pub fn start_hub_with_secrets(
+    path: &std::path::Path,
+    clock: &Arc<TestClock>,
+    backend: &Arc<FakeBackend>,
+    services: &str,
+    secrets: &hub::secrets::Secrets,
+) -> hub::Hub {
     let text = config_text(path) + &auth_config_text() + services;
     let config = Config::parse(&text, "t").unwrap();
     let b: Arc<dyn Backend> = backend.clone();
-    hub::startup_with_backend(
-        &config,
-        &secrets_with_setup_code(),
-        clock.clone(),
-        FakeRandom::new(),
-        Some(b),
-    )
-    .unwrap()
+    hub::startup_with_backend(&config, secrets, clock.clone(), FakeRandom::new(), Some(b)).unwrap()
 }
 
 impl Rig {
     pub async fn new(name: &str) -> Rig {
+        Rig::with_secrets(name, &secrets_with_setup_code()).await
+    }
+
+    /// A rig whose hub starts with the given secrets (they must hold the
+    /// test's setup code, so that sign-in works).
+    pub async fn with_secrets(name: &str, secrets: &hub::secrets::Secrets) -> Rig {
         let path = super::test_dir(name).join("hub.sqlite3");
         let clock = TestClock::new(T0);
         let backend = FakeBackend::new();
-        let hub = start_hub(&path, &clock, &backend, SERVICES);
+        let hub = start_hub_with_secrets(&path, &clock, &backend, SERVICES, secrets);
         let cookie = sign_in(&hub).await;
         let rig = Rig {
             hub,
@@ -264,8 +273,18 @@ impl Rig {
 
     /// A new hub on the same file and clock, as after a restart.
     pub fn reopen(&self, backend: &Arc<FakeBackend>, services: &str) -> Rig {
+        self.reopen_with(backend, services, &secrets_with_setup_code())
+    }
+
+    /// [`reopen`](Self::reopen) with the given secrets.
+    pub fn reopen_with(
+        &self,
+        backend: &Arc<FakeBackend>,
+        services: &str,
+        secrets: &hub::secrets::Secrets,
+    ) -> Rig {
         Rig {
-            hub: start_hub(&self.path, &self.clock, backend, services),
+            hub: start_hub_with_secrets(&self.path, &self.clock, backend, services, secrets),
             clock: self.clock.clone(),
             backend: backend.clone(),
             path: self.path.clone(),

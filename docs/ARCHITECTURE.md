@@ -118,15 +118,18 @@ user handle is in `meta` under `auth.user_handle`. Migration 4 (P2-01) adds
 `at_ms`, `who`, `route`, `action`, `outcome`, `reason`, `status` and `summary`,
 with checks on the outcome, the reason and the sizes, and an index on `(action,
 outcome, who IS NULL, id)` for the retention rule. `who` is the passkey's row id
-and has no foreign key, so rows outlive `--forget-passkeys`. Migrations only go
-forward: once a version with a new migration has run, an older binary refuses to
+and has no foreign key, so rows outlive `--forget-passkeys`. Migration 6 (P2-05)
+adds `discord_outbox` (see "Discord lines (P2-05)"): `id` (autoincrement),
+`request_id`, `state` (`live`, `failed` or `rolled_back`), `body` (the rendered
+line, never the webhook URL), `queued_at_ms`, `attempts`, `next_at_ms`,
+`outcome` (`pending`, `sent` or `given_up`) and `done_at_ms`, with checks on all
+of them, a unique key on `(request_id, state)` and an index on `(outcome, id)`.
+Migrations only go forward: once a version with a new migration has run, an older binary refuses to
 start, so going back past it needs a copy of the database made before the deploy.
 The other tables are still proposed:
 
 - `rollups`: hourly and daily summaries, kept because Cloudflare keeps analytics
   for a limited time.
-- `notifications`: an outbox for Discord lines, with a unique event key so that
-  a retry never sends twice.
 
 ## What the hub never holds
 
@@ -151,6 +154,12 @@ The other tables are still proposed:
   GET. Until the owner gives the App Actions write, the token request is
   refused, and the hub says so with one fixed text ("the GitHub App cannot
   start workflows yet"), audits it and does not retry.
+- A Discord webhook URL outside memory (P2-05). Its token is in the URL path, so
+  anyone who has the URL can post to the channel. The hub reads it from
+  `NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL` and holds only its id and token, in
+  memory: never in the config file, the database (the outbox holds the line's
+  text only), a log line, an error, an audit row, a snapshot, `--check` output
+  or a `Debug` output.
 
 ## Collection intervals
 
@@ -256,7 +265,10 @@ it and a gate step fails when they are out of date.
   rotated by hand.
 - **Secrets.** Read from a root-owned environment file into memory. Never in the
   repository, the config file, a log line or the audit log, not even partly.
-  Examples use obvious placeholders such as `<ACCOUNT_ID>`.
+  Examples use obvious placeholders such as `<ACCOUNT_ID>`. The Discord webhook
+  URL (`NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL`, P2-05) is one of these secrets: it
+  is checked at start, held in a type with no `Display` and a redacted `Debug`,
+  and `--check` says only whether it is set.
 - **Audit.** Every write route records who, what, the request, and whether it
   was refused (P2-01, table `audit`, migration 4). One row for each request on a
   declared write route, whatever happens, refusals by the guard (`421`, `401`,
@@ -770,6 +782,90 @@ in its own task, so a client that goes away cannot drop it.
   the budget of 30 rows a minute, the 10 token requests a minute, the answer
   statuses and bodies, the state `lost` and the source `runs`.
 
+### Discord lines (P2-05)
+
+When a deploy the panel started reaches `live`, `failed` or `rolled_back`, the
+hub queues one line for a Discord channel and a separate task sends it. Lines
+for deploys the panel did not start are not made. Nothing here is on the stream
+or in the UI.
+
+- **The outbox.** Table `discord_outbox` (migration 6), unique on `(request_id,
+  state)`. The follower queues the line in the same transaction as the state
+  change (`Db::dispatch_set_final`): the guarded `UPDATE` first, and only when
+  exactly one row changed, an `INSERT ... ON CONFLICT (request_id, state) DO
+  NOTHING`. So a pass that repeats, a restart or a second call queues nothing
+  more, and a run has at most one line for each final state. The state change
+  wins: if the insert fails, the run is still final, the follower logs one fixed
+  error line ("a Discord line cannot be queued") and no line exists. Nothing is
+  queued by `dispatch_answered`, by the recovery of a stop, for `refused` or
+  `lost`, or for a row whose update changed nothing. `dispatch_set_state` is
+  unchanged and is used for every other change.
+- **The line.** Plain text, built from the registry entry the run matched (its
+  name and repository), the row's environment (`staging`, or `production` for
+  `prod`), the row's version only if it is a release tag, a fixed word for the
+  state and the run link of P2-03, in angle brackets so that Discord shows no
+  preview. If any part fails its check no line is queued and the state change
+  goes ahead.
+
+  ```text
+  Deploy: <service> <version> is live on <environment>. <<run link>>
+  Deploy: <service> <version> failed on <environment>. <<run link>>
+  Deploy: <service> <version> was rolled back on <environment>. <<run link>>
+  ```
+
+  Nothing else is in a line: no request id, user, passkey, break-glass reason,
+  text from GitHub or time.
+- **The request.** `POST https://discord.com/api/webhooks/{id}/{token}?wait=true`
+  with `Content-Type: application/json`, the hub's `User-Agent` and no other
+  header, and the body `{"content": <line>, "allowed_mentions": {"parse": []},
+  "flags": 4}`. The empty `parse` list means a line can never ping anyone, and
+  flag 4 (`SUPPRESS_EMBEDS`) stops the link from expanding. `wait=true` makes a
+  2xx mean that Discord saved the message. The hub builds the URL itself from
+  the id and token: a variable that names `discordapp.com` is accepted and still
+  sent to `discord.com`. The answer body is read under the cap and dropped; only
+  a 429's `retry_after` is read from it.
+- **The sender.** A separate task, started by `start_background`, that the
+  follower and the deploy handler never await. `Sender::step` makes one attempt
+  and returns how long to wait; it takes the time from the injected clock and
+  only `run_sender` sleeps. It sends the oldest pending line first, so order is
+  kept. Every database call runs on `spawn_blocking`, and no log line is written
+  inside one. After any answer that is not a 2xx, or a failed row update, the
+  sender sends nothing before the time it has kept in memory, whatever wakes it.
+  A line Discord accepted is never posted again by the same process: if marking
+  its row sent fails, only the row update is tried again, with one fixed error
+  line.
+
+  | Answer | What the sender does |
+  | --- | --- |
+  | 2xx | The line is marked `sent`. |
+  | 429 | Waits for `Retry-After` or the body's `retry_after`, in seconds. A value that is not a finite number of zero or more counts as missing. Missing is 60 seconds. The wait is kept between 1 and 300 seconds. It is not an attempt. |
+  | 400 | This line is given up at once; the next may go. |
+  | 401, 403 or 404 | The webhook is refused. This line is given up, one fixed error line says that no line will be sent until the hub restarts, and no further request is made in this process. Lines queued later are given up without a request. |
+  | Anything else (a wire error, a timeout, 3xx, 408, 5xx, another 4xx) | An attempt. The pauses are 10 seconds, 30 seconds, 1, 2, 5 and 10 minutes, then 15 minutes each. After 12 attempts (about 94 minutes) the line is given up. |
+
+  Giving up logs one fixed warning with the attempt count and the status only
+  ("a Discord line was given up"). A pending line older than 2 hours is given
+  up without a request, which also covers a line left while the variable was
+  unset or the hub was stopped: a line that arrives long after its deploy reads
+  as news.
+- **Delivery.** A line is queued once and sent at least once. If the hub stops,
+  or the connection drops, between Discord's answer and the row update, the line
+  can appear twice.
+- **Retention.** `sent` and `given_up` rows are pruned 30 days after they were
+  done, and done rows past the newest 1,000 are pruned too. A pending row is
+  never pruned.
+- **The wire.** `DiscordWire` in `sources/https.rs`, a fourth client with its
+  own pool (see "Discord transport" under "The hub process").
+- **Unset.** With `NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL` unset or blank nothing is
+  queued, no sender is built, the hub starts as before and logs one fixed info
+  line. Lines for runs that end while it is unset are lost by design, and
+  setting it later does not send old lines. A value that is set and is not a
+  webhook URL stops the hub at start, as the other secrets do.
+- **The hub's own values (not agreed).** The line texts, `flags: 4`, the 60
+  second default and the 1 and 300 second limits of a 429, the pauses, the 12
+  attempts, the 2 hours, the retention of 30 days and 1,000 rows, the 32 to 128
+  character token rule, and the table's name and columns.
+
 ### The deploy button (P2-04)
 
 `web/src/lib/Deploys.svelte`, `DeployConfirm.svelte`, `deployRequest.ts`,
@@ -892,6 +988,8 @@ asked for first.
 - For the hub, P1-04 adds no crate and changes no feature. The contract client
   uses the agreed `hyper-util` and `hyper-rustls` for a second peer, through
   `https_or_http()`, which is a builder method and not a feature.
+- For the hub, P2-05 adds no crate and changes no feature. The Discord client
+  is a fourth wire over the same `hyper-util` and `hyper-rustls`.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
   `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
   `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
@@ -959,6 +1057,18 @@ still compiles. The OpenAPI crate is not chosen.
   304, which does not count against the rate limit, is handed back as the
   remembered 200. After a sign-in fails for any reason but a rate limit, no new
   sign-in is tried for 60 seconds.
+- **Discord transport.** The sender reaches Discord through `DiscordWire` in
+  `sources/https.rs`, a fourth client with its own pool: the compiled-in roots,
+  `https_only()`, HTTP/1, no proxy and no redirect (a 3xx is a failed attempt).
+  The connect timeout is 10 seconds, the total timeout 15 seconds and the body
+  cap 64 KiB. Before it builds anything it checks the request as text and
+  refuses, with fixed text that does not echo the URI, anything that is not a
+  `POST` to exactly `https://discord.com/api/webhooks/` followed by 1 to 20
+  digits, `/`, 32 to 128 token characters and `?wait=true`. The webhook's token
+  is in that URL path, and hyper-util 0.1.21 logs no path for an absolute URI,
+  so an upgrade of hyper-util needs that read again. No `Request` is ever
+  formatted, and no error or log line holds a URL, an answer body or the text of
+  a wire error.
 - **Service transport.** The poller reaches a service through `ServiceWire` in
   `sources/https.rs`, a second client with its own pool, so `HyperWire` (GitHub,
   `https_only()`) is unchanged. The base URL comes from the config file only,
@@ -1034,8 +1144,15 @@ still compiles. The OpenAPI crate is not chosen.
   parse: the hub refuses to start and names the variable, never its value. No
   value is printed or logged. `--check` loads the config and secrets and exits,
   and says only whether the read token and the GitHub App are set or unset, and
-  how many services there are and how many have a contract. It does not open the
-  database, so a bad `storage.database` path is found only when the hub starts.
+  how many services there are and how many have a contract, and (P2-05) whether
+  the Discord webhook is set or unset. It does not open the database, so a bad
+  `storage.database` path is found only when the hub starts. The Discord webhook
+  has its own optional variable, `NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL`: trimmed,
+  `https`, host `discord.com` or `discordapp.com`, path
+  `/api/webhooks/<ID>/<TOKEN>` with a numeric id and a token of 32 to 128
+  characters of `A-Za-z0-9_-`, and no port, user, query, fragment or trailing
+  slash. Unset or blank means no Discord lines. Any other value stops the hub at
+  start with an error that names the variable and never holds the value.
 - **Service tokens.** Each service with an `admin_url` has its own variable,
   `NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_<NAME>`: the name in upper case with `-`
   as `_`, for example `NINJA_ADMIN_HUB_SERVICE_READ_TOKEN_RIOT_PROXY`. It holds

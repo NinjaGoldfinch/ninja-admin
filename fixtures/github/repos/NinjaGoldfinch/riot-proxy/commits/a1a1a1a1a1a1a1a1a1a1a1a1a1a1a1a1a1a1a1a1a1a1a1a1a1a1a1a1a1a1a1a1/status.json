@@ -1,0 +1,11 @@
+{
+  "state": "success",
+  "sha": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "statuses": [
+    {
+      "context": "staging/smoke",
+      "state": "success",
+      "updated_at": "2026-12-14T03:30:00Z"
+    }
+  ]
+}

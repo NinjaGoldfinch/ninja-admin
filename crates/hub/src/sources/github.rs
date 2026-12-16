@@ -58,6 +58,79 @@ pub trait GitHub {
     -> impl Future<Output = Result<Job, SourceError>> + Send;
 }
 
+/// The reads a release needs (P3-01). Each is a GET.
+///
+/// No collector and no route calls these until P3-03. Commits are named by a
+/// full id only (see [`is_full_commit_id`]): GitHub also answers for a branch
+/// name or a short id, which would be a moving target.
+pub trait ReleaseReads {
+    /// Every tag with the commit it ends at (`GET /repos/{o}/{r}/tags`). A
+    /// list that is too long to read whole is an error, never a short list: a
+    /// short list could hide an existing tag or the latest stable one.
+    fn tags(&self, repo: &str) -> impl Future<Output = Result<Vec<Tag>, SourceError>> + Send;
+    /// How `commit` stands to `base`
+    /// (`GET /repos/{o}/{r}/compare/{base}...{commit}`).
+    fn compare(
+        &self,
+        repo: &str,
+        base: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<Comparison, SourceError>> + Send;
+    /// Every check run of one commit, with names
+    /// (`GET /repos/{o}/{r}/commits/{commit}/check-runs`).
+    fn check_runs(
+        &self,
+        repo: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<Vec<CheckRun>, SourceError>> + Send;
+}
+
+/// Whether `text` is a full commit id: exactly 40 or 64 characters of `0-9a-f`.
+/// A branch name, a short id and upper case are not.
+pub fn is_full_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64)
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// One tag and the commit it ends at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub name: String,
+    pub sha: String,
+}
+
+/// How a commit stands to a base, as GitHub's compare says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareStatus {
+    Ahead,
+    Behind,
+    Identical,
+    Diverged,
+    /// A value the hub does not know.
+    Other,
+}
+
+/// The answer of a compare of `base...commit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Comparison {
+    pub status: CompareStatus,
+    pub ahead_by: u64,
+    pub behind_by: u64,
+}
+
+impl Comparison {
+    /// Whether the commit is on the base branch: `behind` or `identical`, and
+    /// nothing ahead. Every other case, an unknown status included, is false.
+    pub fn head_in_base(&self) -> bool {
+        matches!(
+            self.status,
+            CompareStatus::Behind | CompareStatus::Identical
+        ) && self.ahead_by == 0
+    }
+}
+
 /// Who can see a repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -332,6 +405,24 @@ struct WireDeployment {
 }
 
 #[derive(Deserialize)]
+struct WireTag {
+    name: String,
+    commit: WireTagCommit,
+}
+
+#[derive(Deserialize)]
+struct WireTagCommit {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct WireCompare {
+    status: String,
+    ahead_by: u64,
+    behind_by: u64,
+}
+
+#[derive(Deserialize)]
 struct WireCombined {
     sha: String,
     statuses: Vec<WireStatus>,
@@ -516,6 +607,36 @@ pub fn parse_deployments(body: &[u8]) -> Result<Vec<Deployment>, SourceError> {
             created_at: d.created_at,
         })
         .collect())
+}
+
+/// Parses one page of `GET /repos/{o}/{r}/tags`.
+pub fn parse_tags(body: &[u8]) -> Result<Vec<Tag>, SourceError> {
+    let wire: Vec<WireTag> = from_body("tags", body)?;
+    Ok(wire
+        .into_iter()
+        .map(|t| Tag {
+            name: t.name,
+            sha: t.commit.sha,
+        })
+        .collect())
+}
+
+/// Parses `GET /repos/{o}/{r}/compare/{base}...{head}`. `status`, `ahead_by`
+/// and `behind_by` must be there.
+pub fn parse_compare(body: &[u8]) -> Result<Comparison, SourceError> {
+    let wire: WireCompare = from_body("comparison", body)?;
+    let status = match wire.status.as_str() {
+        "ahead" => CompareStatus::Ahead,
+        "behind" => CompareStatus::Behind,
+        "identical" => CompareStatus::Identical,
+        "diverged" => CompareStatus::Diverged,
+        _ => CompareStatus::Other,
+    };
+    Ok(Comparison {
+        status,
+        ahead_by: wire.ahead_by,
+        behind_by: wire.behind_by,
+    })
 }
 
 /// Parses `GET /repos/{o}/{r}/commits/{ref}/status`.

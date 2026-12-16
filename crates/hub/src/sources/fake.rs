@@ -18,9 +18,10 @@ use contract::{Manifest, Metrics, Status};
 use super::SourceError;
 use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
 use super::github::{
-    CiState, Deployment, DeploymentStatus, GitHub, Job, PullRequest, RefStatuses, Release, Repo,
-    ci_state, parse_check_runs, parse_deployment_statuses, parse_deployments, parse_job,
-    parse_pulls, parse_ref_statuses, parse_release, parse_repositories,
+    CheckRun, CiState, Comparison, Deployment, DeploymentStatus, GitHub, Job, PullRequest,
+    RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, parse_check_runs,
+    parse_compare, parse_deployment_statuses, parse_deployments, parse_job, parse_pulls,
+    parse_ref_statuses, parse_release, parse_repositories, parse_tags,
 };
 use super::ingest::{
     AlertEvent, Host, Ingest, StatsAnswer, parse_host_alerts, parse_host_stats, parse_hosts,
@@ -184,6 +185,33 @@ impl GitHub for FakeGitHub {
     async fn job(&self, repo: &str, job_id: u64) -> Result<Job, SourceError> {
         let rel = format!("repos/{repo}/actions/jobs/{job_id}.json");
         parse_job(&self.source.required(&rel)?)
+    }
+}
+
+impl ReleaseReads for FakeGitHub {
+    async fn tags(&self, repo: &str) -> Result<Vec<Tag>, SourceError> {
+        parse_tags(&self.source.required(&format!("repos/{repo}/tags.json"))?)
+    }
+
+    async fn compare(
+        &self,
+        repo: &str,
+        base: &str,
+        commit: &str,
+    ) -> Result<Comparison, SourceError> {
+        if !is_full_commit_id(commit) {
+            return Err(SourceError::Refused("bad name".into()));
+        }
+        let rel = format!("repos/{repo}/compare/{base}...{commit}.json");
+        parse_compare(&self.source.required(&rel)?)
+    }
+
+    async fn check_runs(&self, repo: &str, commit: &str) -> Result<Vec<CheckRun>, SourceError> {
+        if !is_full_commit_id(commit) {
+            return Err(SourceError::Refused("bad name".into()));
+        }
+        let rel = format!("repos/{repo}/commits/{commit}/check-runs.json");
+        parse_check_runs(&self.source.required(&rel)?)
     }
 }
 

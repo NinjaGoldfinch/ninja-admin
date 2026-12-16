@@ -11,6 +11,7 @@ use axum::http::Uri;
 use serde::{Deserialize, Deserializer};
 
 use crate::collectors::github::ServiceRepo;
+use crate::release_rules::TagPattern;
 use crate::sources::SourceError;
 use crate::sources::github_rest::{check_env, check_repo};
 
@@ -30,6 +31,22 @@ pub struct Service {
     /// service implements the contract.
     pub admin_url: Option<AdminUrl>,
     pub deploy: Option<Deploy>,
+    /// Present when the service may be released from the panel. `release = {}`
+    /// turns it on with the defaults.
+    pub release: Option<ReleaseConfig>,
+}
+
+/// How the service is released (P3-01).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseConfig {
+    /// The tag pattern: a prefix and `<semver>`. Default `v<semver>`.
+    #[serde(default)]
+    pub tag_pattern: TagPattern,
+    /// Names of checks (a check run's name or a status's context) that must be
+    /// on the commit. With none named, one check run of any kind is enough.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
 }
 
 /// How the service is deployed.
@@ -447,6 +464,11 @@ pub fn service_token_var(name: &str) -> String {
     )
 }
 
+/// The most `release.required_checks` entries.
+const REQUIRED_CHECKS_MAX: usize = 32;
+/// The most characters of one `release.required_checks` entry.
+const REQUIRED_CHECK_LEN: usize = 100;
+
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= 63
@@ -503,6 +525,37 @@ pub fn validate(services: &[Service]) -> Result<(), String> {
             return Err(format!(
                 "{label}: ingest_host must be 1 to 253 characters of letters, digits, . and -"
             ));
+        }
+        if let Some(r) = &s.release {
+            let checks = &r.required_checks;
+            if checks.len() > REQUIRED_CHECKS_MAX {
+                return Err(format!(
+                    "{label}: release.required_checks has more than {REQUIRED_CHECKS_MAX} entries"
+                ));
+            }
+            for (j, c) in checks.iter().enumerate() {
+                let n = j + 1;
+                if c.is_empty() || c.chars().count() > REQUIRED_CHECK_LEN {
+                    return Err(format!(
+                        "{label}: release.required_checks entry {n} must be 1 to {REQUIRED_CHECK_LEN} characters"
+                    ));
+                }
+                if c.chars().any(char::is_control) {
+                    return Err(format!(
+                        "{label}: release.required_checks entry {n} has a control character"
+                    ));
+                }
+                if c.trim() != c {
+                    return Err(format!(
+                        "{label}: release.required_checks entry {n} has white space at an end"
+                    ));
+                }
+                if checks[..j].contains(c) {
+                    return Err(format!(
+                        "{label}: release.required_checks entry {n} repeats an earlier one"
+                    ));
+                }
+            }
         }
         if let Some(d) = &s.deploy {
             if !valid_workflow(&d.workflow) {

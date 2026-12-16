@@ -636,3 +636,120 @@ fn the_example_file_turns_releases_on_for_its_service() {
     let r = c.services[0].release.as_ref().unwrap();
     assert_eq!(r.tag_pattern, TagPattern::default());
 }
+
+// ---- the version file (P3-02) ----
+
+use hub::version_file::VersionKind;
+
+fn version_file(of: &Config) -> (&str, VersionKind) {
+    let v = &of.services[0].release.as_ref().unwrap().version_file;
+    (v.path.as_str(), v.kind)
+}
+
+#[test]
+fn an_absent_version_file_is_cargo_toml_read_as_cargo() {
+    let c = release("{}").unwrap();
+    assert_eq!(version_file(&c), ("Cargo.toml", VersionKind::Cargo));
+    let c = release("{ tag_pattern = \"v<semver>\" }").unwrap();
+    assert_eq!(version_file(&c), ("Cargo.toml", VersionKind::Cargo));
+}
+
+#[test]
+fn an_npm_table_and_a_nested_path_are_read() {
+    let c = release("{ version_file = { path = \"package.json\", kind = \"npm\" } }").unwrap();
+    assert_eq!(version_file(&c), ("package.json", VersionKind::Npm));
+    let c = release("{ version_file = { path = \"crates/hub-x/Cargo.toml\", kind = \"cargo\" } }")
+        .unwrap();
+    assert_eq!(
+        version_file(&c),
+        ("crates/hub-x/Cargo.toml", VersionKind::Cargo)
+    );
+    let two200 = format!("{}/{}", "a".repeat(100), "b".repeat(99));
+    assert_eq!(two200.len(), 200);
+    assert!(
+        release(&format!(
+            "{{ version_file = {{ path = \"{two200}\", kind = \"npm\" }} }}"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_bad_version_file_path_is_refused_by_key_and_not_echoed() {
+    let long = "a".repeat(201);
+    for bad in [
+        format!("../{MARKER}"),
+        format!("a/../{MARKER}"),
+        format!("/{MARKER}"),
+        format!("a//{MARKER}"),
+        format!("./{MARKER}"),
+        format!("a {MARKER}"),
+        format!("{MARKER}%2e"),
+        format!("{MARKER}?ref=x"),
+        format!("{MARKER}/"),
+        format!("{MARKER}{long}"),
+        "".to_string(),
+    ] {
+        let table = format!("{{ version_file = {{ path = \"{bad}\", kind = \"cargo\" }} }}");
+        let err = release(&table).unwrap_err();
+        assert!(err.contains("release.version_file.path"), "{err} for {bad}");
+        no_echo(&err);
+    }
+}
+
+#[test]
+fn a_bad_version_file_kind_is_refused_by_key_and_not_echoed() {
+    for bad in [MARKER, "Cargo", "CARGO", "npm ", "", "yarn"] {
+        let table = format!("{{ version_file = {{ path = \"a\", kind = \"{bad}\" }} }}");
+        let err = release(&table).unwrap_err();
+        assert!(err.contains("release.version_file.kind"), "{err} for {bad}");
+        no_echo(&err);
+    }
+}
+
+#[test]
+fn an_unknown_missing_or_misplaced_version_file_key_is_refused() {
+    let err = release(&format!(
+        "{{ version_file = {{ path = \"a\", kind = \"npm\", {MARKER} = 1 }} }}"
+    ))
+    .unwrap_err();
+    assert!(err.contains("unknown field"), "{err}");
+    let err = release("{ version_file = { kind = \"npm\" } }").unwrap_err();
+    assert!(err.contains("missing field `path`"), "{err}");
+    let err = release("{ version_file = { path = \"package.json\" } }").unwrap_err();
+    assert!(err.contains("missing field `kind`"), "{err}");
+    // There is no "none" and no list.
+    assert!(release("{ version_file = \"none\" }").is_err());
+    assert!(release("{ version_file = [] }").is_err());
+    assert!(release("{ version_file = {} }").is_err());
+}
+
+#[test]
+fn the_example_file_reads_cargo_for_its_service() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/services.example.toml"),
+    )
+    .unwrap();
+    let c = parse(&text).unwrap();
+    assert_eq!(version_file(&c), ("Cargo.toml", VersionKind::Cargo));
+}
+
+#[test]
+fn release_config_does_not_derive_default() {
+    let text =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/registry.rs"))
+            .unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("pub struct ReleaseConfig"))
+        .unwrap();
+    let attrs: Vec<&str> = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|l| l.trim_start().starts_with("#["))
+        .copied()
+        .collect();
+    assert!(attrs.iter().any(|l| l.contains("derive")), "{attrs:?}");
+    assert!(attrs.iter().all(|l| !l.contains("Default")), "{attrs:?}");
+}

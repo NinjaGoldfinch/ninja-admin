@@ -37,7 +37,7 @@ pub struct Service {
 }
 
 /// How the service is released (P3-01).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseConfig {
     /// The tag pattern: a prefix and `<semver>`. Default `v<semver>`.
@@ -47,6 +47,10 @@ pub struct ReleaseConfig {
     /// on the commit. With none named, one check run of any kind is enough.
     #[serde(default)]
     pub required_checks: Vec<String>,
+    /// The one file that holds the version, and how it is read (P3-02).
+    /// Default `Cargo.toml`, `cargo`. There is no "none".
+    #[serde(default)]
+    pub version_file: crate::version_file::VersionFile,
 }
 
 /// How the service is deployed.

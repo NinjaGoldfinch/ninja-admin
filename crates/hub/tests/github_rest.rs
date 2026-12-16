@@ -645,3 +645,226 @@ async fn a_compare_without_its_counts_is_malformed() {
         assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
     }
 }
+
+// ---- one file at one commit (P3-02) ----
+
+use hub::base64::encode_std;
+use hub::sources::github::{FILE_MAX, FileAt};
+
+fn file_body(data: &[u8]) -> String {
+    let text = encode_std(data);
+    let wrapped: Vec<&str> = text
+        .as_bytes()
+        .chunks(60)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    let content = wrapped.join("\\n") + "\\n";
+    format!(
+        r#"{{"type":"file","encoding":"base64","size":{},"name":"x","path":"x","content":"{content}"}}"#,
+        data.len()
+    )
+}
+
+async fn read_one(body: impl AsRef<[u8]>) -> Result<FileAt, SourceError> {
+    let mem = Mem::one(reply(200, body));
+    client(&mem).file_at("o/r", "Cargo.toml", C40).await
+}
+
+fn malformed_without_body(r: Result<FileAt, SourceError>) {
+    let err = r.unwrap_err();
+    assert!(matches!(err, SourceError::Malformed(_)), "{err:?}");
+    no_secret(&err);
+}
+
+#[tokio::test]
+async fn file_at_asks_for_exactly_one_path_with_the_ref() {
+    for (path, commit) in [
+        ("Cargo.toml", C40.to_string()),
+        ("Cargo.toml", c64()),
+        ("crates/hub/Cargo.toml", c64()),
+    ] {
+        let mem = Mem::one(reply(200, file_body(b"x")));
+        client(&mem).file_at("o/r", path, &commit).await.unwrap();
+        assert_eq!(
+            mem.seen(),
+            [format!("/repos/o/r/contents/{path}?ref={commit}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_at_decodes_content_wrapped_with_line_feeds_or_carriage_returns() {
+    let data: Vec<u8> = (0..200u8).map(|i| b'a' + i % 26).collect();
+    let body = file_body(&data);
+    assert!(body.contains("\\n"));
+    assert_eq!(read_one(&body).await.unwrap(), FileAt::Found(data.clone()));
+    let crlf = body.replace("\\n", "\\r\\n");
+    assert_eq!(read_one(&crlf).await.unwrap(), FileAt::Found(data));
+}
+
+#[tokio::test]
+async fn file_at_refuses_a_bad_commit_before_any_request() {
+    let mem = Mem::one(reply(200, file_body(b"x")));
+    let c = client(&mem);
+    let upper = C40.to_uppercase();
+    for bad in [
+        "main",
+        "0123456",
+        &upper,
+        &C40[..39],
+        &format!("{C40}0"),
+        &c64()[..63],
+        &format!("{}0", c64()),
+        "",
+    ] {
+        let err = c.file_at("o/r", "Cargo.toml", bad).await.unwrap_err();
+        assert!(matches!(err, SourceError::Refused(_)), "{err:?}");
+        no_secret(&err);
+    }
+    assert!(mem.seen().is_empty());
+}
+
+#[tokio::test]
+async fn file_at_refuses_a_bad_path_or_repo_before_any_request_and_does_not_echo_it() {
+    let mem = Mem::one(reply(200, file_body(b"x")));
+    let c = client(&mem);
+    let long = "a".repeat(201);
+    for bad in [
+        "",
+        "../x",
+        "a/../b",
+        "/Cargo.toml",
+        "a//b",
+        "./a",
+        "a b",
+        "a%2e",
+        "a?ref=x",
+        "a#b",
+        "a\\b",
+        "é",
+        "a/",
+        long.as_str(),
+    ] {
+        let err = c.file_at("o/r", bad, C40).await.unwrap_err();
+        assert!(matches!(err, SourceError::Refused(_)), "{err:?}");
+        let text = format!("{err} {err:?}");
+        if !bad.is_empty() {
+            assert!(!text.contains(bad), "{text}");
+        }
+    }
+    assert!(c.file_at("bad", "Cargo.toml", C40).await.is_err());
+    assert!(mem.seen().is_empty());
+}
+
+#[tokio::test]
+async fn file_at_maps_statuses() {
+    let mem = Mem::one(reply(404, format!("{{\"message\":\"{SECRET}\"}}")));
+    assert_eq!(
+        client(&mem).file_at("o/r", "Cargo.toml", C40).await,
+        Ok(FileAt::Missing)
+    );
+    let mem = Mem::one(reply(403, format!("{{\"message\":\"{SECRET}\"}}")));
+    let err = client(&mem)
+        .file_at("o/r", "Cargo.toml", C40)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Refused(_)), "{err:?}");
+    no_secret(&err);
+    let mem = Mem::one(reply(500, "x"));
+    let err = client(&mem)
+        .file_at("o/r", "Cargo.toml", C40)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn file_at_reads_a_body_by_its_kind() {
+    assert_eq!(read_one("[{\"type\":\"file\"}]").await, Ok(FileAt::Missing));
+    assert_eq!(
+        read_one(r#"["file","base64",1,"eA=="]"#).await,
+        Ok(FileAt::Missing)
+    );
+    assert_eq!(read_one("[]").await, Ok(FileAt::Missing));
+    for kind in ["symlink", "submodule", "dir"] {
+        let body = format!(r#"{{"type":"{kind}","size":1,"encoding":"base64","content":"eA=="}}"#);
+        assert_eq!(read_one(body).await, Ok(FileAt::Missing), "{kind}");
+    }
+    malformed_without_body(read_one(format!("\"{SECRET}\"")).await);
+    malformed_without_body(read_one("12").await);
+    malformed_without_body(read_one(format!("{{\"type\": \"{SECRET}")).await);
+    malformed_without_body(read_one("").await);
+}
+
+#[tokio::test]
+async fn file_at_wants_type_size_encoding_and_content() {
+    let ok = |extra: &str| format!(r#"{{{extra}}}"#);
+    for body in [
+        ok(r#""size":1,"encoding":"base64","content":"eA==""#),
+        ok(r#""type":"file","encoding":"base64","content":"eA==""#),
+        ok(r#""type":"file","size":1,"encoding":"base64""#),
+        ok(r#""type":"file","size":1,"content":"eA==""#),
+        ok(r#""type":1,"size":1,"encoding":"base64","content":"eA==""#),
+        ok(r#""type":"file","size":"1","encoding":"base64","content":"eA==""#),
+        ok(r#""type":"file","size":-1,"encoding":"base64","content":"eA==""#),
+        ok(r#""type":"file","size":1.5,"encoding":"base64","content":"eA==""#),
+        ok(r#""type":"file","size":1,"encoding":"base64","content":5"#),
+        ok(&format!(
+            r#""type":"file","size":1,"encoding":"{SECRET}","content":"eA==""#
+        )),
+    ] {
+        malformed_without_body(read_one(&body).await);
+    }
+}
+
+#[tokio::test]
+async fn file_at_is_too_large_by_size_or_encoding_whatever_the_content() {
+    let over = FILE_MAX + 1;
+    for body in [
+        format!(r#"{{"type":"file","size":{over},"encoding":"base64","content":"eA=="}}"#),
+        format!(r#"{{"type":"file","size":{over},"encoding":"base64","content":5}}"#),
+        format!(r#"{{"type":"file","size":{over},"encoding":"none","content":""}}"#),
+        r#"{"type":"file","size":3,"encoding":"none","content":""}"#.to_string(),
+        r#"{"type":"file","size":3,"encoding":"none"}"#.to_string(),
+    ] {
+        assert_eq!(read_one(&body).await, Ok(FileAt::TooLarge), "{body}");
+    }
+    // The cap itself is allowed, and decoded bytes are what size counts.
+    let full = vec![b'x'; FILE_MAX];
+    assert_eq!(
+        read_one(file_body(&full)).await,
+        Ok(FileAt::Found(full.clone()))
+    );
+}
+
+#[tokio::test]
+async fn file_at_is_malformed_on_a_bad_decode_or_a_size_that_differs() {
+    // A space stays and makes the decode fail.
+    malformed_without_body(
+        read_one(r#"{"type":"file","size":1,"encoding":"base64","content":"eA ="}"#).await,
+    );
+    malformed_without_body(
+        read_one(r#"{"type":"file","size":1,"encoding":"base64","content":"eA=\t="}"#).await,
+    );
+    malformed_without_body(
+        read_one(r#"{"type":"file","size":1,"encoding":"base64","content":"!!!!"}"#).await,
+    );
+    malformed_without_body(
+        read_one(r#"{"type":"file","size":2,"encoding":"base64","content":"eA=="}"#).await,
+    );
+    malformed_without_body(
+        read_one(r#"{"type":"file","size":0,"encoding":"base64","content":"eA=="}"#).await,
+    );
+}
+
+#[tokio::test]
+async fn file_at_reads_the_fixtures() {
+    let body = fixture(&format!(
+        "repos/NinjaGoldfinch/riot-proxy/contents/{}/Cargo.toml.json",
+        "a1".repeat(32)
+    ));
+    let FileAt::Found(bytes) = read_one(body).await.unwrap() else {
+        panic!("not found");
+    };
+    assert!(String::from_utf8(bytes).unwrap().contains("2.14.0"));
+}

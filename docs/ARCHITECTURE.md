@@ -781,8 +781,9 @@ step-up is the approval.
 commit now?". It is pure: no route, no GitHub call, no clock, no I/O, no
 logging, and nothing in it creates, moves or deletes a tag. Nothing calls it
 until P3-03, which reads the inputs at the moment of the release, calls the
-check, and only then signs a tag from the `Allowed` it returns. `Allowed` has
-private fields and no public constructor, so only `check` makes one. The rules
+check, then the version-file check (P3-02), and only then signs a tag, holding
+the `Allowed` and the `Matched` that come back. `Allowed` has private fields and
+no public constructor, so only `check` makes one. The rules
 follow the factory's `src/factory/release.py` (read at `570d02f`), with the
 differences listed below.
 
@@ -853,7 +854,60 @@ differences listed below.
   and `check_runs` (`GET /repos/{o}/{r}/commits/{commit}/check-runs`). The
   commit statuses reuse `ref_statuses`. Commits are named by a full id only,
   never a branch name or a short id, which GitHub also answers for but which
-  can move. No collector or route uses these reads until P3-03.
+  can move. No collector or route uses these reads until P3-03. A fourth read,
+  `file_at`, is described under the version file below.
+- **Version file (P3-02).** `crates/hub/src/version_file.rs`, pure like the
+  rules and likewise unused until P3-03. The `release` table gains
+  `version_file = { path = "...", kind = "..." }`: both keys are required inside
+  it, unknown keys are errors, and when the key is absent the value is
+  `Cargo.toml` and `cargo`. The default keeps `release = {}` working for a Rust
+  service, and a wrong default refuses the release (`version_file_missing`)
+  instead of skipping the check, so there is no "none". A Node service writes
+  `{ path = "package.json", kind = "npm" }`; kage-recorder must. `kind` is
+  exactly `cargo` or `npm`. `path` is 1 to 200 bytes in parts joined by `/`,
+  each of ASCII letters, digits, `.`, `_` and `-`, with no empty part, no `.` or
+  `..` part and no `..` anywhere, so no leading `/`. Both are checked when the
+  config is read, and the errors name the key and never hold the value. One file
+  is named for each service.
+  - **The read.** `ReleaseReads::file_at(repo, path, commit)` is one GET of
+    `/repos/{o}/{r}/contents/{path}?ref={commit}`, with the full commit id
+    always sent (the route also answers for a branch name, a short id and no
+    `ref`, so those are refused before any request). The body is read as JSON
+    and decided by its kind: an array (a directory) and any `type` other than
+    `file` are missing; a `size` over 64 KiB, or `encoding` `none`, is too
+    large, decided before the content is looked at; the content has its line
+    feeds and carriage returns removed (GitHub wraps it every 60 characters),
+    is decoded as base64 and must be as long as `size`. A 404 is missing. Any
+    other status keeps the usual mapping: a 403 is an error, never missing. The
+    fake reads `fixtures/github/repos/{repo}/contents/{commit}/{path}.json`.
+  - **How a version is read.** `cargo`: the file is TOML. W is `version` under
+    `[workspace.package]` and P is `version` under `[package]`. If W is there it
+    must be a non-empty string, else `version_file_no_version` (P is not tried).
+    If W and P are both strings and differ, the answer is
+    `version_file_ambiguous`: the hub would take W, riot-proxy's workflow takes
+    whichever line comes first, and the hub cannot know which a service's
+    workflow uses. Otherwise the version is W, or else a non-empty string P.
+    `version.workspace = true` is a table, so it resolves only through W.
+    `npm`: the file is JSON, a top-level object, and `version` must be a
+    non-empty string. A version is returned exactly as written, never trimmed.
+    No refusal holds the parser's text or any text from the file.
+  - **The refusals,** in order: `version_file_missing`, `version_file_too_large`
+    (over 64 KiB decoded), `version_file_not_utf8`, `version_file_unparseable`,
+    `version_file_no_version`, `version_file_ambiguous` and `version_mismatch`.
+    `FileRefusal` holds no data, and `meaning()` is fixed text.
+  - **The comparison.** The services' workflows compare the tag with `v` and the
+    file's version (riot-proxy, scripts/release-version.sh) or with the tag after
+    `refs/tags/v` (kage-recorder): one exact text comparison with no trimming.
+    `matches(pattern, tag, file_version)` is true only when the tag is the
+    pattern's prefix followed by `file_version`, byte for byte; it is for a
+    preview where there may be no `Allowed` yet. `check(&Allowed, file_version)`
+    is `Ok` only when the file's version equals `MAJOR.MINOR.PATCH` of the
+    `Allowed` in plain decimal, which is the same comparison because the
+    `Allowed`'s tag is the prefix and that text; it takes no pattern, so a caller
+    cannot pass the wrong one. It returns a `Matched`, with private fields and no
+    public constructor, that P3-03's signing code takes as proof that the release
+    rules and the version-file check both passed. It does not prove where the
+    file was read: P3-03 must read it at `allowed.commit()`.
 - **Differences from the factory.** Stable versions only, and pre-release tags
   never count (the factory allows and orders `-rc.N`). Any commit on the
   default branch (the factory: only its head). Checks are always judged, and
@@ -876,7 +930,21 @@ differences listed below.
   makes tags that `deploy_checks::is_release_tag` refuses, so such a service
   could be released but not deployed from the panel. An old tag with a leading
   zero is not counted as stable. The cap of 2,000 counts every tag, and
-  reaching it is an error, not a shorter list.
+  reaching it is an error, not a shorter list. A tag of stable shape over 64
+  bytes is not counted as stable, so it never counts as the latest.
+  For the version file: the hub reads TOML and JSON by their grammar, while
+  riot-proxy's workflow takes the first line that is exactly `version = "..."`,
+  so a file the two read differently can pass here and still fail in CI after
+  the tag. One file is checked for each service, so a service whose workflow
+  checks more than one (ninja-monitor's release.yml checks `Cargo.toml` and
+  `ingest/Cargo.toml`) is checked here on the one it names. The check believes
+  the text it is given: P3-03 must read the file at the commit of the `Allowed`,
+  at the moment of the release. A 404 means the file, the commit or the
+  repository was not found, and all three are `version_file_missing`. A
+  package.json that begins with a byte order mark is `version_file_unparseable`
+  here although Node reads it. A version file that holds a pre-release version
+  never matches, because the panel releases stable versions only. The answer for
+  a file over 1 MB follows GitHub's documentation and has not been seen.
 
 ### Dispatch and follow (P2-03)
 

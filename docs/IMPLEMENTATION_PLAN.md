@@ -417,10 +417,13 @@ Read: `riot-proxy`'s `release.yml` and `kage-recorder`'s `ci.yml` (it has no
 `release.yml`; its tag build is in `ci.yml`) for the check each makes after the
 tag. After: P3-01. Checked by: the gate.
 
-- [ ] Each service names its version file and how to read it (`Cargo.toml`,
+- [x] Each service names its version file and how to read it (`Cargo.toml`,
       `package.json`).
-- [ ] A release is refused before any tag exists when the tag would not match
+- [x] A release is refused before any tag exists when the tag would not match
       the version file at that commit.
+
+The `release` table's `version_file` defaults to `Cargo.toml` and `cargo`. See
+ARCHITECTURE "Release rules (P3-01)", "Version file (P3-02)".
 
 ## P3-03 The release page
 

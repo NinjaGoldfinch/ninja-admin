@@ -3,7 +3,10 @@
 //! Each fake reads the file whose path mirrors the REST route and passes its
 //! bytes to the same parse function a real client will use. A missing file
 //! answers like a 404 (`Refused`), except for the latest release (no release),
-//! a deployment's statuses (no status) and a host's alerts (no events). Any fake can be told to fail with
+//! a deployment's statuses (no status), a host's alerts (no events) and a file
+//! read at a commit (`Missing`). That file's layout is
+//! `repos/{repo}/contents/{commit}/{path}.json`: the commit is a directory
+//! because the real route carries it in `?ref=`. Any fake can be told to fail with
 //! `set_failure`; the failure stays until it is cleared. Only this file names a
 //! fake or the fixtures directory.
 
@@ -18,11 +21,13 @@ use contract::{Manifest, Metrics, Status};
 use super::SourceError;
 use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
 use super::github::{
-    CheckRun, CiState, Comparison, Deployment, DeploymentStatus, GitHub, Job, PullRequest,
-    RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, parse_check_runs,
-    parse_compare, parse_deployment_statuses, parse_deployments, parse_job, parse_pulls,
-    parse_ref_statuses, parse_release, parse_repositories, parse_tags,
+    CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
+    RefStatuses, Release, ReleaseReads, Repo, Tag, ci_state, is_full_commit_id, is_repo_path,
+    parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments,
+    parse_file_contents, parse_job, parse_pulls, parse_ref_statuses, parse_release,
+    parse_repositories, parse_tags,
 };
+use super::github_rest::{check_ref, check_repo};
 use super::ingest::{
     AlertEvent, Host, Ingest, StatsAnswer, parse_host_alerts, parse_host_stats, parse_hosts,
 };
@@ -199,7 +204,9 @@ impl ReleaseReads for FakeGitHub {
         base: &str,
         commit: &str,
     ) -> Result<Comparison, SourceError> {
-        if !is_full_commit_id(commit) {
+        check_repo(repo)?;
+        check_ref(base)?;
+        if base.contains("..") || !is_full_commit_id(commit) {
             return Err(SourceError::Refused("bad name".into()));
         }
         let rel = format!("repos/{repo}/compare/{base}...{commit}.json");
@@ -212,6 +219,18 @@ impl ReleaseReads for FakeGitHub {
         }
         let rel = format!("repos/{repo}/commits/{commit}/check-runs.json");
         parse_check_runs(&self.source.required(&rel)?)
+    }
+
+    async fn file_at(&self, repo: &str, path: &str, commit: &str) -> Result<FileAt, SourceError> {
+        check_repo(repo)?;
+        if !is_repo_path(path) || !is_full_commit_id(commit) {
+            return Err(SourceError::Refused("bad name".into()));
+        }
+        let rel = format!("repos/{repo}/contents/{commit}/{path}.json");
+        match self.source.body(&rel)? {
+            Some(body) => parse_file_contents(&body),
+            None => Ok(FileAt::Missing),
+        }
     }
 }
 

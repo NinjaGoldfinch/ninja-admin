@@ -14,10 +14,11 @@ use hub::sources::fake::{
     Failure, FakeCloudflare, FakeContractService, FakeGitHub, FakeIngest, fixtures_dir,
 };
 use hub::sources::github::{
-    CheckRun, CiState, Deployment, DeploymentState, DeploymentStatus, DeploymentView, GitHub, Job,
-    ReleaseReads, StatusState, Visibility, ci_state, job_id, job_version, live_entry,
-    parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments, parse_job,
-    parse_pulls, parse_ref_statuses, parse_release, parse_repositories, parse_tags, rate_limit,
+    CheckRun, CiState, Deployment, DeploymentState, DeploymentStatus, DeploymentView, FileAt,
+    GitHub, Job, ReleaseReads, StatusState, Visibility, ci_state, job_id, job_version, live_entry,
+    parse_check_runs, parse_compare, parse_deployment_statuses, parse_deployments,
+    parse_file_contents, parse_job, parse_pulls, parse_ref_statuses, parse_release,
+    parse_repositories, parse_tags, rate_limit,
 };
 use hub::sources::ingest::{
     AlertKind, HostStatus, Ingest, StatsAnswer, parse_host_alerts, parse_host_stats, parse_hosts,
@@ -294,6 +295,12 @@ async fn the_github_fake_fails_in_each_way_and_recovers() {
         expect(f, g.tags(RIOT).await.unwrap_err());
         expect(f, g.compare(RIOT, "main", &sha64('a')).await.unwrap_err());
         expect(f, g.check_runs(RIOT, &sha64('a')).await.unwrap_err());
+        expect(
+            f,
+            g.file_at(RIOT, "Cargo.toml", &sha64('a'))
+                .await
+                .unwrap_err(),
+        );
         // The failure stays until it is cleared.
         expect(f, g.repos().await.unwrap_err());
         if f == Failure::Malformed {
@@ -390,6 +397,9 @@ fn every_parse_function_maps_a_broken_body_to_malformed_without_echoing_it() {
         parse_manifest(&wrong_type()).map(drop),
         parse_graphql_answer(&wrong_type()).map(drop),
         parse_graphql_answer(b"").map(drop),
+        parse_file_contents(&planted("type")).map(drop),
+        parse_file_contents(&wrong_type()).map(drop),
+        parse_file_contents(b"").map(drop),
     ];
     for r in results {
         let err = r.unwrap_err();
@@ -826,6 +836,7 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/example-archived/pulls.json",
     "github/repos/NinjaGoldfinch/example-private/commits/main/check-runs.json",
     "github/repos/NinjaGoldfinch/example-private/pulls.json",
+    "github/repos/NinjaGoldfinch/kage-recorder/contents/c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3/package.json.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/jobs/8000.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/jobs/8001.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/jobs/8002.json",
@@ -843,6 +854,9 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/commits/v2.13.0/status.json",
     "github/repos/NinjaGoldfinch/riot-proxy/compare/main...a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.json",
     "github/repos/NinjaGoldfinch/riot-proxy/compare/main...b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/contents/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/Cargo.toml.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/contents/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/big/Cargo.toml.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/contents/b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2/Cargo.toml.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9000/statuses.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9001/statuses.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9002/statuses.json",
@@ -994,4 +1008,145 @@ fn release_service() -> hub::registry::Service {
         .unwrap()
         .services
         .remove(0)
+}
+
+// ---- the version file (P3-02) ----
+
+use hub::version_file::{self, FileRefusal, VersionKind};
+
+const KAGE: &str = "NinjaGoldfinch/kage-recorder";
+
+fn c() -> String {
+    "c3".repeat(32)
+}
+
+#[tokio::test]
+async fn the_fake_reads_a_cargo_file_a_workspace_file_and_an_npm_file() {
+    let g = FakeGitHub::from_fixtures();
+    let cargo = g.file_at(RIOT, "Cargo.toml", &a()).await.unwrap();
+    assert_eq!(
+        version_file::version_of(VersionKind::Cargo, &cargo).as_deref(),
+        Ok("2.14.0")
+    );
+    // Both `[workspace.package]` and `version.workspace = true`.
+    let ws = g.file_at(RIOT, "Cargo.toml", &b()).await.unwrap();
+    assert_eq!(
+        version_file::version_of(VersionKind::Cargo, &ws).as_deref(),
+        Ok("2.15.0")
+    );
+    let npm = g.file_at(KAGE, "package.json", &c()).await.unwrap();
+    assert_eq!(
+        version_file::version_of(VersionKind::Npm, &npm).as_deref(),
+        Ok("0.2.0")
+    );
+}
+
+#[tokio::test]
+async fn the_fake_says_too_large_for_the_over_one_megabyte_shape_and_missing_for_no_file() {
+    let g = FakeGitHub::from_fixtures();
+    let big = g.file_at(RIOT, "big/Cargo.toml", &a()).await.unwrap();
+    assert_eq!(big, FileAt::TooLarge);
+    assert_eq!(
+        version_file::version_of(VersionKind::Cargo, &big),
+        Err(FileRefusal::TooLarge)
+    );
+    for (repo, path, commit) in [
+        (RIOT, "package.json", a()),
+        (RIOT, "Cargo.toml", "d4".repeat(32)),
+        (RIOT, "Cargo.toml", sha40('a')),
+        ("NinjaGoldfinch/other", "Cargo.toml", a()),
+    ] {
+        let got = g.file_at(repo, path, &commit).await.unwrap();
+        assert_eq!(got, FileAt::Missing, "{repo} {path}");
+        assert_eq!(
+            version_file::version_of(VersionKind::Cargo, &got),
+            Err(FileRefusal::Missing)
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_fake_refuses_a_bad_commit_path_or_repo_like_the_real_client() {
+    let g = FakeGitHub::from_fixtures();
+    for commit in ["main", "a1a1a1a", &"A1".repeat(32), &sha40('a')[..39], ""] {
+        assert!(matches!(
+            g.file_at(RIOT, "Cargo.toml", commit).await,
+            Err(SourceError::Refused(_))
+        ));
+    }
+    for path in [
+        "",
+        "../x",
+        "a/../b",
+        "/Cargo.toml",
+        "a//b",
+        "./a",
+        "a b",
+        "a%2e",
+        "a?x",
+    ] {
+        assert!(matches!(
+            g.file_at(RIOT, path, &a()).await,
+            Err(SourceError::Refused(_))
+        ));
+    }
+    assert!(g.file_at("bad", "Cargo.toml", &a()).await.is_err());
+}
+
+#[tokio::test]
+async fn the_fake_refuses_a_bad_base_in_a_compare_like_the_real_client() {
+    let g = FakeGitHub::from_fixtures();
+    for base in ["a..b", "../x", "/main", "main/", "ma in", ""] {
+        assert!(
+            matches!(
+                g.compare(RIOT, base, &a()).await,
+                Err(SourceError::Refused(_))
+            ),
+            "{base:?}"
+        );
+    }
+    assert!(g.compare("bad", "main", &a()).await.is_err());
+    assert!(g.compare(RIOT, "main", &a()).await.is_ok());
+}
+
+/// Fixtures to release rules to the version-file check, for one tag at one commit.
+async fn release_then_file_check(tag: &str, commit: &str) -> Result<String, FileRefusal> {
+    let g = FakeGitHub::from_fixtures();
+    let service = release_service();
+    let tags = g.tags(RIOT).await.unwrap();
+    let runs = g.check_runs(RIOT, commit).await.unwrap();
+    let statuses = g.ref_statuses(RIOT, commit).await.unwrap();
+    let candidate = release_rules::Candidate {
+        commit,
+        on_default_branch: g
+            .compare(RIOT, "main", commit)
+            .await
+            .unwrap()
+            .head_in_base(),
+        check_runs: &runs,
+        statuses: &statuses,
+    };
+    let allowed = release_rules::check(&service, &candidate, &tags, tag).unwrap();
+    let release = service.release.as_ref().unwrap();
+    let file = g
+        .file_at(RIOT, release.version_file.path.as_str(), allowed.commit())
+        .await
+        .unwrap();
+    let version = version_file::version_of(release.version_file.kind, &file)?;
+    let matched = version_file::check(&allowed, &version)?;
+    assert_eq!(matched.tag(), tag);
+    assert_eq!(matched.commit(), commit);
+    Ok(matched.file_version().to_string())
+}
+
+#[tokio::test]
+async fn the_fixtures_feed_the_version_file_check_one_matched_and_one_refused() {
+    assert_eq!(
+        release_then_file_check("v2.14.0", &a()).await.as_deref(),
+        Ok("2.14.0")
+    );
+    assert_eq!(
+        release_then_file_check("v2.15.0", &a()).await,
+        Err(FileRefusal::Mismatch)
+    );
 }

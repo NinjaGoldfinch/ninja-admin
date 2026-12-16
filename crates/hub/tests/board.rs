@@ -309,7 +309,7 @@ async fn the_route_gives_one_row_per_service_and_matches_the_stream() {
         json!({
             "service": "alpha", "repo": "O/alpha", "latest_release": null, "staging": null,
             "production": null, "in_progress": [], "contract_version": null,
-            "behind": false, "mismatch": false, "offers": [],
+            "behind": false, "mismatch": false, "offers": [], "rollback": [],
         })
     );
     // Latest release, staging version and smoke, production, a run in progress.
@@ -326,6 +326,10 @@ async fn the_route_gives_one_row_per_service_and_matches_the_stream() {
             "offers": [
                 {"environment": "staging", "version": "v2.13.0", "refusal": "already_live"},
                 {"environment": "prod", "version": "v2.13.0", "refusal": "under_way"},
+            ],
+            "rollback": [
+                {"environment": "staging", "versions": []},
+                {"environment": "prod", "versions": []},
             ],
         })
     );
@@ -1108,4 +1112,361 @@ fn every_refusal_name_has_a_text_in_the_web_table() {
             r.name()
         );
     }
+}
+
+// ---- P2-04: the rollback list ----
+
+/// `history/{repo}/{env}`, as the collector writes it, fetched at `at`.
+fn history(db: &Db, repo: &str, env: &str, views: &[Value], at: u64) {
+    put(
+        db,
+        "github",
+        &format!("history/{repo}/{env}"),
+        &json!(views),
+        at,
+    );
+}
+
+/// An entry that reached live with `version`, with the deployment id `id`.
+fn old(env: &str, id: u64, version: &str) -> Value {
+    view(env, id, Some(version), "inactive", SHA40)
+}
+
+/// A prod row whose live version is `v5.0.0`, latest release `v9.0.0`, with
+/// the staging smoke passed for the tags in `passed`, and `hist` stored for
+/// prod. Returns the board's stored body.
+fn rollback_body(hist: &[Value], passed: &[&str]) -> Value {
+    let db = db("board_rollback");
+    release(&db, "O/svc", Some("v9.0.0"));
+    let entries: Vec<(&str, Option<&str>)> = passed.iter().map(|t| (*t, Some("success"))).collect();
+    statuses(&db, "O/svc", &entries);
+    live(&db, "O/svc", "prod", "v5.0.0");
+    history(&db, "O/svc", "prod", hist, T0);
+    deriver(&db, SVC).refresh(T0).unwrap();
+    stored(&db, "svc")
+}
+
+fn versions(body: &Value, env: &str) -> Vec<(String, Value)> {
+    let entry = body["rollback"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["environment"] == env)
+        .unwrap();
+    entry["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["version"].as_str().unwrap().to_string(),
+                v["refusal"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn names(body: &Value, env: &str) -> Vec<String> {
+    versions(body, env).into_iter().map(|v| v.0).collect()
+}
+
+fn live_view(env: &str, version: &str) -> Value {
+    view(env, 1, Some(version), "success", SHA40)
+}
+
+#[test]
+fn the_list_is_newest_first_distinct_and_without_the_live_version() {
+    let body = rollback_body(
+        &[
+            live_view("prod", "v5.0.0"),
+            old("prod", 2, "v4.0.0"),
+            old("prod", 3, "v5.0.0"),
+            old("prod", 4, "v3.0.0"),
+            old("prod", 5, "v4.0.0"),
+            old("prod", 6, "v2.0.0"),
+        ],
+        &[],
+    );
+    assert_eq!(names(&body, "prod"), ["v4.0.0", "v3.0.0", "v2.0.0"]);
+    assert_eq!(names(&body, "staging"), Vec::<String>::new());
+    let envs: Vec<&str> = body["rollback"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["environment"].as_str().unwrap())
+        .collect();
+    assert_eq!(envs, ["staging", "prod"]);
+}
+
+#[test]
+fn a_bad_tag_and_an_entry_that_never_reached_live_are_skipped() {
+    let body = rollback_body(
+        &[
+            live_view("prod", "v5.0.0"),
+            old("prod", 2, "latest"),
+            old("prod", 3, "v4.0"),
+            view("prod", 5, Some("v3.8.0"), "queued", SHA40),
+            view("prod", 6, None, "inactive", SHA40),
+            view("prod", 7, Some("v3.7.0"), "pending", SHA40),
+            old("prod", 8, "v3.0.0-rc.1"),
+        ],
+        &[],
+    );
+    assert_eq!(names(&body, "prod"), ["v3.0.0-rc.1"]);
+}
+
+#[test]
+fn at_most_four_are_listed() {
+    let mut hist = vec![live_view("prod", "v5.0.0")];
+    for i in 0..8u64 {
+        hist.push(old("prod", 10 + i, &format!("v4.{i}.0")));
+    }
+    let body = rollback_body(&hist, &[]);
+    assert_eq!(
+        names(&body, "prod"),
+        ["v4.0.0", "v4.1.0", "v4.2.0", "v4.3.0"]
+    );
+}
+
+#[test]
+fn a_history_that_starts_with_an_earlier_live_version_lists_it_first() {
+    // The history was read when v4.0.0 was live; v5.0.0 is live now.
+    let body = rollback_body(
+        &[live_view("prod", "v4.0.0"), old("prod", 2, "v3.0.0")],
+        &[],
+    );
+    assert_eq!(names(&body, "prod"), ["v4.0.0", "v3.0.0"]);
+}
+
+#[test]
+fn statuses_unknown_is_no_refusal_and_the_other_refusals_are_kept() {
+    let body = rollback_body(
+        &[
+            live_view("prod", "v5.0.0"),
+            old("prod", 2, "v4.0.0"),
+            old("prod", 3, "v3.0.0"),
+        ],
+        &["v4.0.0"],
+    );
+    // v4.0.0 passed staging; v3.0.0 has no entry at all: unknown, so none.
+    assert_eq!(
+        versions(&body, "prod"),
+        [
+            ("v4.0.0".to_string(), Value::Null),
+            ("v3.0.0".to_string(), Value::Null)
+        ]
+    );
+    // A tag with an entry that did not pass keeps `not_passed_staging`.
+    let db = db("board_rollback_np");
+    release(&db, "O/svc", Some("v9.0.0"));
+    put(
+        &db,
+        "github",
+        "statuses/O/svc",
+        &json!([{"tag": "v4.0.0", "sha": SHA40, "staging_smoke": null, "prod_deployed": null}]),
+        T0,
+    );
+    live(&db, "O/svc", "prod", "v5.0.0");
+    history(&db, "O/svc", "prod", &[old("prod", 2, "v4.0.0")], T0);
+    deriver(&db, SVC).refresh(T0).unwrap();
+    assert_eq!(
+        versions(&stored(&db, "svc"), "prod"),
+        [("v4.0.0".to_string(), json!("not_passed_staging"))]
+    );
+}
+
+#[test]
+fn under_way_is_kept_on_every_version_of_that_environment() {
+    let db = db("board_rollback_under_way");
+    release(&db, "O/svc", Some("v9.0.0"));
+    statuses(&db, "O/svc", &[]);
+    deployments(
+        &db,
+        "O/svc",
+        "prod",
+        &[
+            view("prod", 9, Some("v9.0.0"), "in_progress", SHA40),
+            live_view("prod", "v5.0.0"),
+        ],
+    );
+    history(
+        &db,
+        "O/svc",
+        "prod",
+        &[live_view("prod", "v5.0.0"), old("prod", 2, "v4.0.0")],
+        T0,
+    );
+    deriver(&db, SVC).refresh(T0).unwrap();
+    assert_eq!(
+        versions(&stored(&db, "svc"), "prod"),
+        [("v4.0.0".to_string(), json!("under_way"))]
+    );
+}
+
+#[test]
+fn staging_is_listed_too_and_has_no_gate() {
+    let db = db("board_rollback_staging");
+    release(&db, "O/svc", Some("v9.0.0"));
+    live(&db, "O/svc", "staging", "v5.0.0");
+    history(
+        &db,
+        "O/svc",
+        "staging",
+        &[live_view("staging", "v5.0.0"), old("staging", 2, "v4.0.0")],
+        T0,
+    );
+    deriver(&db, SVC).refresh(T0).unwrap();
+    assert_eq!(
+        versions(&stored(&db, "svc"), "staging"),
+        [("v4.0.0".to_string(), Value::Null)]
+    );
+}
+
+#[test]
+fn an_unknown_live_version_gives_an_empty_list() {
+    let db = db("board_rollback_no_live");
+    release(&db, "O/svc", Some("v9.0.0"));
+    history(&db, "O/svc", "prod", &[old("prod", 2, "v4.0.0")], T0);
+    deriver(&db, SVC).refresh(T0).unwrap();
+    assert_eq!(names(&stored(&db, "svc"), "prod"), Vec::<String>::new());
+}
+
+#[test]
+fn a_service_with_no_deploy_table_has_no_rollback() {
+    let db = db("board_rollback_none");
+    release(&db, "O/alpha", Some("v1.0.0"));
+    deriver(&db, OTHER).refresh(T0).unwrap();
+    assert_eq!(stored(&db, "alpha")["rollback"], json!([]));
+}
+
+#[test]
+fn an_older_entry_in_waiting_or_queued_changes_nothing_else() {
+    let plain = rollback_body(&[live_view("prod", "v5.0.0")], &[]);
+    let with = rollback_body(
+        &[
+            live_view("prod", "v5.0.0"),
+            view("prod", 2, Some("v4.0.0"), "waiting", SHA40),
+            view("prod", 3, Some("v3.0.0"), "queued", SHA40),
+        ],
+        &[],
+    );
+    for field in [
+        "in_progress",
+        "staging",
+        "production",
+        "behind",
+        "mismatch",
+        "offers",
+    ] {
+        assert_eq!(with[field], plain[field], "{field}");
+    }
+    assert_eq!(with["in_progress"], json!([]));
+    assert_eq!(names(&with, "prod"), Vec::<String>::new());
+}
+
+#[test]
+fn a_history_entry_never_changes_what_is_live_or_behind() {
+    let db = db("board_rollback_live");
+    release(&db, "O/svc", Some("v2.0.0"));
+    statuses(&db, "O/svc", &[("v2.0.0", Some("success"))]);
+    live(&db, "O/svc", "prod", "v1.0.0");
+    // A newer, live-looking entry only in the history.
+    history(
+        &db,
+        "O/svc",
+        "prod",
+        &[view("prod", 5, Some("v2.0.0"), "success", SHA64)],
+        T0,
+    );
+    deriver(&db, SVC).refresh(T0).unwrap();
+    let body = stored(&db, "svc");
+    assert_eq!(body["production"]["version"], "v1.0.0");
+    assert_eq!(body["behind"], true);
+    assert_eq!(body["mismatch"], false);
+}
+
+#[test]
+fn an_old_failed_or_unreadable_history_row_leaves_the_row_time_alone() {
+    let t = |db: &Db| {
+        db.snapshot("board", "deploys/svc")
+            .unwrap()
+            .unwrap()
+            .fetched_at_ms
+    };
+    // Old.
+    let db1 = db("board_rollback_time_old");
+    release(&db1, "O/svc", Some("v2.0.0"));
+    live(&db1, "O/svc", "prod", "v1.0.0");
+    history(
+        &db1,
+        "O/svc",
+        "prod",
+        &[old("prod", 2, "v0.9.0")],
+        T0 - 600_000,
+    );
+    deriver(&db1, SVC).refresh(T0 + 5).unwrap();
+    assert_eq!(t(&db1), Some(ms(T0)));
+    // Only an error, no body.
+    let db2 = db("board_rollback_time_err");
+    release(&db2, "O/svc", Some("v2.0.0"));
+    live(&db2, "O/svc", "prod", "v1.0.0");
+    db2.snapshot_failed("github", "history/O/svc/prod", "boom", ms(T0 + 3))
+        .unwrap();
+    deriver(&db2, SVC).refresh(T0 + 5).unwrap();
+    assert_eq!(t(&db2), Some(ms(T0)));
+    assert_eq!(names(&stored(&db2, "svc"), "prod"), Vec::<String>::new());
+    // A body that does not parse.
+    let db3 = db("board_rollback_time_bad");
+    release(&db3, "O/svc", Some("v2.0.0"));
+    live(&db3, "O/svc", "prod", "v1.0.0");
+    put(
+        &db3,
+        "github",
+        "history/O/svc/prod",
+        &json!({"x": 1}),
+        T0 - 9,
+    );
+    deriver(&db3, SVC).refresh(T0 + 5).unwrap();
+    assert_eq!(t(&db3), Some(ms(T0)));
+    assert_eq!(names(&stored(&db3, "svc"), "prod"), Vec::<String>::new());
+}
+
+#[test]
+fn unchanged_inputs_give_the_same_rollback_bytes() {
+    let db = db("board_rollback_pure");
+    release(&db, "O/svc", Some("v9.0.0"));
+    live(&db, "O/svc", "prod", "v5.0.0");
+    history(
+        &db,
+        "O/svc",
+        "prod",
+        &[live_view("prod", "v5.0.0"), old("prod", 2, "v4.0.0")],
+        T0,
+    );
+    let d = deriver(&db, SVC);
+    assert!(d.refresh(T0).unwrap());
+    let first = db.snapshot("board", "deploys/svc").unwrap().unwrap().body;
+    assert!(first.as_deref().unwrap().contains("\"rollback\""));
+    assert!(!d.refresh(T0 + 1).unwrap());
+    assert_eq!(
+        db.snapshot("board", "deploys/svc").unwrap().unwrap().body,
+        first
+    );
+}
+
+#[test]
+fn a_stored_body_with_rollback_still_parses_as_a_deploy_row() {
+    let body = rollback_body(
+        &[live_view("prod", "v5.0.0"), old("prod", 2, "v4.0.0")],
+        &[],
+    );
+    assert_eq!(names(&body, "prod"), ["v4.0.0"]);
+    let row: board::DeployRow = serde_json::from_value(body).unwrap();
+    assert_eq!(row.production.unwrap().version, "v5.0.0");
+    assert_eq!(row.latest_release.unwrap().tag, "v9.0.0");
+}
+
+#[test]
+fn the_history_key_is_not_on_the_stream() {
+    assert_eq!(topic("github", "history/O/svc/prod"), None);
 }

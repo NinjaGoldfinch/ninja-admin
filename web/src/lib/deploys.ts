@@ -14,11 +14,22 @@ export type Offer = {
 	refusal: string | null;
 };
 
+// One earlier version the hub lists for a rollback, with the refusal name the
+// hub's checks give it now, or null.
+export type RollbackVersion = { version: string; refusal: string | null };
+
+// The earlier versions of one environment, newest first.
+export type Rollback = {
+	environment: "staging" | "prod";
+	versions: RollbackVersion[];
+};
+
 export type DeployRow = {
 	key: string;
 	service: string;
 	repo: string | null;
 	offers: Offer[];
+	rollback: Rollback[];
 	stale: boolean;
 	latest: string;
 	staging: string;
@@ -30,7 +41,7 @@ export type DeployRow = {
 	marksTone: Tone;
 };
 
-const NONE = "—";
+export const NONE = "—";
 
 type Obj = Record<string, unknown>;
 
@@ -103,6 +114,62 @@ function offersOf(v: unknown): Offer[] {
 	return out;
 }
 
+// The most versions the hub lists for one environment.
+export const ROLLBACK_MAX = 4;
+
+// A release tag as the hub reads it: `v`, three runs of digits separated by
+// dots, then optionally `-` and letters, digits and dots; at most 64 bytes.
+const RELEASE_TAG = /^v[0-9]+[.][0-9]+[.][0-9]+(?:-[A-Za-z0-9.]+)?$/;
+const isReleaseTag = (v: string): boolean =>
+	v.length <= 64 && RELEASE_TAG.test(v);
+
+// What the screen says under the list. It is the hub's best knowledge, not a
+// limit.
+export const ROLLBACK_NOTE =
+	"This list is the hub's best knowledge of what is still on the host. An older version is uploaded again if it is gone.";
+
+// One entry that is whole, or null: an entry with any bad part is dropped
+// whole, so a malformed entry gives no list.
+function rollbackEntry(v: unknown): Rollback | null {
+	const o = obj(v);
+	if (
+		!o ||
+		(o.environment !== "staging" && o.environment !== "prod") ||
+		!Array.isArray(o.versions) ||
+		o.versions.length > ROLLBACK_MAX
+	) {
+		return null;
+	}
+	const versions: RollbackVersion[] = [];
+	for (const e of o.versions) {
+		const x = obj(e);
+		const version = text(x?.version);
+		if (
+			!x ||
+			version === null ||
+			!isReleaseTag(version) ||
+			versions.some((y) => y.version === version) ||
+			(x.refusal !== null && text(x.refusal) === null)
+		) {
+			return null;
+		}
+		versions.push({ version, refusal: x.refusal as string | null });
+	}
+	return { environment: o.environment, versions };
+}
+
+function rollbackOf(v: unknown): Rollback[] {
+	if (!Array.isArray(v)) return [];
+	const out: Rollback[] = [];
+	for (const e of v) {
+		const r = rollbackEntry(e);
+		if (r !== null && !out.some((x) => x.environment === r.environment)) {
+			out.push(r);
+		}
+	}
+	return out;
+}
+
 export function deployRows(
 	items: ReadonlyMap<string, StreamItem>,
 ): DeployRow[] {
@@ -134,6 +201,7 @@ export function deployRows(
 			service,
 			repo: text(b.repo),
 			offers: offersOf(b.offers),
+			rollback: rollbackOf(b.rollback),
 			stale: it.stale,
 			latest: text(obj(b.latest_release)?.tag) ?? NONE,
 			staging: text(obj(b.staging)?.version) ?? NONE,

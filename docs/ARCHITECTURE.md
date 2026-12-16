@@ -39,6 +39,21 @@ never answered has a row with an error and no body, and a failed fetch changes
 only the error, so the old body and its fetch time stay. The sources so far are
 `github`, `contract`, `ingest` and `board`.
 
+The `github` source (P1-01, P2-04) has `repos`, `ci/{repo}`, `pulls/{repo}`,
+`release/{repo}`, `deployments/{repo}/{env}` and `statuses/{repo}`, and one more
+for each configured service and environment, `history/{repo}/{env}` (P2-04): a
+list of deployments (the same shape as `deployments/`), newest first, that
+starts with the live one, then holds the older entries of the same page of
+GitHub's deployments list, read down to five distinct release-tag versions that
+reached live (the live one counts) or the end of the page, and `[]` when
+nothing is live. It is read after every `deployments/` and `statuses/` row of
+the sweep has been tried, with no second list call, and is written only when all
+its reads succeeded. Any other failure while reading it is recorded on this key
+alone (the old body and time stay) and ends the reading of older entries for
+that sweep, so it never fails or delays a `deployments/` or `statuses/` row; a
+rate limit stops the sweep as everywhere. It is not on the stream, and is
+pruned with its service. The board reads it without counting its fetch time.
+
 The `contract` source (P1-04) has one key for each configured service,
 `service/{name}`. Its body is always written from the parsed contract types,
 never from the bytes a service sent, and holds no time that changes on every
@@ -143,7 +158,7 @@ The other tables are still proposed:
 |---|---|
 | Service status over the contract | 5 to 10 seconds. The poller uses 10 seconds, stale after 30 seconds (three intervals, the stream's rule) and `down` after 60 seconds with no good status. The owner agreed all three on 2026-12-14. |
 | GitHub runs in progress | 5 seconds while a run the panel started is live. **Proposed**, not agreed. The P2-03 follower uses 5 seconds. |
-| GitHub releases, deployments, statuses, pull requests | 60 seconds, agreed by the owner on 2026-12-14. |
+| GitHub releases, deployments, statuses, pull requests | 60 seconds, agreed by the owner on 2026-12-14. The `history/` rows (P2-04) are read in the same sweep and add no interval. At start, each older entry read costs one status call and, when it has a job, one job call: at most 28 for each environment (14 entries, two calls each), once. Later, an entry whose status is `inactive`, `failure` or `error` with a finished job is settled and costs nothing; each older entry that never settles costs one conditional status call a sweep, and a 304 does not count against GitHub's limit. |
 | `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The limit of 20 seconds for each host's calls (`HOST_DEADLINE` in `collectors/hosts.rs`) is the hub's current value and is still **proposed**, not agreed. |
 | Cloudflare analytics | 1 to 5 minutes, several datasets in one GraphQL request. **Proposed**, not agreed. |
 
@@ -172,7 +187,7 @@ it and a gate step fails when they are out of date.
     answered yet does have one, with the state `unknown`), and no error text is
     ever sent.
   - **Topics so far.** For `github`, the keys `repos`, `ci/`, `pulls/` and
-    `release/` are `repos`, and `deployments/` and `statuses/` are `deploys`.
+    `release/` are `repos`, and `deployments/` and `statuses/` are `deploys` (`history/` has no topic).
     For `contract`, the keys that begin with `service/` are `services`. Any
     other `contract` key has no topic. For `ingest`, the keys that begin with
     `host/` are `hosts`, and any other `ingest` key has no topic. For `board`,
@@ -525,10 +540,30 @@ GitHub call of its own.
   so it makes no GitHub call and holds no time. A service with no `deploy` table
   has an empty list. It is a preview: `POST /api/deploys` stays the real check
   and reads the tag's statuses live. The structure is `BoardRow`, which
-  flattens `DeployRow` and adds `offers`, so a reader of `DeployRow` ignores it.
+  flattens `DeployRow` and adds `offers` and `rollback`, so a reader of
+  `DeployRow` ignores them.
+- **Rollback (P2-04).** Each stored body also has `rollback`, after `offers`: one
+  entry for each configured environment among `staging` and `prod`, in that
+  order (none for a service with no `deploy` table), with `environment` and
+  `versions`, newest first. A version is listed when its entry in
+  `history/{repo}/{env}` reached live (the rule of `live_entry`, shared as
+  `reached_live`), its job version has the shape of a release tag, it is not the
+  environment's live version and it was not listed before. At most four are
+  kept (the collector reads for five including the live one). When the live
+  version is not known, `versions` is empty. Each has `version` and `refusal`:
+  the refusal of `deploy_checks::check` for it, step-up treated as fresh and no
+  break-glass text, except that `statuses_unknown` is shown as `null`, because
+  `statuses/{repo}` holds only the latest release and the live versions, and the
+  POST reads that tag's statuses itself (a version once live in production has
+  `prod/deployed`). `under_way` and the other refusals are kept. The history is
+  read without counting its fetch time and its views never reach `in_progress`,
+  `staging`, `production`, `behind`, `mismatch` or `offers`: an old, failed or
+  missing `history/` row changes nothing else. The list is the hub's best
+  knowledge of what is still on the host and no limit.
 - **Inputs.** `release/{repo}`, `statuses/{repo}` and
   `deployments/{repo}/{env}` of `github`, for the service's configured
-  environments, and `service/{name}` of `contract`. A body that does not parse
+  environments, `history/{repo}/{env}` of `github` (for `rollback` only, and not
+  counted toward the row's time), and `service/{name}` of `contract`. A body that does not parse
   counts as missing, and the log names its key only. Staging is the environment
   `staging` and production is `prod`, as in `ngf-deploy` and `deploy.yml`. What
   is live is decided by the same rule as the collector's (`live_entry`).
@@ -796,9 +831,28 @@ allowed, and the POST stays the real check.
 - **Policy.** Classes only: no `style` attribute or directive. No console call,
   storage, cookie or URL change. Nothing from an answer body or the run link is
   logged or kept.
-- **Not built.** Rollback (the list of versions still on the host): the GitHub
-  collector stops at the live deployment, so the stored history holds no older
-  version. It needs its own task.
+- **Rollback.** Under each environment's deploy button, when the hub lists
+  versions (`rollback`, see "The deploy board"), the screen shows a select of
+  them (a version with a refusal is disabled and shows its fixed text from
+  `REFUSAL_TEXT`), a "Deploy selected version" button and a note that the list
+  is the hub's best knowledge of what is still on the host and that an older
+  version is uploaded again if it is gone. The button opens the same confirm
+  panel as a production deploy, for staging too, naming the service, the version
+  and the environment and saying it replaces the live version. It uses the same
+  attempt (`runKey`), `request_id`, step-up and answer code as the deploy
+  buttons, so confirming sends exactly `service`, `env`, `version` and
+  `request_id`, and there is no break-glass from the list. The button has the
+  same rules as the deploy buttons (stream live, row not stale, no open attempt,
+  no run under way) and the chosen version's own refusal. One function gives the
+  chosen version (the stored pick if it is still listed, else the first without
+  a refusal, else the first), and the select and the click both use it; the
+  attempt's version is fixed when the panel opens. `deploys.ts` drops a whole
+  `rollback` entry that is malformed: an environment that is not `staging` or
+  `prod`, more than four versions, a version that is not a release tag or is
+  repeated, or a refusal that is not `null` or a name. While a rollback panel is
+  open the environment's deploy button is off, and the other way round. A
+  rollback to a version that has left the host works, because the deploy action
+  uploads it again.
 
 ## Dependencies
 

@@ -838,3 +838,297 @@ test("the deploys screen looks right", async () => {
 		.element(page.elementLocator(document.body))
 		.toMatchScreenshot("deploys");
 });
+
+// ---- P2-04: the rollback list ----
+
+const listOf = (env: string, versions: [string, string | null][]) => ({
+	environment: env,
+	versions: versions.map(([version, refusal]) => ({ version, refusal })),
+});
+
+const PROD_LIST: [string, string | null][] = [
+	["v2.11.0", null],
+	["v2.10.0", "under_way"],
+	["v2.9.0", null],
+];
+const STAGING_LIST: [string, string | null][] = [
+	["v2.11.0", null],
+	["v2.10.0", null],
+];
+
+const RB = (extra: Record<string, unknown> = {}, stale = false) =>
+	RP(
+		{
+			rollback: [listOf("staging", STAGING_LIST), listOf("prod", PROD_LIST)],
+			...extra,
+		},
+		stale,
+	);
+
+const rbBlock = (env: string) =>
+	block("riot-proxy", env)?.querySelector(`[data-rollback="${env}"]`) ?? null;
+const selectOf = (env: string) =>
+	rbBlock(env)?.querySelector("select") as HTMLSelectElement;
+const rbButton = (env: string) =>
+	buttonIn(rbBlock(env), "Deploy selected version") as HTMLButtonElement;
+const choose = (env: string, v: string) => {
+	const s = selectOf(env);
+	s.value = v;
+	s.dispatchEvent(new Event("change", { bubbles: true }));
+};
+const NOTE =
+	"This list is the hub's best knowledge of what is still on the host. An older version is uploaded again if it is gone.";
+
+test("the select lists the versions, a refused one with its fixed text, and the note is shown", async () => {
+	await setup([RB()]);
+	const s = selectOf("prod");
+	expect([...s.options].map((o) => o.value)).toEqual([
+		"v2.11.0",
+		"v2.10.0",
+		"v2.9.0",
+	]);
+	const refused = s.options[1];
+	expect(refused.disabled).toBe(true);
+	expect(refused.textContent).toContain(REFUSAL_TEXT.get("under_way"));
+	expect(s.options[0].disabled).toBe(false);
+	// The default is the first version with no refusal.
+	expect(s.value).toBe("v2.11.0");
+	expect(txt(rbBlock("prod"))).toContain(NOTE);
+	expect(txt(rbBlock("staging"))).toContain(NOTE);
+	expect(rbButton("prod").disabled).toBe(false);
+	expect(document.querySelector("[style]")).toBeNull();
+});
+
+test("a row with no list, or an empty one, has no select; a list for an environment with no offer shows nothing", async () => {
+	await setup([
+		RP(),
+		bitem(
+			"zed",
+			body("zed", {
+				offers: [{ environment: "prod", version: null, refusal: "version" }],
+				rollback: [listOf("staging", STAGING_LIST), listOf("prod", [])],
+			}),
+		),
+	]);
+	expect(document.querySelectorAll("select").length).toBe(0);
+	expect(document.querySelector("[data-rollback]")).toBeNull();
+});
+
+test("when every version is refused the first is shown and the button is off with its text", async () => {
+	await setup([RB({ rollback: [listOf("prod", [["v2.10.0", "under_way"]])] })]);
+	expect(selectOf("prod").value).toBe("v2.10.0");
+	expect(rbButton("prod").disabled).toBe(true);
+	expect(txt(rbBlock("prod"))).toContain(REFUSAL_TEXT.get("under_way"));
+});
+
+test("the panel names the service, the version and the environment, and says it replaces the live version", async () => {
+	const h = hub([STARTED]);
+	const ids = makeIds();
+	await setup([RB()], { fetcher: h.f, newId: ids.newId });
+	choose("prod", "v2.9.0");
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	const panel = txt(confirmIn(block("riot-proxy", "prod")));
+	expect(panel).toContain("Deploy v2.9.0 of riot-proxy to production?");
+	expect(panel).toContain("replaces the live version (v2.12.0)");
+	expect(h.calls.length).toBe(0);
+	expect(ids.used.length).toBe(0);
+	// Staging gets a panel too: it does not send at the click.
+	choose("staging", "v2.10.0");
+	rbButton("staging").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "staging")))
+		.not.toBeNull();
+	const staging = txt(confirmIn(block("riot-proxy", "staging")));
+	expect(staging).toContain("Deploy v2.10.0 of riot-proxy to staging?");
+	expect(staging).toContain("replaces the live version (v2.12.0) in staging");
+	expect(
+		buttonIn(confirmIn(block("riot-proxy", "staging")), "Deploy to staging"),
+	).toBeTruthy();
+	expect(h.calls.length).toBe(0);
+	expect(document.querySelector("[style]")).toBeNull();
+	// Cancel sends nothing.
+	buttonIn(confirmIn(block("riot-proxy", "staging")), "Cancel")?.click();
+	await expect.poll(() => confirmIn(block("riot-proxy", "staging"))).toBeNull();
+	expect(h.calls.length).toBe(0);
+});
+
+test("confirming sends one request with the chosen version, four keys and one request id", async () => {
+	const h = hub([STARTED]);
+	const ids = makeIds();
+	await setup([RB()], { fetcher: h.f, newId: ids.newId });
+	choose("prod", "v2.9.0");
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	const go = buttonIn(
+		confirmIn(block("riot-proxy", "prod")),
+		"Deploy to production",
+	);
+	go?.click();
+	go?.click();
+	await expect.poll(() => txt(block("riot-proxy", "prod"))).toContain("Queued");
+	expect(h.posts()).toEqual([
+		{
+			service: "riot-proxy",
+			env: "prod",
+			version: "v2.9.0",
+			request_id: "request-id-0000000001",
+		},
+	]);
+	expect(ids.used.length).toBe(1);
+	expect(document.querySelector("[style]")).toBeNull();
+});
+
+test("a step-up answer uses the existing path: the same body is sent once more", async () => {
+	const h = hub([STEP, STARTED]);
+	const k = fakeCreds();
+	await setup([RB()], { fetcher: h.f, credentials: k.c });
+	choose("prod", "v2.9.0");
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	buttonIn(
+		confirmIn(block("riot-proxy", "prod")),
+		"Deploy to production",
+	)?.click();
+	await expect.poll(() => h.posts().length).toBe(2);
+	expect(h.posts()[1]).toEqual(h.posts()[0]);
+	expect(h.posts()[0].version).toBe("v2.9.0");
+	expect(k.k.gets).toBe(1);
+});
+
+test("a version with a refusal never opens a panel and is never sent", async () => {
+	const h = hub([STARTED]);
+	await setup([RB()], { fetcher: h.f });
+	choose("prod", "v2.10.0");
+	expect(selectOf("prod").value).toBe("v2.10.0");
+	await expect.poll(() => rbButton("prod").disabled).toBe(true);
+	expect(txt(rbBlock("prod"))).toContain(REFUSAL_TEXT.get("under_way"));
+	rbButton("prod").click();
+	await new Promise((r) => setTimeout(r, 30));
+	expect(confirmIn(block("riot-proxy", "prod"))).toBeNull();
+	expect(h.calls.length).toBe(0);
+});
+
+test("the attempt keeps the version named by the panel when the list changes before the confirm", async () => {
+	const h = hub([STARTED]);
+	const src = await setup([RB()], { fetcher: h.f });
+	choose("prod", "v2.9.0");
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	src.emit("deploys", RB({ rollback: [listOf("prod", [["v2.8.0", null]])] }));
+	await expect.poll(() => selectOf("prod").value).toBe("v2.8.0");
+	expect(txt(confirmIn(block("riot-proxy", "prod")))).toContain("v2.9.0");
+	buttonIn(
+		confirmIn(block("riot-proxy", "prod")),
+		"Deploy to production",
+	)?.click();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(h.posts()[0].version).toBe("v2.9.0");
+});
+
+test("a chosen version that leaves the list: the select and the panel agree on the default", async () => {
+	const h = hub([STARTED]);
+	const src = await setup([RB()], { fetcher: h.f });
+	choose("prod", "v2.9.0");
+	src.emit(
+		"deploys",
+		RB({
+			rollback: [
+				listOf("prod", [
+					["v2.8.0", "under_way"],
+					["v2.7.0", null],
+				]),
+			],
+		}),
+	);
+	await expect.poll(() => selectOf("prod").value).toBe("v2.7.0");
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	expect(txt(confirmIn(block("riot-proxy", "prod")))).toContain(
+		"Deploy v2.7.0 of riot-proxy to production?",
+	);
+	buttonIn(
+		confirmIn(block("riot-proxy", "prod")),
+		"Deploy to production",
+	)?.click();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(h.posts()[0].version).toBe("v2.7.0");
+});
+
+test("the button is off while the row is stale, the stream is not live, or a run is under way", async () => {
+	await setup([RB({}, true)]);
+	expect(rbButton("prod").disabled).toBe(true);
+	expect(txt(rbBlock("prod"))).toContain(REFUSAL_TEXT.get("board_stale"));
+	cleanup?.();
+	document.body.innerHTML = "";
+	await setup([RB()], { open: false });
+	expect(rbButton("prod").disabled).toBe(true);
+	expect(txt(rbBlock("prod"))).toContain("Waiting for the connection");
+	cleanup?.();
+	document.body.innerHTML = "";
+	await setup([RB(), runItem("deploying")]);
+	expect(rbButton("prod").disabled).toBe(true);
+	expect(txt(rbBlock("prod"))).toContain("A run is under way");
+	expect(rbButton("staging").disabled).toBe(false);
+});
+
+test("a rollback panel shuts the deploy button, and an open deploy panel shuts the rollback button", async () => {
+	const h = hub([STARTED]);
+	await setup([RB()], { fetcher: h.f });
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	const deploy = buttonIn(block("riot-proxy", "prod"), "Deploy to production");
+	expect(deploy?.disabled).toBe(true);
+	expect(txt(block("riot-proxy", "prod"))).toContain(
+		"A deploy request is open for this environment.",
+	);
+	expect(rbButton("prod").disabled).toBe(true);
+	buttonIn(confirmIn(block("riot-proxy", "prod")), "Cancel")?.click();
+	await expect.poll(() => confirmIn(block("riot-proxy", "prod"))).toBeNull();
+	// The other way round.
+	buttonIn(block("riot-proxy", "prod"), "Deploy to production")?.click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	expect(rbButton("prod").disabled).toBe(true);
+	expect(txt(rbBlock("prod"))).toContain(
+		"A deploy request is open for this environment.",
+	);
+	expect(h.calls.length).toBe(0);
+});
+
+test("a screen that is unmounted after a rollback click sends nothing", async () => {
+	const h = hub([STARTED]);
+	await setup([RB()], { fetcher: h.f });
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	cleanup?.();
+	cleanup = undefined;
+	await new Promise((r) => setTimeout(r, 30));
+	expect(h.calls.length).toBe(0);
+});
+
+test("the rollback list with its panel open looks right", async () => {
+	await setup([RB()]);
+	choose("prod", "v2.9.0");
+	rbButton("prod").click();
+	await expect
+		.poll(() => confirmIn(block("riot-proxy", "prod")))
+		.not.toBeNull();
+	expect(document.querySelector("[style]")).toBeNull();
+	await shot("deploys-rollback");
+});

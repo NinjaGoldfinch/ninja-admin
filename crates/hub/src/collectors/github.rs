@@ -9,6 +9,18 @@
 //! - for each configured service and environment, the deployments with the
 //!   status and job `ngf-deploy` reads to decide what is live, into
 //!   `deployments/{repo}/{env}`;
+//! - for each of those environments whose `deployments/` row was written, the
+//!   older entries of the same page, into `history/{repo}/{env}` (P2-04): the
+//!   live view first, then every older view read, newest first, or `[]` when
+//!   nothing is live. They are read after every `deployments/` and `statuses/`
+//!   row of the sweep has been tried, and on down the page until
+//!   [`HISTORY_VERSIONS`] distinct release-tag versions that reached live are
+//!   known (the live version counts) or the page ends. No second list call is
+//!   made. The row is written only when all its reads succeeded; a failure
+//!   other than a rate limit is recorded on it, keeps its old body and ends
+//!   this reading for the sweep, and touches no other row. It is not on the
+//!   stream. Settled entries cost no call, so at start a sweep makes up to two
+//!   calls for each older entry read, and later none for settled ones;
 //! - for each service, the `staging/smoke` and `prod/deployed` statuses of the
 //!   latest release and of each environment's live version, into
 //!   `statuses/{repo}`.
@@ -33,10 +45,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::db::Db;
+use crate::deploy_checks::is_release_tag;
 use crate::sources::SourceError;
 use crate::sources::github::{
     CommitStatus, Deployment, DeploymentState, DeploymentView, GitHub, Job, Release, job_id,
-    live_entry,
+    live_entry, reached_live,
 };
 
 /// The `source` column of this collector's rows.
@@ -131,6 +144,21 @@ pub async fn run_loop<G: GitHub>(
             _ = stop.wait_for(|s| *s) => return,
         }
     }
+}
+
+/// How many distinct release-tag versions that reached live the older entries
+/// are read for, the live one counted. The board lists at most one fewer.
+pub const HISTORY_VERSIONS: usize = 5;
+
+/// An environment whose `deployments/` row was written, and what is left of
+/// its page to read for `history/`.
+struct Pending {
+    repo: String,
+    env: String,
+    /// The live view, which ends the `deployments/` body.
+    live: Option<DeploymentView>,
+    /// The entries of the page after the live one, newest first.
+    rest: Vec<Deployment>,
 }
 
 /// A rate limit, with the wait GitHub gave if it gave one.
@@ -289,6 +317,7 @@ impl<G: GitHub> GitHubCollector<G> {
                 expected.push(format!("statuses/{}", s.repo));
                 for e in &s.environments {
                     expected.push(format!("deployments/{}/{e}", s.repo));
+                    expected.push(format!("history/{}/{e}", s.repo));
                 }
             }
             if let Err(e) = self.db.prune_snapshots(SOURCE, &expected) {
@@ -310,8 +339,21 @@ impl<G: GitHub> GitHubCollector<G> {
             }
         }
 
+        let mut pending: Vec<Pending> = Vec::new();
         for service in self.services.clone() {
-            self.service(&service, &mut releases, now, report).await?;
+            self.service(&service, &mut releases, &mut pending, now, report)
+                .await?;
+        }
+        // The older entries are read after every `deployments/` and
+        // `statuses/` row of every service has been tried, so they delay none
+        // of them. A failure other than a rate limit ends this reading for the
+        // sweep and touches no other row.
+        for p in pending {
+            let key = format!("history/{}/{}", p.repo, p.env);
+            let read = self.older(&p).await;
+            if self.finish(&key, read, now, report)?.is_err() {
+                break;
+            }
         }
         let services = &self.services;
         let wanted = |k: &CacheKey| {
@@ -329,6 +371,7 @@ impl<G: GitHub> GitHubCollector<G> {
         &mut self,
         service: &ServiceRepo,
         releases: &mut HashMap<String, Result<Option<Release>, SourceError>>,
+        pending: &mut Vec<Pending>,
         now: u64,
         report: &mut SweepReport,
     ) -> Result<(), Limited> {
@@ -337,14 +380,24 @@ impl<G: GitHub> GitHubCollector<G> {
         // The first failure that the statuses depend on.
         let mut dependency: Option<SourceError> = None;
         for env in &service.environments {
-            let walked = self.walk(repo, env).await;
+            let (walked, rest) = match self.walk(repo, env).await {
+                Ok((views, rest)) => (Ok(views), rest),
+                Err(e) => (Err(e), Vec::new()),
+            };
             let key = format!("deployments/{repo}/{env}");
             match self.finish(&key, walked, now, report)? {
                 Ok(views) => {
-                    let live = live_entry(&views)
+                    let at = live_entry(&views);
+                    let live = at
                         .and_then(|i| views[i].job.as_ref())
                         .and_then(|j| j.version.clone());
                     live_tags.extend(live);
+                    pending.push(Pending {
+                        repo: repo.clone(),
+                        env: env.clone(),
+                        live: at.map(|i| views[i].clone()),
+                        rest,
+                    });
                 }
                 Err(e) => dependency = dependency.or(Some(e)),
             }
@@ -415,11 +468,16 @@ impl<G: GitHub> GitHubCollector<G> {
         Ok(out)
     }
 
-    /// The deployments of one environment, newest first, down to the live one.
+    /// The deployments of one environment, newest first, down to the live one,
+    /// and the rest of the same page after it (empty when nothing is live).
     ///
     /// A `Refused` answer for one deployment's status or job means "none" for
     /// that entry. Any other failure fails the whole environment.
-    async fn walk(&mut self, repo: &str, env: &str) -> Result<Vec<DeploymentView>, SourceError> {
+    async fn walk(
+        &mut self,
+        repo: &str,
+        env: &str,
+    ) -> Result<(Vec<DeploymentView>, Vec<Deployment>), SourceError> {
         self.calls += 1;
         let page: Vec<Deployment> = self.github.deployments(repo, env).await?;
         let ids: HashSet<u64> = page.iter().map(|d| d.id).collect();
@@ -427,60 +485,101 @@ impl<G: GitHub> GitHubCollector<G> {
         self.settled.retain(|k, _| !this(k) || ids.contains(&k.2));
 
         let mut views: Vec<DeploymentView> = Vec::new();
-        for deployment in page {
-            let key: CacheKey = (repo.to_string(), env.to_string(), deployment.id);
-            if let Some(view) = self.settled.get(&key) {
-                views.push(view.clone());
-            } else {
-                self.calls += 1;
-                let status =
-                    soft(self.github.deployment_status(repo, deployment.id).await)?.flatten();
-                let job_number = status
-                    .as_ref()
-                    .and_then(|s| s.log_url.as_deref())
-                    .and_then(job_id);
-                let job = match job_number {
-                    None => None,
-                    Some(n) => match self.jobs.get(&(repo.to_string(), n)) {
-                        Some(job) => {
-                            self.jobs_used.insert((repo.to_string(), n));
-                            Some(job.clone())
-                        }
-                        None => {
-                            self.calls += 1;
-                            let job = soft(self.github.job(repo, n).await)?;
-                            if let Some(j) = job.as_ref().filter(|j| j.completed) {
-                                let id = (repo.to_string(), n);
-                                self.jobs_used.insert(id.clone());
-                                self.jobs.insert(id, j.clone());
-                            }
-                            job
-                        }
-                    },
-                };
-                let stable = status.as_ref().is_some_and(|s| {
-                    matches!(
-                        s.state,
-                        DeploymentState::Inactive
-                            | DeploymentState::Failure
-                            | DeploymentState::Error
-                    )
-                }) && job.as_ref().is_none_or(|j| j.completed);
-                let view = DeploymentView {
-                    deployment,
-                    status,
-                    job,
-                };
-                if stable {
-                    self.settled.insert(key, view.clone());
-                }
-                views.push(view);
-            }
+        let mut page = page.into_iter();
+        while let Some(deployment) = page.next() {
+            views.push(self.view_of(repo, env, deployment).await?);
             if live_entry(&views).is_some() {
-                break;
+                return Ok((views, page.collect()));
             }
         }
-        Ok(views)
+        Ok((views, Vec::new()))
+    }
+
+    /// One deployment with its newest status and its job: from the settled
+    /// cache when it is there, else by asking.
+    async fn view_of(
+        &mut self,
+        repo: &str,
+        env: &str,
+        deployment: Deployment,
+    ) -> Result<DeploymentView, SourceError> {
+        let key: CacheKey = (repo.to_string(), env.to_string(), deployment.id);
+        if let Some(view) = self.settled.get(&key) {
+            return Ok(view.clone());
+        }
+        self.calls += 1;
+        let status = soft(self.github.deployment_status(repo, deployment.id).await)?.flatten();
+        let job_number = status
+            .as_ref()
+            .and_then(|s| s.log_url.as_deref())
+            .and_then(job_id);
+        let job = match job_number {
+            None => None,
+            Some(n) => match self.jobs.get(&(repo.to_string(), n)) {
+                Some(job) => {
+                    self.jobs_used.insert((repo.to_string(), n));
+                    Some(job.clone())
+                }
+                None => {
+                    self.calls += 1;
+                    let job = soft(self.github.job(repo, n).await)?;
+                    if let Some(j) = job.as_ref().filter(|j| j.completed) {
+                        let id = (repo.to_string(), n);
+                        self.jobs_used.insert(id.clone());
+                        self.jobs.insert(id, j.clone());
+                    }
+                    job
+                }
+            },
+        };
+        let stable = status.as_ref().is_some_and(|s| {
+            matches!(
+                s.state,
+                DeploymentState::Inactive | DeploymentState::Failure | DeploymentState::Error
+            )
+        }) && job.as_ref().is_none_or(|j| j.completed);
+        let view = DeploymentView {
+            deployment,
+            status,
+            job,
+        };
+        if stable {
+            self.settled.insert(key, view.clone());
+        }
+        Ok(view)
+    }
+
+    /// The body of `history/{repo}/{env}`: the live view, then the older
+    /// entries of the same page, newest first, read until [`HISTORY_VERSIONS`]
+    /// distinct release-tag versions that reached live are known. The live
+    /// version takes one place even when it is not a release tag. The next
+    /// entry is not asked once the places are full. It makes no list call.
+    async fn older(&mut self, p: &Pending) -> Result<Vec<DeploymentView>, SourceError> {
+        let Some(live) = &p.live else {
+            return Ok(Vec::new());
+        };
+        let mut out = vec![live.clone()];
+        let mut known: Vec<String> = live
+            .job
+            .as_ref()
+            .and_then(|j| j.version.clone())
+            .into_iter()
+            .collect();
+        for deployment in &p.rest {
+            if known.len() >= HISTORY_VERSIONS {
+                break;
+            }
+            let view = self.view_of(&p.repo, &p.env, deployment.clone()).await?;
+            if reached_live(&view)
+                && let Some(v) = view.job.as_ref().and_then(|j| j.version.as_deref())
+                && is_release_tag(v)
+                && !known.iter().any(|k| k == v)
+            {
+                known.push(v.to_string());
+            }
+            out.push(view);
+        }
+        Ok(out)
     }
 }
 

@@ -967,8 +967,9 @@ differences listed below.
 
 `crates/hub/src/release.rs` (the routes, the table and the follower) and
 `crates/hub/src/signing.rs` (the key and the tag signature). The page that uses
-the routes is a later task, and no real tag has been made by the hub yet. All
-names, limits and states below are the hub's own and **Proposed**.
+the routes is the Releases screen (see "The release page (P3-03)" below), and no
+real tag has been made by the hub yet. All names, limits and states below are
+the hub's own and **Proposed**.
 
 **Routes.** Both are on the main listener behind the session guard.
 
@@ -1111,6 +1112,48 @@ immutable releases accepts a change to a release body. The design is safe if the
 first is false: the hub compares GitHub's payload with its own and makes no ref
 unless GitHub says the tag is verified, so the cost is a tag object nothing
 points to. The fixtures for the create answers are hand-written.
+
+### The release page (P3-03)
+
+`web/src/lib/Releases.svelte` (the screen), `ReleaseConfirm.svelte` (the
+confirm), `releases.ts` (the preview parser, the fixed texts, the link rule and
+the notes rule) and `releaseRequest.ts` (the two requests). It adds no route and
+no dependency, and it changes nothing under `crates/`. Every name is the hub's
+own and so **Proposed**, as above.
+
+- **Which services.** The hub has no list of the services that have a `release`
+  table. The page takes the services of the deploy board and asks for one
+  preview each, one at a time. A service that answers `no_release` is left out
+  and named in one muted line.
+- **What it shows.** The commits since the last stable tag, the checks that are
+  not green by name, the version file's path and value, the three proposed
+  versions each with `Allowed` or a fixed text, and a notes field. The texts are
+  fixed and keyed by refusal name. A name the page does not know is shown as
+  itself, as text. The hub's `message` is never read. Repository text (commit
+  titles, check names, the version file's value, notes) is shown only as text.
+  With `signing_set` false the page says the signing key is not set up and
+  offers no Release button.
+- **One request id for each attempt.** The Release button opens a confirm that
+  names the service, the version and the full commit of the preview, and the
+  page sends that commit back unchanged. The body is built once for the attempt
+  and sent through the P2-04 step-up helper. "Try again" after no answer sends
+  the same text with the same `request_id`; a refusal or a step-up problem ends
+  the attempt, and the next click makes a new id. The preview of the service is
+  read again after every ended attempt, and never while a request is being sent.
+- **Notes.** Carriage returns are removed, any other control character but a line
+  feed and a tab is refused, white space at the end is dropped, and the code
+  points are counted against 8000 (the hub checks again). The text the confirm
+  shows is the text that is sent, and empty is no `notes` key.
+- **The follow.** While the latest request of a service is `tagging` or
+  `unconfirmed`, the page reads that preview every 30 seconds, and stops at
+  `tagged`, `refused` or `lost`, when the screen goes, or after 20 re-reads
+  (then it asks for a Refresh). A 429 waits for the next read. `under_way` on a
+  retry starts the follow.
+- **The link.** `https://github.com/<repo>/releases/tag/<tag>` is built from the
+  preview's repository and a tag that fits the pattern grammar. The hub's
+  `tag_url` is never used.
+- **Style.** Classes only, no `style` attribute and no form that can submit, as
+  the page's policy needs.
 
 ### Dispatch and follow (P2-03)
 

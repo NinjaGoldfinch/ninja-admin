@@ -1,0 +1,908 @@
+import { mount, unmount } from "svelte";
+import { afterEach, expect, test } from "vitest";
+import { page } from "vitest/browser";
+import "../styles";
+import { FakeSource, item } from "./fakeSource";
+import Releases from "./Releases.svelte";
+import {
+	NOTES_REFUSED_TEXT,
+	RELEASE_STEP_UP_TEXT,
+	releaseReasonText,
+	SIGNING_NOT_SET_TEXT,
+} from "./releases";
+import type { CredentialsLike } from "./signin";
+import { connectStream } from "./stream";
+
+const T = Date.UTC(2026, 11, 14, 9, 30);
+const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+const OTHER = "fedcba9876543210fedcba9876543210fedcba98";
+
+const board = (service: string) =>
+	item(
+		"board",
+		`deploys/${service}`,
+		{
+			service,
+			repo: `o/${service}`,
+			latest_release: null,
+			staging: null,
+			production: null,
+			in_progress: [],
+			contract_version: null,
+			behind: false,
+			mismatch: false,
+		},
+		{ topic: "deploys", fetched_at_ms: T },
+	);
+
+const ALLOWED = [
+	{ version: "v0.4.1", outcome: "allowed", file_matches: true },
+	{ version: "v0.5.0", outcome: "version_mismatch", file_matches: false },
+	{ version: "v1.0.0", outcome: "version_mismatch", file_matches: false },
+];
+
+const pv = (service: string, extra: Record<string, unknown> = {}) => ({
+	service,
+	repo: `o/${service}`,
+	signing_set: true,
+	default_branch: "main",
+	commit: COMMIT,
+	latest_stable: "v0.4.0",
+	commits: [
+		{ sha: "a1b2c3d", title: "Add the release page" },
+		{ sha: "b2c3d4e", title: "Fix the audit filter" },
+		{ sha: "c3d4e5f", title: "Update the docs" },
+	],
+	commits_total: 3,
+	commits_cut: false,
+	checks: { not_green: [], not_green_cut: false },
+	version_file: {
+		path: "Cargo.toml",
+		kind: "cargo",
+		value: "0.4.1",
+		value_cut: false,
+		refusal: null,
+	},
+	proposals: { patch: "v0.4.1", minor: "v0.5.0", major: "v1.0.0" },
+	results: ALLOWED,
+	latest_request: null,
+	...extra,
+});
+
+const lastRequest = (state: string, notes = "pending", tag = "v0.4.1") => ({
+	request_id: "request-id-0000000001",
+	tag,
+	state,
+	notes_state: notes,
+});
+
+let cleanup: (() => void) | undefined;
+afterEach(async () => {
+	await page.viewport(960, 540);
+	cleanup?.();
+	cleanup = undefined;
+	document.body.innerHTML = "";
+});
+
+const buf = (...n: number[]) => new Uint8Array(n).buffer;
+
+type Reply = { status: number; body?: unknown } | "network";
+
+const STEP: Reply = { status: 403, body: { error: "step_up_required" } };
+const TAGGED = (extra: Record<string, unknown> = {}): Reply => ({
+	status: 201,
+	body: {
+		request_id: "x",
+		service: "ninja-admin",
+		tag: "v0.4.1",
+		commit: COMMIT,
+		state: "tagged",
+		tag_url: "https://evil.example/tag",
+		...extra,
+	},
+});
+const ok = (b: unknown): Reply => ({ status: 200, body: b });
+const NO_RELEASE: Reply = { status: 422, body: { error: "no_release" } };
+const STEP_ROUTES: Record<string, Reply> = {
+	"/auth/step-up/start": {
+		status: 200,
+		body: {
+			challenge: "AQI",
+			rpId: "h.example",
+			userVerification: "required",
+			allowCredentials: [],
+		},
+	},
+	"/auth/step-up/finish": { status: 200, body: { ok: true } },
+};
+
+// A fake hub. The answers for each service's preview and for the post come
+// from lists, in order, and the last one repeats. Everything is recorded.
+function hub(
+	previews: Record<string, Reply[]>,
+	posts: Reply[] = [{ status: 500 }],
+) {
+	const calls: { path: string; body: string }[] = [];
+	const seen: Record<string, number> = {};
+	let n = 0;
+	const f = async (path: string, init: RequestInit = {}) => {
+		calls.push({ path, body: String(init.body ?? "") });
+		let r: Reply = { status: 500 };
+		if (path === "/api/releases") {
+			r = posts[Math.min(n++, posts.length - 1)] ?? { status: 500 };
+		} else if (path.startsWith("/api/releases?service=")) {
+			const s = decodeURIComponent(path.split("=")[1] ?? "");
+			const list = previews[s] ?? [NO_RELEASE];
+			const i = seen[s] ?? 0;
+			seen[s] = i + 1;
+			r = list[Math.min(i, list.length - 1)] ?? { status: 500 };
+		} else {
+			r = STEP_ROUTES[path] ?? { status: 500 };
+		}
+		if (r === "network") throw new TypeError("down");
+		return new Response(r.body === undefined ? null : JSON.stringify(r.body), {
+			status: r.status,
+		});
+	};
+	return {
+		f,
+		calls,
+		posts: () => calls.filter((c) => c.path === "/api/releases"),
+		gets: (s?: string) =>
+			calls.filter((c) =>
+				s === undefined
+					? c.path.startsWith("/api/releases?")
+					: c.path === `/api/releases?service=${encodeURIComponent(s)}`,
+			).length,
+		paths: () => calls.map((c) => c.path),
+	};
+}
+
+function fakeCreds(cancel = false) {
+	const k = { gets: 0 };
+	const c = {
+		create: async () => null,
+		get: async () => {
+			k.gets += 1;
+			if (cancel) throw new DOMException("x", "NotAllowedError");
+			return {
+				id: "a",
+				rawId: buf(1),
+				type: "public-key",
+				response: {
+					clientDataJSON: buf(1),
+					authenticatorData: buf(2),
+					signature: buf(3),
+					userHandle: null,
+				},
+			};
+		},
+	} as unknown as CredentialsLike;
+	return { c, k };
+}
+
+function makeIds() {
+	const used: string[] = [];
+	return {
+		used,
+		newId: () => {
+			const id = `request-id-${String(used.length + 1).padStart(10, "0")}`;
+			used.push(id);
+			return id;
+		},
+	};
+}
+
+type Opts = {
+	services?: string[];
+	credentials?: CredentialsLike;
+	newId?: () => string;
+	onsignedout?: () => void;
+	open?: boolean;
+	followMs?: number;
+	ready?: boolean;
+};
+
+async function setup(
+	f: (p: string, i?: RequestInit) => Promise<Response>,
+	opts: Opts = {},
+) {
+	await document.fonts.load('400 14px "IBM Plex Sans"');
+	await document.fonts.load('500 14px "IBM Plex Sans"');
+	await document.fonts.ready;
+	const src = new FakeSource();
+	const stream = connectStream("/x", () => src);
+	const host = document.createElement("div");
+	host.className = "p-4";
+	document.body.append(host);
+	const comp = mount(Releases, {
+		target: host,
+		props: {
+			stream,
+			fetcher: f,
+			credentials: opts.credentials ?? fakeCreds().c,
+			newId: opts.newId ?? makeIds().newId,
+			onsignedout: opts.onsignedout ?? (() => {}),
+			followMs: opts.followMs ?? 60000,
+		},
+	});
+	let gone = false;
+	const stop = () => {
+		if (gone) return;
+		gone = true;
+		unmount(comp);
+		stream.close();
+	};
+	cleanup = stop;
+	if (opts.open !== false) src.emit("open", "");
+	src.emit("snapshot", {
+		items: (opts.services ?? ["ninja-admin", "kage-recorder"]).map(board),
+	});
+	if (opts.ready !== false) {
+		await expect
+			.poll(() => document.querySelector("[data-head]"))
+			.not.toBeNull();
+	}
+	return { src, stop };
+}
+
+const card = (s = "ninja-admin") =>
+	document.querySelector(`[data-release="${s}"]`);
+const txt = (el: Element | null | undefined) =>
+	el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+const button = (el: Element | null | undefined, name: string) =>
+	[...(el?.querySelectorAll("button") ?? [])].find(
+		(b) => b.textContent?.trim() === name,
+	);
+const release = () =>
+	button(card(), "Release") as HTMLButtonElement | undefined;
+const confirmEl = () => card()?.querySelector("[data-confirm]") ?? null;
+const attempt = () => txt(card()?.querySelector("[data-attempt]"));
+
+function type(text: string) {
+	const ta = card()?.querySelector("textarea") as HTMLTextAreaElement;
+	ta.value = text;
+	ta.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function openConfirm() {
+	release()?.click();
+	await expect.poll(confirmEl).not.toBeNull();
+}
+
+async function confirmRelease() {
+	await openConfirm();
+	button(confirmEl(), "Release")?.click();
+}
+
+async function shot(name: string) {
+	// The whole card, with the button and what follows it.
+	await page.viewport(960, 760);
+	await document.fonts.ready;
+	(document.activeElement as HTMLElement | null)?.blur();
+	await expect
+		.element(page.elementLocator(document.body))
+		.toMatchScreenshot(name);
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test("a release that is allowed looks right", async () => {
+	const h = hub({
+		"ninja-admin": [ok(pv("ninja-admin"))],
+		"kage-recorder": [NO_RELEASE],
+	});
+	await setup(h.f);
+	await expect
+		.poll(() => txt(document.body))
+		.toContain("Not released from the panel");
+	expect(txt(card())).toContain("No failed or pending checks");
+	expect(txt(card())).toContain("a1b2c3d Add the release page");
+	expect(txt(card())).toContain("Cargo.toml (cargo): 0.4.1");
+	expect(
+		txt(card("ninja-admin")?.querySelector("[data-choice=patch]")),
+	).toContain("Allowed");
+	expect(release()?.disabled).toBe(false);
+	type("Adds the release page.\nFixes the audit filter.");
+	await shot("releases-allowed");
+});
+
+test("a release refused for red checks looks right", async () => {
+	const refused = ALLOWED.map((r) => ({ ...r, outcome: "checks_failed" }));
+	const h = hub({
+		"ninja-admin": [
+			ok(
+				pv("ninja-admin", {
+					checks: {
+						not_green: [
+							{ name: "check", kind: "check_run", state: "failed" },
+							{ name: "ci/build", kind: "status", state: "pending" },
+						],
+						not_green_cut: false,
+					},
+					results: refused,
+				}),
+			),
+		],
+		"kage-recorder": [NO_RELEASE],
+	});
+	await setup(h.f);
+	await expect
+		.poll(() => txt(document.body))
+		.toContain("Not released from the panel");
+	const t = txt(card());
+	expect(t).toContain("check (check run): failed");
+	expect(t).toContain("ci/build (status): pending");
+	expect(t).toContain(releaseReasonText("checks_failed"));
+	expect(release()?.disabled).toBe(true);
+	expect(txt(card()?.querySelector("[data-reason]"))).toBe(
+		releaseReasonText("checks_failed"),
+	);
+	await shot("releases-refused");
+});
+
+test("a tag that was created looks right", async () => {
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				ok(
+					pv("ninja-admin", {
+						latest_stable: "v0.4.1",
+						latest_request: lastRequest("tagged"),
+						results: ALLOWED.map((r) => ({ ...r, outcome: "tag_exists" })),
+					}),
+				),
+			],
+			"kage-recorder": [NO_RELEASE],
+		},
+		[STEP, TAGGED()],
+	);
+	const ids = makeIds();
+	await setup(h.f, { newId: ids.newId });
+	type("Adds the release page.");
+	await confirmRelease();
+	await expect
+		.poll(() => txt(card()))
+		.toContain("Notes: The notes will be added");
+	expect(attempt()).toContain("v0.4.1: tag created on GitHub");
+	const a = card()?.querySelector("[data-attempt] a") as HTMLAnchorElement;
+	expect(a.href).toBe("https://github.com/o/ninja-admin/releases/tag/v0.4.1");
+	await shot("releases-tagged");
+});
+
+test("without a signing key the page says so and offers no release button", async () => {
+	const h = hub({
+		"ninja-admin": [ok(pv("ninja-admin", { signing_set: false }))],
+	});
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(txt(card())).toContain(SIGNING_NOT_SET_TEXT);
+	expect(txt(card())).toContain("Releases from the panel");
+	expect(release()).toBeUndefined();
+	expect(card()?.querySelector("input[type=radio]")).toBeNull();
+});
+
+test("a service with no release table is hidden and named in one line", async () => {
+	const h = hub({
+		"ninja-admin": [ok(pv("ninja-admin"))],
+		"kage-recorder": [NO_RELEASE],
+	});
+	await setup(h.f);
+	await expect.poll(() => card("kage-recorder")).toBeNull();
+	await expect
+		.poll(() => txt(document.querySelector("[data-hidden]")))
+		.toBe("Not released from the panel: kage-recorder");
+	// One preview each, one at a time.
+	expect(h.gets("ninja-admin")).toBe(1);
+	expect(h.gets("kage-recorder")).toBe(1);
+});
+
+test("the post carries the preview's exact commit and the cleaned notes", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [TAGGED()]);
+	const ids = makeIds();
+	await setup(h.f, { services: ["ninja-admin"], newId: ids.newId });
+	type("line one\r\nline two  \n\n");
+	await openConfirm();
+	expect(txt(confirmEl())).toContain(
+		`Release v0.4.1 of ninja-admin at commit ${COMMIT}?`,
+	);
+	expect(confirmEl()?.querySelector("[data-confirm-notes]")?.textContent).toBe(
+		"line one\nline two",
+	);
+	button(confirmEl(), "Release")?.click();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(JSON.parse(h.posts()[0]?.body ?? "")).toEqual({
+		service: "ninja-admin",
+		version: "v0.4.1",
+		commit: COMMIT,
+		request_id: "request-id-0000000001",
+		notes: "line one\nline two",
+	});
+	expect(h.posts()[0]?.body).not.toContain("\\r");
+});
+
+test("no notes means no notes key, and another choice sends that version", async () => {
+	const results = [
+		{ version: "v0.4.1", outcome: "allowed", file_matches: true },
+		{ version: "v0.5.0", outcome: "allowed", file_matches: true },
+		{ version: "v1.0.0", outcome: "allowed", file_matches: true },
+	];
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin", { results }))] }, [
+		TAGGED(),
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	const minor = card()?.querySelector("[data-choice=minor] input");
+	(minor as HTMLInputElement).click();
+	await confirmRelease();
+	await expect.poll(() => h.posts().length).toBe(1);
+	const body = JSON.parse(h.posts()[0]?.body ?? "");
+	expect(body.version).toBe("v0.5.0");
+	expect(Object.keys(body).sort()).toEqual([
+		"commit",
+		"request_id",
+		"service",
+		"version",
+	]);
+});
+
+test("a step-up answer runs one passkey check and sends the same text again", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [STEP, TAGGED()]);
+	const k = fakeCreds();
+	const ids = makeIds();
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		credentials: k.c,
+		newId: ids.newId,
+	});
+	type("n");
+	await confirmRelease();
+	await expect.poll(attempt).toContain("tag created on GitHub");
+	expect(
+		h.paths().filter((p) => p !== "/api/releases?service=ninja-admin"),
+	).toEqual([
+		"/api/releases",
+		"/auth/step-up/start",
+		"/auth/step-up/finish",
+		"/api/releases",
+	]);
+	const posts = h.posts();
+	expect(posts[0]?.body).toBe(posts[1]?.body);
+	expect(ids.used.length).toBe(1);
+	expect(k.k.gets).toBe(1);
+});
+
+test("a cancelled passkey ends the attempt, and the next click makes a new id", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [STEP]);
+	const k = fakeCreds(true);
+	const ids = makeIds();
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		credentials: k.c,
+		newId: ids.newId,
+	});
+	await confirmRelease();
+	await expect.poll(attempt).toBe(RELEASE_STEP_UP_TEXT.cancelled);
+	expect(h.posts().length).toBe(1);
+	// The attempt ended, so the preview was read again.
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	await confirmRelease();
+	await expect.poll(() => ids.used.length).toBe(2);
+	expect(ids.used[0]).not.toBe(ids.used[1]);
+});
+
+test("no answer then Try again sends the same id and the same text", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+		"network",
+		TAGGED(),
+	]);
+	const ids = makeIds();
+	await setup(h.f, { services: ["ninja-admin"], newId: ids.newId });
+	type("note");
+	await confirmRelease();
+	await expect.poll(attempt).toContain("No answer from the hub");
+	// No re-read while the attempt is open.
+	expect(h.gets("ninja-admin")).toBe(1);
+	button(card(), "Try again")?.click();
+	await expect.poll(attempt).toContain("tag created on GitHub");
+	const posts = h.posts();
+	expect(posts).toHaveLength(2);
+	expect(posts[0]?.body).toBe(posts[1]?.body);
+	expect(ids.used).toHaveLength(1);
+	// A later attempt makes a new id.
+	await expect.poll(() => release()?.disabled).toBe(false);
+	await confirmRelease();
+	await expect.poll(() => ids.used.length).toBe(2);
+});
+
+test("under_way on a retry starts the follow instead of a refusal", async () => {
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				ok(pv("ninja-admin", { latest_request: lastRequest("tagging") })),
+				ok(pv("ninja-admin", { latest_request: lastRequest("tagged") })),
+			],
+		},
+		["network", { status: 409, body: { error: "under_way" } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"], followMs: 20 });
+	await confirmRelease();
+	await expect.poll(attempt).toContain("No answer");
+	button(card(), "Try again")?.click();
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-latest-request]")))
+		.toContain("Tag created on GitHub");
+	expect(attempt()).not.toContain(releaseReasonText("under_way"));
+	const a = card()?.querySelector(
+		"[data-latest-request] a",
+	) as HTMLAnchorElement;
+	expect(a.href).toBe("https://github.com/o/ninja-admin/releases/tag/v0.4.1");
+	expect(h.posts()[0]?.body).toBe(h.posts()[1]?.body);
+});
+
+test("ref_unknown is followed until the tag is on GitHub, and the link is built from the repo", async () => {
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				ok(
+					pv("ninja-admin", {
+						latest_request: lastRequest("unconfirmed"),
+						tag_url: "https://evil.example/a",
+					}),
+				),
+				ok(
+					pv("ninja-admin", {
+						latest_request: lastRequest("tagged"),
+						tag_url: "https://evil.example/b",
+					}),
+				),
+			],
+		},
+		[
+			{
+				status: 502,
+				body: { error: "ref_unknown", maybe_created: true, message: "m" },
+			},
+		],
+	);
+	await setup(h.f, { services: ["ninja-admin"], followMs: 20 });
+	await confirmRelease();
+	await expect.poll(attempt).toBe(releaseReasonText("ref_unknown"));
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-latest-request]")))
+		.toContain("Tag created on GitHub");
+	const a = card()?.querySelector(
+		"[data-latest-request] a",
+	) as HTMLAnchorElement;
+	expect(a.getAttribute("href")).toBe(
+		"https://github.com/o/ninja-admin/releases/tag/v0.4.1",
+	);
+	expect(a.target).toBe("_blank");
+	expect(a.rel).toBe("noopener noreferrer");
+	expect(document.body.innerHTML).not.toContain("evil.example");
+	// It stopped at tagged.
+	const n = h.gets("ninja-admin");
+	await wait(100);
+	expect(h.gets("ninja-admin")).toBe(n);
+});
+
+test("a tag in the answer that is not the one sent is not shown", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+		TAGGED({ tag: "v9.9.9" }),
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(attempt).toContain("v0.4.1: tag created on GitHub");
+	expect(document.body.textContent).not.toContain("v9.9.9");
+	const other = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+		TAGGED({ commit: OTHER }),
+	]);
+	cleanup?.();
+	document.body.innerHTML = "";
+	await setup(other.f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(attempt).toContain("v0.4.1: tag created on GitHub");
+});
+
+test("a 201 whose body cannot be read counts as tagged for the version sent", async () => {
+	const f = async (path: string, init?: RequestInit) => {
+		if (path === "/api/releases" && init?.method === "POST") {
+			return new Response("<html", { status: 201 });
+		}
+		return new Response(JSON.stringify(pv("ninja-admin")), { status: 200 });
+	};
+	await setup(f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(attempt).toContain("v0.4.1: tag created on GitHub");
+});
+
+test("an unknown refusal name shows as itself, and a known one as its text", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+		{ status: 409, body: { error: "brand_new_refusal" } },
+		{ status: 409, body: { error: "tag_exists" } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(attempt).toBe("brand_new_refusal");
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	await confirmRelease();
+	await expect.poll(attempt).toBe(releaseReasonText("tag_exists"));
+});
+
+test("tag_not_verified shows the text for its reason", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+		{ status: 502, body: { error: "tag_not_verified", reason: "unknown_key" } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(attempt).toContain("Signing key");
+});
+
+test("the Release button is off, with a fixed reason, for each blocking state", async () => {
+	// The stream is not live.
+	const h1 = hub({ "ninja-admin": [ok(pv("ninja-admin"))] });
+	await setup(h1.f, { services: ["ninja-admin"], open: false });
+	expect(release()?.disabled).toBe(true);
+	expect(txt(card()?.querySelector("[data-reason]"))).toBe(
+		"Waiting for the connection to the hub.",
+	);
+	cleanup?.();
+	document.body.innerHTML = "";
+
+	// The notes are refused.
+	const h2 = hub({ "ninja-admin": [ok(pv("ninja-admin"))] });
+	await setup(h2.f, { services: ["ninja-admin"] });
+	type(`bad${String.fromCharCode(27)}notes`);
+	await expect.poll(() => release()?.disabled).toBe(true);
+	expect(txt(card()?.querySelector("[data-reason]"))).toBe(NOTES_REFUSED_TEXT);
+	type("fine");
+	await expect.poll(() => release()?.disabled).toBe(false);
+
+	// An attempt is open.
+	release()?.click();
+	await expect.poll(confirmEl).not.toBeNull();
+	expect(release()?.disabled).toBe(true);
+	expect(txt(card()?.querySelector("[data-reason]"))).toContain("is open");
+	button(confirmEl(), "Cancel")?.click();
+	await expect.poll(() => release()?.disabled).toBe(false);
+	cleanup?.();
+	document.body.innerHTML = "";
+
+	// A tag is being made for this service.
+	const h3 = hub({
+		"ninja-admin": [
+			ok(pv("ninja-admin", { latest_request: lastRequest("tagging") })),
+		],
+	});
+	await setup(h3.f, { services: ["ninja-admin"] });
+	expect(release()?.disabled).toBe(true);
+	expect(txt(card()?.querySelector("[data-reason]"))).toContain("being made");
+});
+
+test("the notes field shows its count and the refusal text", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] });
+	await setup(h.f, { services: ["ninja-admin"] });
+	type("abc");
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-notes-count]")))
+		.toBe("3 / 8000");
+	type("a".repeat(8001));
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-notes-count]")))
+		.toContain(NOTES_REFUSED_TEXT);
+	expect(release()?.disabled).toBe(true);
+});
+
+test("cut lists say so, and repository text is shown as text only", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(
+				pv("ninja-admin", {
+					commits: [{ sha: "a1b2c3d", title: "<b>bold</b> <img src=x>" }],
+					commits_total: 5,
+					commits_cut: true,
+					checks: {
+						not_green: [{ name: "<i>x</i>", kind: "status", state: "pending" }],
+						not_green_cut: true,
+					},
+					version_file: {
+						path: "<u>p</u>",
+						kind: "npm",
+						value: "<s>1.0.0",
+						value_cut: true,
+						refusal: null,
+					},
+				}),
+			),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(txt(card()?.querySelector("[data-commits-cut]"))).toBe("and 4 more");
+	expect(txt(card()?.querySelector("[data-checks-cut]"))).toBe(
+		"and more checks not shown",
+	);
+	expect(txt(card()?.querySelector("[data-version-file]"))).toContain(
+		"<s>1.0.0…",
+	);
+	expect(txt(card())).toContain("<b>bold</b> <img src=x>");
+	expect(card()?.querySelector("b, img, i, u, s")).toBeNull();
+});
+
+test("a version file refusal shows its fixed text", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(
+				pv("ninja-admin", {
+					version_file: {
+						path: "Cargo.toml",
+						kind: "cargo",
+						value: null,
+						value_cut: false,
+						refusal: "version_file_not_utf8",
+					},
+					results: ALLOWED.map((r) => ({
+						...r,
+						outcome: "version_file_not_utf8",
+					})),
+				}),
+			),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(txt(card()?.querySelector("[data-version-file]"))).toContain(
+		releaseReasonText("version_file_not_utf8"),
+	);
+});
+
+test("a read that failed shows fixed text and Refresh reads again", async () => {
+	const h = hub({
+		"ninja-admin": [
+			{ status: 429, body: { error: "rate_limited" } },
+			ok(pv("ninja-admin")),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"], ready: false });
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-read-error]")))
+		.toBe(releaseReasonText("rate_limited"));
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => card()?.querySelector("[data-head]")).not.toBeNull();
+	expect(card()?.querySelector("[data-read-error]")).toBeNull();
+});
+
+test("a 401 on a preview signs out", async () => {
+	let out = 0;
+	const h = hub({ "ninja-admin": [{ status: 401, body: {} }] });
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		ready: false,
+		onsignedout: () => out++,
+	});
+	await expect.poll(() => out).toBe(1);
+});
+
+test("the follow stops after 20 re-reads and asks for a Refresh", async () => {
+	const tagging = ok(
+		pv("ninja-admin", { latest_request: lastRequest("tagging") }),
+	);
+	const h = hub({ "ninja-admin": [tagging] });
+	await setup(h.f, { services: ["ninja-admin"], followMs: 2 });
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-waiting]")))
+		.toBe("Still waiting for GitHub. Press Refresh to look again.");
+	expect(h.gets("ninja-admin")).toBe(21);
+	await wait(50);
+	expect(h.gets("ninja-admin")).toBe(21);
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBeGreaterThan(21);
+});
+
+test("a 429 during the follow does not end it", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(pv("ninja-admin", { latest_request: lastRequest("tagging") })),
+			{ status: 429, body: { error: "rate_limited" } },
+			ok(pv("ninja-admin", { latest_request: lastRequest("tagged") })),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"], followMs: 20 });
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-latest-request]")))
+		.toContain("Tag created on GitHub");
+	expect(h.gets("ninja-admin")).toBe(3);
+});
+
+test("a lost request shows its fixed text and the follow stops", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(
+				pv("ninja-admin", {
+					latest_request: lastRequest("unconfirmed", "none"),
+				}),
+			),
+			ok(pv("ninja-admin", { latest_request: lastRequest("lost", "none") })),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"], followMs: 20 });
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-latest-request]")))
+		.toContain("No tag was found on GitHub for this request.");
+	const n = h.gets("ninja-admin");
+	await wait(80);
+	expect(h.gets("ninja-admin")).toBe(n);
+});
+
+test("the follow sends nothing once the screen is gone", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(pv("ninja-admin", { latest_request: lastRequest("tagging") })),
+		],
+	});
+	const { stop } = await setup(h.f, {
+		services: ["ninja-admin"],
+		followMs: 20,
+	});
+	await expect.poll(() => h.gets("ninja-admin")).toBeGreaterThan(1);
+	stop();
+	await wait(30);
+	const n = h.calls.length;
+	await wait(100);
+	expect(h.calls.length).toBe(n);
+});
+
+test("nothing is read again while the post is in flight", async () => {
+	let release: (r: Response) => void = () => {};
+	const calls: string[] = [];
+	const f = async (path: string, init?: RequestInit) => {
+		calls.push(path);
+		if (path === "/api/releases" && init?.method === "POST") {
+			return new Promise<Response>((r) => {
+				release = r;
+			});
+		}
+		return new Response(
+			JSON.stringify(
+				pv("ninja-admin", { latest_request: lastRequest("tagging") }),
+			),
+			{ status: 200 },
+		);
+	};
+	await setup(f, { services: ["ninja-admin"], followMs: 10 });
+	// The preview says tagging, so the button is off: open from a clean state.
+	cleanup?.();
+	document.body.innerHTML = "";
+	calls.length = 0;
+	const g = async (path: string, init?: RequestInit) => {
+		calls.push(path);
+		if (path === "/api/releases" && init?.method === "POST") {
+			return new Promise<Response>((r) => {
+				release = r;
+			});
+		}
+		return new Response(JSON.stringify(pv("ninja-admin")), { status: 200 });
+	};
+	await setup(g, { services: ["ninja-admin"], followMs: 10 });
+	await confirmRelease();
+	await expect.poll(() => calls.includes("/api/releases")).toBe(true);
+	const n = calls.length;
+	await wait(80);
+	expect(calls.length).toBe(n);
+	release(
+		new Response(JSON.stringify((TAGGED() as { body: unknown }).body), {
+			status: 201,
+		}),
+	);
+	await expect.poll(attempt).toContain("tag created on GitHub");
+});
+
+test("the page has no style attribute", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] });
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openConfirm();
+	expect(document.querySelectorAll("[style]").length).toBe(0);
+	expect(document.querySelectorAll("form").length).toBe(0);
+	for (const b of document.querySelectorAll("button")) {
+		expect(b.getAttribute("type")).toBe("button");
+	}
+});

@@ -6,7 +6,7 @@ import { SIGN_OUT_FAILED } from "./auth";
 import { SECTIONS } from "./nav";
 import Shell from "./Shell.svelte";
 
-test("the shell renders with the bundled font and seven section links", async () => {
+test("the shell renders with the bundled font and eight section links", async () => {
 	await document.fonts.load('400 14px "IBM Plex Sans"');
 	await document.fonts.load('500 14px "IBM Plex Sans"');
 	await document.fonts.ready;
@@ -30,6 +30,7 @@ test("the shell renders with the bundled font and seven section links", async ()
 	);
 	expect(links.map((a) => a.getAttribute("aria-current"))).toEqual([
 		"page",
+		null,
 		null,
 		null,
 		null,

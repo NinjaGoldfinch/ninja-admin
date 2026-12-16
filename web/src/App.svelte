@@ -10,6 +10,7 @@ import {
 import Deploys from "./lib/Deploys.svelte";
 import Hosts from "./lib/Hosts.svelte";
 import { sectionFromHash } from "./lib/nav";
+import Releases from "./lib/Releases.svelte";
 import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
 import Shell from "./lib/Shell.svelte";
@@ -130,6 +131,8 @@ $effect(() => {
 			<Repositories {stream} />
 		{:else if section.id === "deploys"}
 			<Deploys {stream} {fetcher} {credentials} onsignedout={signedOut} />
+		{:else if section.id === "releases"}
+			<Releases {stream} {fetcher} {credentials} onsignedout={signedOut} />
 		{:else if section.id === "services"}
 			<Services {stream} />
 		{:else if section.id === "hosts"}

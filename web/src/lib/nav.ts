@@ -2,6 +2,7 @@ export const SECTIONS = [
 	{ id: "repositories", label: "Repositories" },
 	{ id: "services", label: "Services" },
 	{ id: "deploys", label: "Deploys" },
+	{ id: "releases", label: "Releases" },
 	{ id: "hosts", label: "Hosts" },
 	{ id: "storage", label: "Storage" },
 	{ id: "traffic", label: "Traffic" },

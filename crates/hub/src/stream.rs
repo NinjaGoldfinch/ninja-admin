@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::collectors::{contract, github, hosts};
+use crate::collectors::{cloudflare, contract, github, hosts};
 use crate::db::{Db, Snapshot};
 
 /// A comment line goes out at least this often.
@@ -75,6 +75,7 @@ impl Default for Intervals {
             .with(github::SOURCE, github::INTERVAL)
             .with(contract::SOURCE, contract::INTERVAL)
             .with(hosts::SOURCE, hosts::INTERVAL)
+            .with(cloudflare::SOURCE, cloudflare::INTERVAL)
             .with(crate::dispatch::SOURCE, github::INTERVAL)
     }
 }
@@ -127,6 +128,9 @@ pub fn topic(source: &str, key: &str) -> Option<&'static str> {
     }
     if source == hosts::SOURCE {
         return key.starts_with("host/").then_some("hosts");
+    }
+    if source == cloudflare::SOURCE {
+        return (key == cloudflare::KEY).then_some("storage");
     }
     if source != github::SOURCE {
         return None;

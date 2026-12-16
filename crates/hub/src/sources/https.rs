@@ -859,7 +859,10 @@ impl CloudflareWire {
 /// Refuses, with fixed text that does not echo the URI, a request that is not
 /// a POST to exactly [`CLOUDFLARE_GRAPHQL_URL`].
 fn check_cloudflare_request(request: &Request<Vec<u8>>) -> Result<(), SourceError> {
-    // The text is compared, not the parsed `Uri`: that one ignores case.
+    // The text of the parsed `Uri` is compared. The parser lower-cases the
+    // scheme (`HTTPS://` becomes `https://`, the same destination), so the
+    // scheme cannot be told apart here; the host and the path are kept as
+    // written, so an upper-case one does not match and is refused.
     let uri = request.uri().to_string();
     if request.method() == Method::POST && uri == CLOUDFLARE_GRAPHQL_URL {
         Ok(())

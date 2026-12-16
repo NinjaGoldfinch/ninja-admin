@@ -60,6 +60,7 @@ const TOKEN_MAX: usize = 4096;
 
 /// The Cloudflare API token, with Account Analytics read (and Zone Analytics
 /// read) and nothing else. See the module doc for where it may go.
+#[derive(Clone)]
 pub struct AnalyticsToken(String);
 
 impl AnalyticsToken {

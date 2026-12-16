@@ -273,7 +273,7 @@ hub makes no lines.
      /srv/ninja-admin-hub/current/ninja-admin-hub --check --config /etc/ninja-admin/hub.toml
    ```
 
-   The line ends with `Discord webhook set`. A value that is not a Discord
+   The line holds `Discord webhook set`. A value that is not a Discord
    webhook URL stops the hub at start and the error names the variable only.
 5. To test, deploy a service to staging from the Deploys screen. One line
    appears in the channel when the run goes live, and only one.
@@ -288,6 +288,64 @@ lines are sent until you fix the URL and restart the hub.
 
 Anyone who has the URL can post to the channel. If it leaks, delete the webhook
 in Discord and make a new one.
+
+## Cloudflare summaries
+
+The hub can read the size, the requests and the egress of your R2 buckets from
+Cloudflare's analytics, once every 5 minutes, and keep hourly and daily
+summaries. It is optional: without the token and the account id the hub runs
+as before. Nothing shows on a screen until the Storage screen (P4-04); until
+then you can only see it in the journal. The names and the interval here are
+proposed, not agreed.
+
+1. Make the token. In Cloudflare open My Profile > API Tokens (or, for an
+   account token, Manage Account > Account API tokens), choose Create Token,
+   then Custom token. Give it one permission: Account, Account Analytics, Read.
+   Limit it to your one account, and add no other permission (Zone Analytics
+   read comes with P4-03). A token with an end date stops the collector on that
+   date. Leave the client address filter empty unless the hub's outgoing
+   address is fixed. Copy the token once, when it is shown.
+2. Add one line to `/etc/ninja-admin/env` with an editor, as root, so that the
+   token stays out of the shell history (do not use `echo`):
+
+   ```text
+   NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN=<the token>
+   ```
+
+3. Add the account id to `/etc/ninja-admin/hub.toml`. It is 32 lower-case hex
+   characters, shown in the Cloudflare dashboard. It is not a secret, and the
+   token never goes in this file:
+
+   ```toml
+   [cloudflare]
+   account_id = "<ACCOUNT_ID>"
+   ```
+
+4. Check that the hub reads both. `--check` never prints the token or the id:
+
+   ```sh
+   systemd-run --pipe --wait -p User=ninja-admin -p EnvironmentFile=/etc/ninja-admin/env \
+     /srv/ninja-admin-hub/current/ninja-admin-hub --check --config /etc/ninja-admin/hub.toml
+   ```
+
+   The line holds `Cloudflare token set; Cloudflare account set`. A token that
+   is not 1 to 4096 visible characters, or an id that is not 32 lower-case hex
+   characters, stops the hub at start and the error names the variable or key
+   only.
+5. Copy `/var/lib/ninja-admin/hub.sqlite3*` before the first deploy of this
+   release: it adds database migration 7, which only goes forward. Then restart
+   the hub: `systemctl restart ninja-admin-hub`.
+6. Check the journal: `journalctl -u ninja-admin-hub -n 50`. You should see
+   "the Cloudflare collector runs", a line about catching up on the last 24
+   hours (the first start reads one hour at a time, every 5 minutes), and, after
+   the first good read, "read Cloudflare's R2 analytics" with the number of
+   buckets. A line "cannot read Cloudflare's R2 analytics; keeping the last
+   values" with the kind `refused` usually means the token is wrong, has the
+   wrong permission or has ended. The journal never holds the token or the id.
+
+The values are one to two hours old: the hub reads the newest whole UTC hour.
+Cloudflare leaves out transfers under 100 KiB from the egress, so egress is a
+lower bound.
 
 ## Your own domain
 

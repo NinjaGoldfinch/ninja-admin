@@ -125,13 +125,28 @@ fn bad(dataset: &str, what: &str, why: &str) -> SourceError {
 
 /// R2's naming rule: 3 to 63 lowercase letters, digits and `-`, and no `-` at
 /// either end.
-fn valid_bucket(name: &str) -> bool {
+fn plain_bucket(name: &str) -> bool {
     let b = name.as_bytes();
     (3..=63).contains(&b.len())
         && b.iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
         && b[0] != b'-'
         && b[b.len() - 1] != b'-'
+}
+
+/// A bucket name as Cloudflare's analytics gives it: R2's own rule, or a
+/// jurisdiction prefix before it (2 to 16 lower-case ASCII letters, one `_`,
+/// then a name that passes R2's rule), as in `eu_my-bucket`. The prefix is
+/// part of the name everywhere.
+fn valid_bucket(name: &str) -> bool {
+    match name.split_once('_') {
+        None => plain_bucket(name),
+        Some((jurisdiction, bucket)) => {
+            (2..=16).contains(&jurisdiction.len())
+                && jurisdiction.bytes().all(|c| c.is_ascii_lowercase())
+                && plain_bucket(bucket)
+        }
+    }
 }
 
 /// An action type: 1 to 64 ASCII letters, digits, `_` and `-`.
@@ -189,6 +204,20 @@ fn required_number(
 ) -> Result<u64, SourceError> {
     optional_number(dataset, row, group, field, label)?
         .ok_or_else(|| bad(dataset, label, "is missing"))
+}
+
+/// The buckets that have at least one storage row in `answer`, sorted. Rows
+/// are read as [`r2_records`] reads them: the empty bucket is skipped and a
+/// bad name is `Malformed`. A bucket seen only in the operations or bandwidth
+/// rows is not in the list: its size is not known for the period.
+pub fn r2_storage_buckets(answer: &GraphqlAnswer) -> Result<Vec<String>, SourceError> {
+    let mut names = std::collections::BTreeSet::new();
+    for row in answer.rows(R2_STORAGE) {
+        if let Some(name) = row_bucket(R2_STORAGE, row)? {
+            names.insert(name.to_string());
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// Maps R2's three datasets in `answer` to one record for each bucket.
@@ -425,7 +454,7 @@ enum Scope {
 /// How many scopes a block names, from the tokens between its parentheses.
 /// The block must have exactly one top-level `filter` argument, and its
 /// object must be exactly `{accountTag: <value>}` for accounts, or for zones
-/// `{zoneTag: <value>}` or `{zoneTag_in: $name}` with `variables[name]` an
+/// `{zoneTag: <value>}` (a `$name` there must name a string) or `{zoneTag_in: $name}` with `variables[name]` an
 /// array of 1 to 10 strings. A value is a string or `$name`.
 fn scope_count(scope: Scope, args: &[Tok<'_>], variables: &Value) -> Option<u32> {
     let mut depth = 0usize;
@@ -466,7 +495,15 @@ fn scope_count(scope: Scope, args: &[Tok<'_>], variables: &Value) -> Option<u32>
         return None;
     }
     match (scope, *key) {
-        (Scope::Accounts, b"accountTag") | (Scope::Zones, b"zoneTag") => Some(1),
+        (Scope::Accounts, b"accountTag") => Some(1),
+        // A `$name` must name a string; a literal string is a string already.
+        (Scope::Zones, b"zoneTag") => match variable {
+            None => Some(1),
+            Some(name) => {
+                let name = std::str::from_utf8(name).ok()?;
+                variables.get(name)?.is_string().then_some(1)
+            }
+        },
         (Scope::Zones, b"zoneTag_in") => {
             let name = std::str::from_utf8(variable?).ok()?;
             let zones = variables.get(name)?.as_array()?;
@@ -656,6 +693,17 @@ mod tests {
         let q = r#"{ viewer { zones(filter: {zoneTag: "<ZONE_ID>"}) { a { x } } accounts(filter: {accountTag: "<ACCOUNT_ID>"}) { b c } } }"#;
         assert_eq!(cost_of(q, Value::Null), Ok(3));
         assert_eq!(cost_of(ONE, Value::Null), Ok(1));
+    }
+
+    #[test]
+    fn a_zone_tag_variable_must_name_a_string() {
+        let q = "query { viewer { zones(filter: {zoneTag: $z}) { a { x } } } }";
+        assert_eq!(cost_of(q, json!({"z": "abc"})), Ok(1));
+        refused(q, json!({"z": 1}));
+        refused(q, json!({"z": ["a"]}));
+        refused(q, json!({"z": null}));
+        refused(q, json!({}));
+        refused(q, Value::Null);
     }
 
     #[test]

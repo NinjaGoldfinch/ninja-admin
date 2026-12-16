@@ -136,8 +136,18 @@ fn main() -> ExitCode {
         } else {
             "unset"
         };
+        let cloudflare_token = if secrets.cloudflare_token_set() {
+            "set"
+        } else {
+            "unset"
+        };
+        let cloudflare_account = if config.cloudflare.is_some() {
+            "set"
+        } else {
+            "unset"
+        };
         println!(
-            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}",
+            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}; Cloudflare token {cloudflare_token}; Cloudflare account {cloudflare_account}",
             config.services.len()
         );
         return ExitCode::SUCCESS;

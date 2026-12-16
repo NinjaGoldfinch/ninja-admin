@@ -118,6 +118,30 @@ pub const MIGRATIONS: &[&str] = &[
      CHECK (grain = 'day' OR hours = 1), \
      PRIMARY KEY (zone, grain, start_ms)) STRICT; \
      CREATE INDEX traffic_rollups_age ON traffic_rollups (grain, start_ms);",
+    // Releases made from the panel (P3-03), keyed by the caller's request id so
+    // a repeat makes nothing new. One row for each service may be `tagging` or
+    // `unconfirmed` at a time. `notes` is the owner's text for the GitHub
+    // release; it is never logged and never put in an audit row. No token and
+    // no key is stored. Times are milliseconds.
+    "CREATE TABLE releases (request_id TEXT PRIMARY KEY \
+     CHECK (length(request_id) BETWEEN 16 AND 64 AND request_id NOT GLOB '*[^A-Za-z0-9-]*'), \
+     service TEXT NOT NULL CHECK (length(service) BETWEEN 1 AND 63), \
+     tag TEXT NOT NULL CHECK (length(tag) BETWEEN 1 AND 64), \
+     commit_id TEXT NOT NULL CHECK (length(commit_id) IN (40, 64) AND commit_id NOT GLOB '*[^0-9a-f]*'), \
+     who INTEGER, \
+     state TEXT NOT NULL CHECK (state IN ('tagging','tagged','refused','unconfirmed','lost')), \
+     tag_object TEXT CHECK (tag_object IS NULL OR (length(tag_object) IN (40, 64) \
+     AND tag_object NOT GLOB '*[^0-9a-f]*')), \
+     notes TEXT CHECK (notes IS NULL OR length(notes) <= 8000), \
+     notes_state TEXT NOT NULL DEFAULT 'none' CHECK (notes_state IN ('none','pending','added','given_up')), \
+     notes_attempts INTEGER NOT NULL DEFAULT 0 CHECK (notes_attempts >= 0), \
+     notes_next_at_ms INTEGER NOT NULL DEFAULT 0, \
+     passes INTEGER NOT NULL DEFAULT 0 CHECK (passes >= 0), \
+     answer_status INTEGER, \
+     answer_body TEXT CHECK (answer_body IS NULL OR length(answer_body) <= 1024), \
+     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
+     CREATE UNIQUE INDEX releases_one_live ON releases (service) \
+     WHERE state IN ('tagging','unconfirmed');",
 ];
 
 /// One row of the `snapshots` table.

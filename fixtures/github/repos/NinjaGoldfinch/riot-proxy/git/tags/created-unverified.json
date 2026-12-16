@@ -1,0 +1,21 @@
+{
+  "sha": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5",
+  "tag": "v2.14.0",
+  "message": "Release v2.14.0\n",
+  "tagger": {
+    "name": "ninja-admin-hub",
+    "email": "tagger@example.com",
+    "date": "2026-12-16T09:00:00Z"
+  },
+  "object": {
+    "sha": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "type": "commit",
+    "url": "https://api.github.com/repos/NinjaGoldfinch/riot-proxy/git/commits/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+  },
+  "verification": {
+    "verified": false,
+    "reason": "unknown_key",
+    "signature": null,
+    "payload": null
+  }
+}

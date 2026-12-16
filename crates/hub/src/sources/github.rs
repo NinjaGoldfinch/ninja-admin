@@ -99,6 +99,36 @@ pub trait ReleaseReads {
         path: &str,
         commit: &str,
     ) -> impl Future<Output = Result<FileAt, SourceError>> + Send;
+
+    /// The default branch and the commit at its head
+    /// (`GET /repos/{o}/{r}` and `GET /repos/{o}/{r}/branches/{branch}`).
+    fn default_head(
+        &self,
+        repo: &str,
+    ) -> impl Future<Output = Result<BranchHead, SourceError>> + Send;
+    /// The commits between a tag and a commit, one page of the compare
+    /// (`GET /repos/{o}/{r}/compare/{tag}...{commit}?per_page=100`), oldest
+    /// first, with the total.
+    fn commits_since(
+        &self,
+        repo: &str,
+        base_tag: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<CommitsSince, SourceError>> + Send;
+    /// The GitHub release of a tag (`GET /repos/{o}/{r}/releases/tags/{tag}`);
+    /// a 404 is `None`.
+    fn release_by_tag(
+        &self,
+        repo: &str,
+        tag: &str,
+    ) -> impl Future<Output = Result<Option<GhRelease>, SourceError>> + Send;
+    /// The ref of a tag (`GET /repos/{o}/{r}/git/ref/tags/{tag}`); a 404 is
+    /// `None`.
+    fn tag_ref(
+        &self,
+        repo: &str,
+        tag: &str,
+    ) -> impl Future<Output = Result<Option<TagRef>, SourceError>> + Send;
 }
 
 /// The most bytes of a file the hub reads: 64 KiB, decoded.
@@ -798,5 +828,166 @@ pub fn rate_limit(
     };
     Some(SourceError::RateLimited {
         retry_after: wait.map(Duration::from_secs),
+    })
+}
+
+// ---- reads for the release page (P3-03) ----
+
+/// The default branch and the commit at its head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchHead {
+    pub branch: String,
+    pub commit: String,
+}
+
+/// One commit of a compare: the id and the first line of its message, cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitLine {
+    pub sha: String,
+    pub title: String,
+}
+
+/// The first page of a compare's commits and the total.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitsSince {
+    pub total: u64,
+    pub commits: Vec<CommitLine>,
+}
+
+/// The longest commit title kept, in characters.
+pub const TITLE_MAX: usize = 200;
+/// The most commits kept from one compare page.
+pub const COMMITS_MAX: usize = 100;
+
+/// A GitHub release, as far as the notes follower reads it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GhRelease {
+    pub id: u64,
+    pub tag_name: String,
+    pub draft: bool,
+    pub body: String,
+}
+
+// Not derived: the body is text of the owner's and of GitHub's.
+impl std::fmt::Debug for GhRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GhRelease({}, draft {})", self.id, self.draft)
+    }
+}
+
+/// What a tag's ref points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRef {
+    pub sha: String,
+    /// `tag` for an annotated tag, `commit` for a light one.
+    pub kind: String,
+}
+
+/// Cuts `text` to `max` characters on a character boundary and replaces each
+/// control character with a space. The flag says whether it was cut.
+pub fn clean_text(text: &str, max: usize) -> (String, bool) {
+    let cut = text.chars().count() > max;
+    let out = text
+        .chars()
+        .take(max)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    (out, cut)
+}
+
+fn text_field(v: &serde_json::Value, key: &str, what: &str) -> Result<String, SourceError> {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| SourceError::Malformed(format!("{what}: no {key}")))
+}
+
+/// Parses `GET /repos/{o}/{r}` for `default_branch`.
+pub fn parse_default_branch(body: &[u8]) -> Result<String, SourceError> {
+    let v: serde_json::Value = from_body("repository", body)?;
+    text_field(&v, "default_branch", "repository")
+}
+
+/// Parses `GET /repos/{o}/{r}/branches/{branch}` for `commit.sha`, which must
+/// be a full commit id.
+pub fn parse_branch_commit(body: &[u8]) -> Result<String, SourceError> {
+    let v: serde_json::Value = from_body("branch", body)?;
+    let sha = v
+        .get("commit")
+        .map(|c| text_field(c, "sha", "branch"))
+        .transpose()?
+        .ok_or_else(|| SourceError::Malformed("branch: no commit".into()))?;
+    if is_full_commit_id(&sha) {
+        Ok(sha)
+    } else {
+        Err(SourceError::Malformed(
+            "branch: not a full commit id".into(),
+        ))
+    }
+}
+
+/// Parses one page of a compare for its commits and `total_commits`.
+pub fn parse_commits_since(body: &[u8]) -> Result<CommitsSince, SourceError> {
+    let v: serde_json::Value = from_body("comparison", body)?;
+    let total = v
+        .get("total_commits")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| SourceError::Malformed("comparison: no total_commits".into()))?;
+    let list = v
+        .get("commits")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| SourceError::Malformed("comparison: no commits".into()))?;
+    let mut commits = Vec::new();
+    for c in list.iter().take(COMMITS_MAX) {
+        let sha = text_field(c, "sha", "comparison")?;
+        if !is_full_commit_id(&sha) {
+            return Err(SourceError::Malformed("comparison: bad commit id".into()));
+        }
+        let message = c
+            .get("commit")
+            .map(|m| text_field(m, "message", "comparison"))
+            .transpose()?
+            .unwrap_or_default();
+        let first = message.lines().next().unwrap_or("");
+        commits.push(CommitLine {
+            sha,
+            title: clean_text(first, TITLE_MAX).0,
+        });
+    }
+    Ok(CommitsSince { total, commits })
+}
+
+/// Parses `GET /repos/{o}/{r}/releases/tags/{tag}`.
+pub fn parse_gh_release(body: &[u8]) -> Result<GhRelease, SourceError> {
+    let v: serde_json::Value = from_body("release", body)?;
+    Ok(GhRelease {
+        id: v
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| SourceError::Malformed("release: no id".into()))?,
+        tag_name: text_field(&v, "tag_name", "release")?,
+        draft: v
+            .get("draft")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| SourceError::Malformed("release: no draft".into()))?,
+        body: match v.get("body") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(b) => b
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| SourceError::Malformed("release: bad body".into()))?,
+        },
+    })
+}
+
+/// Parses `GET /repos/{o}/{r}/git/ref/tags/{tag}`.
+pub fn parse_tag_ref(body: &[u8]) -> Result<TagRef, SourceError> {
+    let v: serde_json::Value = from_body("ref", body)?;
+    let object = v
+        .get("object")
+        .ok_or_else(|| SourceError::Malformed("ref: no object".into()))?;
+    Ok(TagRef {
+        sha: text_field(object, "sha", "ref")?,
+        kind: text_field(object, "type", "ref")?,
     })
 }

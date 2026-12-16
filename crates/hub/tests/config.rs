@@ -317,3 +317,52 @@ fn debug_of_the_config_prints_neither_the_account_id_nor_a_zone_id() {
         assert!(text.contains("zones: [\"<set>\", \"<set>\"]"), "{text}");
     }
 }
+
+fn signing(name: &str, email: &str) -> Result<Config, String> {
+    parse(&format!(
+        "{GOOD}[release_signing]\ntagger_name = {name:?}\ntagger_email = {email:?}\n"
+    ))
+}
+
+#[test]
+fn the_release_signing_table_is_optional_and_checked_without_echoing_a_value() {
+    assert!(parse(GOOD).unwrap().release_signing.is_none());
+    let c = signing("ninja-admin-hub", "tagger@example.com").unwrap();
+    let t = c.release_signing.unwrap();
+    assert_eq!(t.tagger().name, "ninja-admin-hub");
+    assert_eq!(t.tagger().email, "tagger@example.com");
+    for name in ["", " a", "a ", "a  b", "a,b", "a<b", "-a", "é"] {
+        let err = signing(name, "tagger@example.com").unwrap_err();
+        assert!(err.contains("release_signing.tagger_name"), "{err}");
+        assert!(name.is_empty() || !err.contains(name), "{err}");
+    }
+    for email in ["", "zzq", "a@b@c", "a b@c", "a<b@c", ".a@b"] {
+        let err = signing("ninja-admin-hub", email).unwrap_err();
+        assert!(err.contains("release_signing.tagger_email"), "{err}");
+        assert!(email.is_empty() || !err.contains(email), "{err}");
+    }
+    let shown = format!(
+        "{:?}",
+        signing("Marker Name", "marker@example.com").unwrap()
+    );
+    assert!(
+        !shown.contains("Marker Name") && !shown.contains("marker@example.com"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_release_signing_table_needs_both_keys_and_refuses_unknown_ones() {
+    let err = parse(&format!("{GOOD}[release_signing]\ntagger_name = \"a\"\n")).unwrap_err();
+    assert!(err.contains("tagger_email"), "{err}");
+    let err = parse(&format!(
+        "{GOOD}[release_signing]\ntagger_email = \"a@b\"\n"
+    ))
+    .unwrap_err();
+    assert!(err.contains("tagger_name"), "{err}");
+    let err = parse(&format!(
+        "{GOOD}[release_signing]\ntagger_name = \"a\"\ntagger_email = \"a@b\"\nkey = \"x\"\n"
+    ))
+    .unwrap_err();
+    assert!(err.contains("key"), "{err}");
+}

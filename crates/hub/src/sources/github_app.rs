@@ -310,6 +310,48 @@ pub fn parse_dispatch_token_answer(
     body: &[u8],
     full_name: &str,
 ) -> Result<DispatchToken, DispatchTokenError> {
+    parse_scoped(body, full_name, "actions").map(DispatchToken)
+}
+
+/// The same refusals for the contents token.
+pub type ScopedTokenError = DispatchTokenError;
+
+/// The body of the request for the token of one release step: one repository
+/// and `contents: write`. GitHub adds `metadata: read` itself.
+pub fn contents_token_request_body(repo_name: &str) -> String {
+    serde_json::json!({
+        "repositories": [repo_name],
+        "permissions": { "contents": "write" },
+    })
+    .to_string()
+}
+
+/// A token that can write the contents of one repository, for one release
+/// step. It has no `Clone`, `Debug`, `Display`, `Serialize` or `Deref`.
+pub struct ContentsToken(String);
+
+impl ContentsToken {
+    /// The token text, for the `Authorization` header of one request only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Reads the answer to the contents token request, with the refusals of
+/// [`parse_dispatch_token_answer`] and `contents: write` as the one permission.
+pub fn parse_contents_token_answer(
+    body: &[u8],
+    full_name: &str,
+) -> Result<ContentsToken, ScopedTokenError> {
+    parse_scoped(body, full_name, "contents").map(ContentsToken)
+}
+
+/// The shared check. Private: no caller names a permission.
+fn parse_scoped(
+    body: &[u8],
+    full_name: &str,
+    permission: &str,
+) -> Result<String, DispatchTokenError> {
     let answer: DispatchAnswer =
         serde_json::from_slice(body).map_err(|_| DispatchTokenError::Malformed)?;
     if answer.token.is_empty() || !answer.token.chars().all(|c| c.is_ascii_graphic()) {
@@ -317,14 +359,12 @@ pub fn parse_dispatch_token_answer(
     }
     let too_wide = DispatchTokenError::TooWide;
     let permissions = answer.permissions.ok_or(too_wide)?;
-    let has_actions = permissions.get("actions").and_then(|v| v.as_str()) == Some("write");
+    let has_it = permissions.get(permission).and_then(|v| v.as_str()) == Some("write");
     let only_allowed = permissions.iter().all(|(name, level)| {
-        matches!(
-            (name.as_str(), level.as_str()),
-            ("actions", Some("write")) | ("metadata", Some("read"))
-        )
+        (name == permission && level.as_str() == Some("write"))
+            || (name == "metadata" && level.as_str() == Some("read"))
     });
-    if !has_actions || !only_allowed {
+    if !has_it || !only_allowed {
         return Err(too_wide);
     }
     if answer.repository_selection.as_deref() != Some("selected") {
@@ -334,5 +374,5 @@ pub fn parse_dispatch_token_answer(
         Some([one]) if one.full_name.eq_ignore_ascii_case(full_name) => {}
         _ => return Err(too_wide),
     }
-    Ok(DispatchToken(answer.token))
+    Ok(answer.token)
 }

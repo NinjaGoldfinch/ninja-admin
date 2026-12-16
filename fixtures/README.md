@@ -10,7 +10,7 @@ A file's path mirrors the request it answers.
 | Directory | System | Path to request |
 | --- | --- | --- |
 | `contract/` | a service's admin API | `manifest.json`, `status.json`, `metrics.json` and the other contract bodies |
-| `github/` | GitHub REST | `installation/repositories.json`; `repos/<owner>/<repo>/commits/<ref>/check-runs.json`, `.../commits/<ref>/status.json`, `.../tags.json` (one page), `.../compare/<base>...<commit>.json`, `.../pulls.json`, `.../releases/latest.json`, `.../deployments/<environment>.json`, `.../deployments/<id>/statuses.json`, `.../actions/jobs/<id>.json`, `.../contents/<commit>/<path>.json` (one file read at one full commit id, in GitHub's contents shape; a missing file answers as missing); `repos/<owner>/<repo>/actions/workflows/<workflow>/dispatches.json` (the 200 answer of a dispatch with `return_run_details`), `.../actions/runs/<id>.json`, `.../actions/runs/<id>/pending_deployments.json`, `.../actions/runs/<id>/jobs.json`, `.../check-runs/<id>/annotations.json`; `app/installations/dispatch-token.json` (the answer to a dispatch token request) |
+| `github/` | GitHub REST | `installation/repositories.json`; `repos/<owner>/<repo>/commits/<ref>/check-runs.json`, `.../commits/<ref>/status.json`, `.../tags.json` (one page), `.../compare/<base>...<commit>.json`, `.../pulls.json`, `.../releases/latest.json`, `.../deployments/<environment>.json`, `.../deployments/<id>/statuses.json`, `.../actions/jobs/<id>.json`, `.../contents/<commit>/<path>.json` (one file read at one full commit id, in GitHub's contents shape; a missing file answers as missing); `repos/<owner>/<repo>/actions/workflows/<workflow>/dispatches.json` (the 200 answer of a dispatch with `return_run_details`), `.../actions/runs/<id>.json`, `.../actions/runs/<id>/pending_deployments.json`, `.../actions/runs/<id>/jobs.json`, `.../check-runs/<id>/annotations.json`; `app/installations/dispatch-token.json` (the answer to a dispatch token request), `app/installations/contents-token.json` (the answer to a contents token request); `repos/<owner>/<repo>/repo.json`, `.../branches/<branch>.json`, `.../commits-since/<tag>...<commit>.json` (a compare page with `total_commits` and commits), `.../releases/tags/<tag>.json`, `.../git/ref/tags/<tag>.json`, `.../git/tags/created-verified.json`, `.../git/tags/created-unverified.json`, `.../git/refs/created.json`, `.../git/refs/exists.json` |
 | `ingest/` | `ninja-ingest` | `hosts.json`; `hosts/<host>/stats.json`, `hosts/<host>/alerts.json` |
 | `cloudflare/` | GraphQL Analytics | `analytics_request.json` (the request) and `analytics.json` (the answer); `r2_request.json` and `r2_answer.json` (the three R2 datasets); `zones_request.json` and `zones_answer.json` (a zone's hourly requests, hand-written; three zones asked, two in the answer); `rate_limited.json` (an HTTP 429 body) and `budget.json` (the `budget` code, in an HTTP 200 body) |
 
@@ -54,3 +54,14 @@ A committed fixture holds none of these: no token (including a `Bearer <TOKEN>`
 header), no account id, no zone id, no email address, no private or tailnet
 address. The `fixtures_scan` test in `crates/hub/tests` reads every file here,
 this one too, and fails on any of them.
+
+The P3-03 fixtures for the release page (`repo.json`, `branches/`,
+`commits-since/`, `releases/tags/`, `git/ref/`, `contents-token.json`) follow the
+shapes read from GitHub for a tag the owner made by hand, but are written by
+hand. The create answers (`git/tags/created-*.json`, `git/refs/*.json`) were not
+seen for a tag the hub made: they follow GitHub's documentation, and the first
+real tag will show whether they are right. `signing/` holds two tag objects
+that real git (with `gpg.format=ssh`) made with the throwaway key in
+`crates/hub/tests/keys`: one for a 40-character commit and one for a
+64-character commit, both for tag `v1.2.3`, tagger `ninja-admin-hub
+<tagger@example.com>` and 1797411600 seconds. The key is never in `fixtures/`.

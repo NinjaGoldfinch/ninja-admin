@@ -99,8 +99,10 @@ justfile  CLAUDE.md  README.md  rust-toolchain.toml
 - The hub never holds a deploy SSH key. Hosts are changed only by
   `ninja-deploy`, called by the runner.
 - The hub never holds an R2 or B2 key that can read or list objects.
-- The hub never holds a token that can write code. The GitHub App has no
-  `Contents: write` unless O5 is answered yes.
+- The hub holds no long-lived token that can write code. For releases it holds
+  one signing-only SSH key (ed25519). At release time it asks GitHub for a
+  short-lived contents-write token for the one repository, uses it to create the
+  tag and later to add the release notes, and drops it.
 - No network in tests.
 - Passkey sign-in and step-up are part of the design (D6, Agreed on
   2026-12-15).

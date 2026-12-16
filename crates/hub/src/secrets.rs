@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::signing::SigningKey;
+
 use contract::server::{Scope, TokenError, Tokens};
 
 use crate::registry::{Service, service_token_var};
@@ -32,6 +34,11 @@ pub const DISCORD_WEBHOOK_VAR: &str = "NINJA_ADMIN_HUB_DISCORD_WEBHOOK_URL";
 /// name.
 pub const CLOUDFLARE_TOKEN_VAR: &str = "NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN";
 
+/// The release signing key: an unencrypted OpenSSH ed25519 private key file,
+/// as one base64 line (P3-03). Optional: unset means no release is made.
+/// **Proposed** name.
+pub const RELEASE_SIGNING_KEY_VAR: &str = "NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64";
+
 const GITHUB_VARS: [&str; 3] = [
     GITHUB_CLIENT_ID_VAR,
     GITHUB_INSTALLATION_ID_VAR,
@@ -49,6 +56,7 @@ pub struct Secrets {
     service_tokens: HashMap<String, ServiceToken>,
     discord_webhook: Option<DiscordWebhook>,
     cloudflare_token: Option<AnalyticsToken>,
+    signing_key: Option<std::sync::Arc<SigningKey>>,
 }
 
 /// The Discord webhook: its id and token, checked at start. The URL the hub
@@ -205,6 +213,8 @@ pub enum SecretsReason {
     BadWebhook,
     /// Not 1 to 4096 visible ASCII characters.
     BadCloudflareToken,
+    /// Not a base64 line of an unencrypted OpenSSH ed25519 private key.
+    BadSigningKey,
 }
 
 impl fmt::Display for SecretsReason {
@@ -219,6 +229,9 @@ impl fmt::Display for SecretsReason {
             SecretsReason::NotDigits => f.write_str("is not a number above zero in digits"),
             SecretsReason::BadKey => f.write_str("is not a base64 line of a usable RSA key"),
             SecretsReason::BadDigest => f.write_str("is not 64 hex characters"),
+            SecretsReason::BadSigningKey => f.write_str(
+                "is not a base64 line of an unencrypted OpenSSH ed25519 private key",
+            ),
             SecretsReason::BadCloudflareToken => {
                 f.write_str("is not 1 to 4096 visible ASCII characters")
             }
@@ -260,6 +273,7 @@ impl Secrets {
             service_tokens: HashMap::new(),
             discord_webhook: discord_webhook(&lookup)?,
             cloudflare_token: cloudflare_token(&lookup)?,
+            signing_key: signing_key(&lookup)?,
         })
     }
 
@@ -267,7 +281,11 @@ impl Secrets {
         for variable in [READ_TOKEN_VAR, SETUP_CODE_VAR]
             .into_iter()
             .chain(GITHUB_VARS)
-            .chain([DISCORD_WEBHOOK_VAR, CLOUDFLARE_TOKEN_VAR])
+            .chain([
+                DISCORD_WEBHOOK_VAR,
+                CLOUDFLARE_TOKEN_VAR,
+                RELEASE_SIGNING_KEY_VAR,
+            ])
         {
             if std::env::var_os(variable).is_some_and(|v| v.to_str().is_none()) {
                 return Err(SecretsError {
@@ -367,6 +385,15 @@ impl Secrets {
         self.cloudflare_token.as_ref()
     }
 
+    /// The release signing key, when the variable is set.
+    pub fn signing_key(&self) -> Option<std::sync::Arc<SigningKey>> {
+        self.signing_key.clone()
+    }
+
+    pub fn signing_key_set(&self) -> bool {
+        self.signing_key.is_some()
+    }
+
     pub fn cloudflare_token_set(&self) -> bool {
         self.cloudflare_token.is_some()
     }
@@ -418,6 +445,17 @@ impl fmt::Debug for Secrets {
                 &format_args!(
                     "{}",
                     if self.cloudflare_token.is_some() {
+                        "<set>"
+                    } else {
+                        "<unset>"
+                    }
+                ),
+            )
+            .field(
+                "release_signing_key",
+                &format_args!(
+                    "{}",
+                    if self.signing_key.is_some() {
                         "<set>"
                     } else {
                         "<unset>"
@@ -527,5 +565,21 @@ fn cloudflare_token(
         .map_err(|_| SecretsError {
             variable: CLOUDFLARE_TOKEN_VAR,
             reason: SecretsReason::BadCloudflareToken,
+        })
+}
+
+/// The release signing key: unset or blank is `None`. A value that is not an
+/// unencrypted OpenSSH ed25519 key is an error that names the variable only.
+fn signing_key(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<std::sync::Arc<SigningKey>>, SecretsError> {
+    let Some(value) = lookup(RELEASE_SIGNING_KEY_VAR).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    SigningKey::from_b64(&value)
+        .map(|k| Some(std::sync::Arc::new(k)))
+        .map_err(|_| SecretsError {
+            variable: RELEASE_SIGNING_KEY_VAR,
+            reason: SecretsReason::BadSigningKey,
         })
 }

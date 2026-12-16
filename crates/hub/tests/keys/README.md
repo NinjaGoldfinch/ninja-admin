@@ -14,3 +14,8 @@ raise a secret-scanning notice for them; it is safe to dismiss.
 prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -outform DER`). The
 sign-in tests use it as the key of a made-up authenticator. It protects
 nothing: no passkey of the owner is, or was, this key.
+
+`throwaway-ed25519-openssh` is an OpenSSH ed25519 private key (made with
+`ssh-keygen -t ed25519 -N '' -C throwaway-test-key`). It is a throwaway for the
+signing tests: the tag objects in `fixtures/signing/` were made with it by real
+git. Never register it anywhere, on GitHub or elsewhere.

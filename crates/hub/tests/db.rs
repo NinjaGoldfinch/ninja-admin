@@ -372,7 +372,7 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_seven_are_unchanged_and_migration_eight_is_the_traffic_rollups() {
+fn entries_one_to_eight_are_unchanged_and_migration_nine_is_the_releases() {
     // The digests of entries 1 to 7 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
@@ -383,7 +383,7 @@ fn entries_one_to_seven_are_unchanged_and_migration_eight_is_the_traffic_rollups
         "d530efeaef9a74f628300239d3accc8ceea5a4ad995c6198952eccfa97ab7dd7",
         "fc9573d0934c06b9b3649bd97fa1687f573fe062a9e66ec6949b7db027cfd350",
     ];
-    assert_eq!(MIGRATIONS.len(), 8);
+    assert_eq!(MIGRATIONS.len(), 9);
     let have: Vec<String> = MIGRATIONS[..7].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
@@ -391,6 +391,13 @@ fn entries_one_to_seven_are_unchanged_and_migration_eight_is_the_traffic_rollups
     assert!(MIGRATIONS[5].starts_with("CREATE TABLE discord_outbox "));
     assert!(MIGRATIONS[6].starts_with("CREATE TABLE storage_rollups "));
     assert!(MIGRATIONS[7].starts_with("CREATE TABLE traffic_rollups "));
+    assert!(MIGRATIONS[8].starts_with("CREATE TABLE releases "));
+    // Entry 8's digest, computed from main before migration 9 was added.
+    assert_eq!(
+        sha256_hex_of(MIGRATIONS[7]),
+        "bc1cbf6e6969051bc8fc112d505cf00a0f83358e29087d8cd1167211843ad4e1",
+        "migration 8 changed"
+    );
 }
 
 #[test]
@@ -410,11 +417,67 @@ fn migration_eight_applies_on_a_version_seven_file_and_keeps_the_storage_rollups
         .unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 8);
+    assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
     let c = Connection::open(&path).unwrap();
     let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(n("SELECT count(*) FROM storage_rollups"), 1);
     assert_eq!(n("SELECT count(*) FROM traffic_rollups"), 0);
+}
+
+#[test]
+fn migration_nine_applies_on_a_version_eight_file_and_keeps_the_rollups() {
+    let dir = common::test_dir("db_releases_migrate");
+    let path = dir.join("hub.sqlite3");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrate_with(&mut c, &MIGRATIONS[..8]).unwrap();
+        assert_eq!(version(&c), 8);
+        c.execute(
+            "INSERT INTO storage_rollups (provider, bucket, grain, start_ms, end_ms, hours, \
+             bytes, objects, download_bytes, upload_bytes, operations, updated_at_ms) \
+             VALUES ('r2', 'abc', 'hour', 0, 1000, 1, 1, 1, 0, 0, '{}', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 9);
+    let c = Connection::open(&path).unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM storage_rollups"), 1);
+    assert_eq!(n("SELECT count(*) FROM releases"), 0);
+}
+
+#[test]
+fn the_releases_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_releases_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let rid = "r".repeat(16);
+    let insert = |id: &str, tag: &str, commit: &str, state: &str, notes: Option<&str>| {
+        c.execute(
+            "INSERT INTO releases (request_id, service, tag, commit_id, state, notes, \
+             created_at_ms, updated_at_ms) VALUES (?1, 'svc', ?2, ?3, ?4, ?5, 1, 1)",
+            rusqlite::params![id, tag, commit, state, notes],
+        )
+    };
+    let c40 = "ab".repeat(20);
+    assert!(insert(&rid, "v1.0.0", &c40, "tagged", None).is_ok());
+    assert!(insert(&rid, "v1.0.1", &c40, "tagged", None).is_err());
+    let r2 = "s".repeat(16);
+    assert!(insert(&r2, "", &c40, "tagged", None).is_err());
+    assert!(insert(&r2, "v1", &"AB".repeat(20), "tagged", None).is_err());
+    assert!(insert(&r2, "v1", &"ab".repeat(19), "tagged", None).is_err());
+    assert!(insert(&r2, "v1", &c40, "done", None).is_err());
+    assert!(insert(&r2, "v1", &c40, "tagged", Some(&"é".repeat(8000))).is_ok());
+    let r3 = "t".repeat(16);
+    assert!(insert(&r3, "v1", &c40, "tagged", Some(&"é".repeat(8001))).is_err());
+    // One tagging or unconfirmed row for a service.
+    let (a, b) = ("u".repeat(16), "v".repeat(16));
+    assert!(insert(&a, "v2", &c40, "tagging", None).is_ok());
+    assert!(insert(&b, "v3", &c40, "unconfirmed", None).is_err());
+    assert!(insert(&b, "v3", &c40, "refused", None).is_ok());
 }
 
 #[test]

@@ -431,8 +431,8 @@ After: P3-02, O5. Checked by: the gate.
 
 - [ ] It shows the commits since the last stable tag, the state of CI and the
       version file's value.
-- [ ] If O5 is "local", it shows the exact tag command and moves on when the
-      tag appears on GitHub.
+- [ ] The panel creates the release tag, signed with the hub's own signing key,
+      and moves on when it appears on GitHub.
 - [ ] Release notes typed here are kept and added to the GitHub release once CI
       has created it.
 

@@ -16,6 +16,7 @@ fn bin() -> Command {
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_INSTALLATION_ID");
     c.env_remove("NINJA_ADMIN_HUB_GITHUB_APP_KEY_B64");
     c.env_remove(hub::secrets::CLOUDFLARE_TOKEN_VAR);
+    c.env_remove(hub::secrets::RELEASE_SIGNING_KEY_VAR);
     c
 }
 
@@ -303,5 +304,55 @@ fn forget_passkeys_deletes_every_passkey_and_session_and_starts_no_listener() {
     assert_eq!(
         String::from_utf8_lossy(&o.stdout).trim(),
         "removed 0 passkeys and 0 sessions"
+    );
+}
+
+#[test]
+fn check_says_whether_the_signing_key_and_tagger_are_set_and_shows_only_the_fingerprint() {
+    let dir = common::test_dir("cli_release_signing");
+    let cfg = dir.join("hub.toml");
+    let base = common::config_text(&dir.join("hub.sqlite3"));
+    fs::write(&cfg, &base).unwrap();
+    let check = |key: Option<&str>| {
+        let mut c = bin();
+        c.arg("--config").arg(&cfg).arg("--check");
+        if let Some(k) = key {
+            c.env(hub::secrets::RELEASE_SIGNING_KEY_VAR, k);
+        }
+        c.output().unwrap()
+    };
+    let o = check(None);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("release signing key unset; release tagger unset"),
+        "{}",
+        text(&o)
+    );
+    // A throwaway key made for the tests: it protects nothing (see keys/README.md).
+    let value = hub::base64::encode_std(include_bytes!("keys/throwaway-ed25519-openssh"));
+    fs::write(
+        &cfg,
+        format!("{base}\n[release_signing]\ntagger_name = \"Tagger Name Marker\"\ntagger_email = \"marker@example.com\"\n"),
+    )
+    .unwrap();
+    let o = check(Some(&value));
+    assert!(o.status.success(), "{}", text(&o));
+    let t = text(&o);
+    assert!(
+        t.contains("release signing key set (SHA256:QfToW2S+8HcpZ258qUNDfEOtXAPFtqKQgmsDKSZFEo4); release tagger set"),
+        "{t}"
+    );
+    assert!(
+        !t.contains(&value)
+            && !t.contains("Tagger Name Marker")
+            && !t.contains("marker@example.com"),
+        "{t}"
+    );
+    let o = check(Some("bm90IGEga2V5"));
+    assert!(!o.status.success());
+    let t = text(&o);
+    assert!(
+        t.contains("NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64") && !t.contains("bm90IGEga2V5"),
+        "{t}"
     );
 }

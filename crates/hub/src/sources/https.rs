@@ -62,10 +62,12 @@ use super::SourceError;
 use super::github::rate_limit;
 use super::github_app::{self, GitHubApp, TokenCache};
 use super::github_rest::{
-    DispatchError, DispatchRequest, DispatchedRun, HttpAnswer, Transport, dispatch_body,
-    dispatch_path, parse_dispatch_answer,
+    self, DispatchError, DispatchRequest, DispatchedRun, HttpAnswer, TagMade, Transport,
+    WriteError, dispatch_body, dispatch_path, judge_tag_answer, notes_body, parse_dispatch_answer,
+    ref_answer_matches, ref_body, ref_exists_answer, tag_body,
 };
 use crate::build_info::VERSION;
+use crate::signing::SignedTag;
 
 /// GitHub's base URL: not configurable. (The services are the other peers,
 /// reached through [`ServiceWire`].)
@@ -205,19 +207,69 @@ pub fn dispatch_token_request(
     .map_err(|_| fixed("cannot build the request"))
 }
 
+/// A write with a per-action token: POST or PATCH only, never anything else.
+pub fn write_request(
+    method: Method,
+    path: &str,
+    token: &str,
+    body: String,
+) -> Result<Request<Vec<u8>>, SourceError> {
+    if method != Method::POST && method != Method::PATCH {
+        return Err(fixed("method not allowed"));
+    }
+    common_headers(Request::builder().method(method).uri(url(path)?), token)?
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.into_bytes())
+        .map_err(|_| fixed("cannot build the request"))
+}
+
 /// The POST of one dispatch, signed with the dispatch token.
 pub fn dispatch_post_request(
     path: &str,
     token: &str,
     body: String,
 ) -> Result<Request<Vec<u8>>, SourceError> {
+    write_request(Method::POST, path, token, body)
+}
+
+/// The POST that asks for the token of one release step: one repository and
+/// `contents: write`.
+pub fn contents_token_request(
+    installation_id: u64,
+    jwt: &str,
+    repo_name: &str,
+) -> Result<Request<Vec<u8>>, SourceError> {
+    let path = format!("/app/installations/{installation_id}/access_tokens");
     common_headers(
-        Request::builder().method(Method::POST).uri(url(path)?),
-        token,
+        Request::builder().method(Method::POST).uri(url(&path)?),
+        jwt,
     )?
     .header(CONTENT_TYPE, "application/json")
-    .body(body.into_bytes())
+    .body(github_app::contents_token_request_body(repo_name).into_bytes())
     .map_err(|_| fixed("cannot build the request"))
+}
+
+/// The one allow-list for a request that carries a contents token: POST
+/// `/repos/{repo}/git/tags`, POST `/repos/{repo}/git/refs` and PATCH
+/// `/repos/{repo}/releases/{digits}`, for the repository the token was asked
+/// for, with no query. Anything else is refused and sent nowhere.
+pub fn contents_route_allowed(method: &Method, path: &str, repo: &str) -> bool {
+    if super::github_rest::check_repo(repo).is_err() {
+        return false;
+    }
+    let prefix = format!("/repos/{repo}/");
+    let Some(rest) = path.strip_prefix(&prefix) else {
+        return false;
+    };
+    if *method == Method::POST {
+        rest == "git/tags" || rest == "git/refs"
+    } else if *method == Method::PATCH {
+        rest.strip_prefix("releases/").is_some_and(|id| {
+            !id.is_empty() && id.len() <= 18 && id.bytes().all(|b| b.is_ascii_digit())
+        })
+    } else {
+        false
+    }
 }
 
 fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -583,6 +635,124 @@ impl<W: Wire + Sync> HttpsTransport<W> {
         match sent {
             Ok(raw) => parse_dispatch_answer(raw.status, &raw.body),
             Err(_) => Err(DispatchError::Unknown(None)),
+        }
+    }
+}
+
+impl<W: Wire + Sync> HttpsTransport<W> {
+    /// A token for one release step: `contents: write` on the one repository,
+    /// checked field by field. It never touches the sign-in state, the cache,
+    /// the cooldown or the `ETag` store, and a 401 is not retried.
+    async fn contents_token(&self, repo: &str) -> Result<github_app::ContentsToken, WriteError> {
+        let repo_name = repo
+            .split_once('/')
+            .map(|(_, n)| n)
+            .ok_or(WriteError::BadName)?;
+        let unavailable = WriteError::TokenUnavailable(None);
+        let jwt = github_app::jwt(&self.app, self.now()).map_err(|_| unavailable.clone())?;
+        let request = contents_token_request(self.app.installation_id, &jwt, repo_name)
+            .map_err(|_| unavailable.clone())?;
+        let raw = with_timeout(DISPATCH_STEP_TIMEOUT, self.wire.send(request))
+            .await
+            .map_err(|_| unavailable.clone())?;
+        match raw.status {
+            201 => {}
+            403 | 404 | 422 => return Err(WriteError::AppCannotTag(raw.status)),
+            other => return Err(WriteError::TokenUnavailable(Some(other))),
+        }
+        github_app::parse_contents_token_answer(&raw.body, repo).map_err(|e| match e {
+            github_app::DispatchTokenError::TooWide => WriteError::TokenTooWide,
+            github_app::DispatchTokenError::Malformed => unavailable,
+        })
+    }
+
+    /// One request with a contents token, after the allow-list.
+    async fn send_contents(
+        &self,
+        token: &github_app::ContentsToken,
+        repo: &str,
+        method: Method,
+        path: &str,
+        body: String,
+    ) -> Result<RawAnswer, SourceError> {
+        if !contents_route_allowed(&method, path, repo) {
+            return Err(fixed("route not allowed"));
+        }
+        let request = write_request(method, path, token.expose(), body)?;
+        with_timeout(DISPATCH_STEP_TIMEOUT, self.wire.send(request)).await
+    }
+
+    /// Creates the signed tag: the tag object, a check that GitHub verified
+    /// it, then the ref `refs/tags/<tag>` (never forced). One token for both,
+    /// dropped at the end. Nothing is sent twice.
+    pub async fn create_signed_tag(
+        &self,
+        repo: &str,
+        signed: &SignedTag,
+    ) -> Result<TagMade, WriteError> {
+        github_rest::check_repo(repo).map_err(|_| WriteError::BadName)?;
+        github_rest::check_ref(signed.tag()).map_err(|_| WriteError::BadName)?;
+        let token = self.contents_token(repo).await?;
+        let path = format!("/repos/{repo}/git/tags");
+        let raw = self
+            .send_contents(&token, repo, Method::POST, &path, tag_body(signed))
+            .await
+            .map_err(|_| WriteError::Unavailable(None))?;
+        match raw.status {
+            201 => {}
+            400..=499 => return Err(WriteError::Refused(raw.status)),
+            other => return Err(WriteError::Unavailable(Some(other))),
+        }
+        let tag_object = judge_tag_answer(&raw.body, signed).map_err(WriteError::NotVerified)?;
+        let path = format!("/repos/{repo}/git/refs");
+        let sent = self
+            .send_contents(
+                &token,
+                repo,
+                Method::POST,
+                &path,
+                ref_body(signed.tag(), &tag_object),
+            )
+            .await;
+        drop(token);
+        let unconfirmed = |status| WriteError::Unconfirmed {
+            tag_object: tag_object.clone(),
+            status,
+        };
+        match sent {
+            Err(_) => Err(unconfirmed(None)),
+            Ok(raw) => match raw.status {
+                201 if ref_answer_matches(&raw.body, signed.tag(), &tag_object) => {
+                    Ok(TagMade { tag_object })
+                }
+                201 => Err(unconfirmed(Some(201))),
+                422 if ref_exists_answer(&raw.body) => Err(WriteError::RefExists),
+                400..=499 => Err(WriteError::RefRefused(raw.status)),
+                other => Err(unconfirmed(Some(other))),
+            },
+        }
+    }
+
+    /// Sets the body of one GitHub release with one PATCH, with its own
+    /// contents token.
+    pub async fn patch_release_body(
+        &self,
+        repo: &str,
+        release_id: u64,
+        text: &str,
+    ) -> Result<(), WriteError> {
+        github_rest::check_repo(repo).map_err(|_| WriteError::BadName)?;
+        let token = self.contents_token(repo).await?;
+        let path = format!("/repos/{repo}/releases/{release_id}");
+        let sent = self
+            .send_contents(&token, repo, Method::PATCH, &path, notes_body(text))
+            .await;
+        drop(token);
+        match sent {
+            Err(_) => Err(WriteError::Unavailable(None)),
+            Ok(raw) if (200..300).contains(&raw.status) => Ok(()),
+            Ok(raw) if (400..500).contains(&raw.status) => Err(WriteError::Refused(raw.status)),
+            Ok(raw) => Err(WriteError::Unavailable(Some(raw.status))),
         }
     }
 }

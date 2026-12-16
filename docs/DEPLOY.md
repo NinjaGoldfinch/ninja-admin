@@ -368,6 +368,77 @@ Cloudflare leaves out transfers under 100 KiB from the R2 egress, so egress is a
 lower bound. A zone you add later is read from the hour the hub is at; the hours
 before are not filled in.
 
+## Releases from the panel
+
+The hub can make a release tag itself (P3-03): it signs the tag with its own
+signing-only SSH key and creates it through GitHub. It cannot push code. The
+page that uses this is a later task, so these steps get the hub ready and
+nothing more. Do them in this order.
+
+1. Deploy the version that has this change, as `docs/DEPLOY.md` section 8 and
+   the redeploy steps say. Copy the database first
+   (`/var/lib/ninja-admin/hub.sqlite3*`): this version adds a table. An older
+   hub refuses the config keys below, so add them only after this step, and
+   remove them before you roll back to an older version.
+2. Make the key, on the hub's host, as root. It has no passphrase and signs only:
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -C ninja-admin-hub-signing -f <PATH>
+   ```
+
+   On GitHub open Settings > SSH and GPG keys > New SSH key, paste
+   `<PATH>.pub` and choose the key type **Signing Key**. Never add it as an
+   authentication key. Compare the fingerprint GitHub shows with the one
+   `ninja-admin-hub --check` prints later.
+3. Put the private key in the environment file and remove the key file:
+
+   ```sh
+   printf 'NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64=%s\n' "$(base64 -w0 <PATH>)" >> /etc/ninja-admin/env
+   shred -u <PATH> <PATH>.pub
+   ```
+
+   The file stays `root`-owned and unreadable by others, like the other
+   secrets in it.
+4. In the GitHub App's settings give **Contents: Read and write**, then accept
+   the new permission on the installation. Until you do, the hub answers "the
+   GitHub App cannot create tags yet" and makes no tag. The hub still asks
+   for a token for one repository and for one step only, and never keeps it.
+5. Add the tagger to `/etc/ninja-admin/hub.toml`, and a `release` table to each
+   service, then restart the hub:
+
+   ```toml
+   [release_signing]
+   tagger_name = "ninja-admin-hub"
+   tagger_email = "<YOUR_GITHUB_VERIFIED_EMAIL>"
+   ```
+
+   `tagger_email` must be an email that GitHub shows as verified on the account
+   that holds the signing key: otherwise GitHub does not mark the tag Verified
+   and the hub refuses to make it. It is written into the tag, so it is public
+   in a public repository. The name can say it is the hub. The name may hold
+   letters, digits, spaces, `.`, `_` and `-` only.
+
+The release table of each service says which checks must be green and where the
+version lives. The hub refuses a release whose version file does not hold the
+version of the tag:
+
+| Service | `release` table |
+| --- | --- |
+| `ninja-admin` | `release = { required_checks = ["check"] }` (the default `Cargo.toml`, `cargo` fits) |
+| `riot-proxy` | `release = { required_checks = ["<CI_CHECK_NAME>"] }` (read the name from the commit's checks page; the default `Cargo.toml`, `cargo` fits) |
+| `ninjagoldfinch-lol` | `release = { version_file = { path = "package.json", kind = "npm" } }` (its root `package.json` holds the version; it has no release workflow, so no GitHub release appears and notes stay pending until they are given up after 24 hours) |
+| `kage-api` | a Node service, so the npm form above; its repository is not public, so confirm that its root `package.json` holds the version |
+
+Check the result with `ninja-admin-hub --check`: it prints `release signing key
+set (SHA256:...)` and `release tagger set`, never the name or the email.
+Without the key and the table every release answers `signing_not_set`.
+
+Things to know. The panel makes stable versions only (`kage-recorder` has only
+alpha tags today). A tag made with an App token does start the release
+workflow. If you add a tag ruleset later, it must let the App create `v*`
+tags. A ruleset on the default branches and on `v*` tags is also the way to
+narrow what a contents-write token could do.
+
 ## Your own domain
 
 By default the hub is reached at `https://<HUB_NAME>.<TAILNET>.ts.net` through

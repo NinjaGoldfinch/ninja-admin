@@ -830,6 +830,7 @@ const FIXTURES_READ: &[&str] = &[
     "cloudflare/rate_limited.json",
     "cloudflare/zones_answer.json",
     "cloudflare/zones_request.json",
+    "github/app/installations/contents-token.json",
     "github/app/installations/dispatch-token.json",
     "github/installation/repositories.json",
     "github/repos/NinjaGoldfinch/example-archived/commits/main/check-runs.json",
@@ -844,7 +845,9 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/actions/runs/7000/jobs.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/runs/7000/pending_deployments.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/deploy.yml/dispatches.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/branches/main.json",
     "github/repos/NinjaGoldfinch/riot-proxy/check-runs/8100/annotations.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/commits-since/v2.13.0...a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/check-runs.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits/a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1/status.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits/b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2/check-runs.json",
@@ -862,8 +865,15 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/9002/statuses.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/prod.json",
     "github/repos/NinjaGoldfinch/riot-proxy/deployments/staging.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/git/ref/tags/v2.13.0.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/git/refs/created.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/git/refs/exists.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/git/tags/created-unverified.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/git/tags/created-verified.json",
     "github/repos/NinjaGoldfinch/riot-proxy/pulls.json",
     "github/repos/NinjaGoldfinch/riot-proxy/releases/latest.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/releases/tags/v2.13.0.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/repo.json",
     "github/repos/NinjaGoldfinch/riot-proxy/tags.json",
     "ingest/hosts.json",
     "ingest/hosts/ngf-prod-syd1/alerts.json",
@@ -1100,7 +1110,7 @@ async fn the_fake_refuses_a_bad_base_in_a_compare_like_the_real_client() {
         assert!(
             matches!(
                 g.compare(RIOT, base, &a()).await,
-                Err(SourceError::Refused(_))
+                Err(SourceError::Refused(ref why)) if why.contains("bad name")
             ),
             "{base:?}"
         );
@@ -1149,4 +1159,40 @@ async fn the_fixtures_feed_the_version_file_check_one_matched_and_one_refused() 
         release_then_file_check("v2.15.0", &a()).await,
         Err(FileRefusal::Mismatch)
     );
+}
+
+// ---- the release page's reads (P3-03) ----
+
+#[tokio::test]
+async fn the_fake_reads_the_default_head_commits_release_and_ref() {
+    let g = FakeGitHub::from_fixtures();
+    let head = g.default_head(RIOT).await.unwrap();
+    assert_eq!(head.branch, "main");
+    assert_eq!(head.commit, a());
+    let since = g.commits_since(RIOT, "v2.13.0", &a()).await.unwrap();
+    assert_eq!(since.total, 2);
+    assert_eq!(since.commits.len(), 2);
+    assert_eq!(since.commits[0].title, "Add a thing");
+    let rel = g.release_by_tag(RIOT, "v2.13.0").await.unwrap().unwrap();
+    assert_eq!(
+        (rel.id, rel.draft, rel.body.as_str()),
+        (555_001, false, "Generated notes")
+    );
+    assert!(g.release_by_tag(RIOT, "v9.9.9").await.unwrap().is_none());
+    let r = g.tag_ref(RIOT, "v2.13.0").await.unwrap().unwrap();
+    assert_eq!(
+        (r.sha.as_str(), r.kind.as_str()),
+        ("d4".repeat(32).as_str(), "tag")
+    );
+    assert!(g.tag_ref(RIOT, "v9.9.9").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn the_fake_refuses_bad_names_in_the_new_reads() {
+    let g = FakeGitHub::from_fixtures();
+    assert!(g.default_head("bad").await.is_err());
+    assert!(g.commits_since(RIOT, "a..b", &a()).await.is_err());
+    assert!(g.commits_since(RIOT, "v2.13.0", "main").await.is_err());
+    assert!(g.release_by_tag(RIOT, "a/../b").await.is_err());
+    assert!(g.tag_ref(RIOT, "").await.is_err());
 }

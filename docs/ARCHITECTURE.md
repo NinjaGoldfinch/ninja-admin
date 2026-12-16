@@ -177,8 +177,25 @@ holds no time from the hub's clock. No other table is proposed.
 - A deploy SSH key. Hosts are changed only by `ninja-deploy`, called by the
   runner.
 - An R2 or B2 key that can read or list objects.
-- A token that can write code. The GitHub App has no `Contents: write` unless O5
-  is answered yes.
+- A long-lived token that can write code. For releases (P3-03) the hub holds one
+  signing-only SSH key and, at release time only, asks for a short-lived
+  installation token narrowed to the one repository and `contents: write`
+  (GitHub adds `metadata: read`). It uses that token for the tag object, the tag
+  ref and the release notes, and drops it. See "Releases from the panel
+  (P3-03)".
+- More than a signing key for releases. The ed25519 key is read from
+  `NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64` into memory only. It is never in the
+  config file, the database, a log line, an error, a `Debug` output, an audit
+  row or a snapshot. `--check` prints only its fingerprint (the public
+  `SHA256:` value that GitHub's Signing keys page shows).
+
+What changes, said plainly. Someone who takes over the hub process could now ask
+GitHub for a contents-write token for any repository the App is installed on,
+and could sign a tag or a commit that GitHub shows as Verified for the owner.
+The hub's own code sends only three requests with such a token (a tag object, a
+tag ref and a release body), and one function inside the transport refuses
+anything else. A ruleset on the default branches and on `v*` tags is the owner's
+way to narrow this; it is not set up by P3-03.
 - A service token that is more than a `read` token. The variable of each service
   holds that service's `read` token, in memory only: never in the config file,
   the database, a log line, an error or a `Debug` output. An `act` token is
@@ -945,6 +962,155 @@ differences listed below.
   here although Node reads it. A version file that holds a pre-release version
   never matches, because the panel releases stable versions only. The answer for
   a file over 1 MB follows GitHub's documentation and has not been seen.
+
+### Releases from the panel (P3-03)
+
+`crates/hub/src/release.rs` (the routes, the table and the follower) and
+`crates/hub/src/signing.rs` (the key and the tag signature). The page that uses
+the routes is a later task, and no real tag has been made by the hub yet. All
+names, limits and states below are the hub's own and **Proposed**.
+
+**Routes.** Both are on the main listener behind the session guard.
+
+- `GET /api/releases?service=<name>[&version=<tag>]`. The preview. Read-only,
+  never audited, `Cache-Control: no-store`, 30 a minute. It reads, in this
+  order: the default branch and its head, the tags, the compare of the branch
+  with the head, the head's check runs and statuses, the version file at the
+  head, and (with a stable tag) the commits since it. All are GETs and none asks
+  for a contents token. It answers `service`, `repo`, `signing_set`,
+  `default_branch`, `commit`, `latest_stable` (null with none), `commits` (up to
+  100 `{sha, title}`, null with no stable tag), `commits_total`, `commits_cut`,
+  `checks.not_green` (up to 50 `{name, kind, state}`; `kind` is `check_run` or
+  `status`, `state` is `failed` or `pending`), `version_file` (`path`, `kind`,
+  `value` cut to 64 characters, `value_cut`, `refusal`), `proposals` (patch,
+  minor and major from the latest stable tag, or from 0.0.0), `results` (for
+  the asked version, or the three proposals: `version`, `outcome` that is
+  `allowed` or a refusal name, the fixed `message`, and `file_matches`) and
+  `latest_request`. Text from the repository (titles, check names, the file's
+  value) is cut on character boundaries, has control characters replaced, and
+  is sent as JSON strings only. The query is parsed by hand: `service` and
+  `version` of 1 to 64 letters, digits, `.`, `_` and `-`; anything else, and
+  any other parameter, is 400. Other answers: 404 `unknown_service`, 422
+  `no_release`, 503 `github_not_set`, 429 `rate_limited`, 502
+  `github_unavailable`. The routes are one path with two methods because the
+  guard knows a route by its exact path.
+- `POST /api/releases`, action `release`, step-up always, a 64 KiB body, unknown
+  fields refused: `{service, version, commit, request_id, notes?}`. `commit` is
+  required, a full id, and is the commit the preview showed: the hub tags
+  exactly that commit and only if the rules pass for it now. It is never
+  replaced by the head.
+
+**Order.** Body and request id; the App, the key and the tagger (503
+`signing_not_set`); the service (422 `unknown_service`); its `release` table
+(422 `no_release`; never `unwrap_or_default()`); the repeat lookup; the notes
+rule; fresh reads (502 `github_unavailable`) including the compare of the
+default branch with the commit, its check runs and its statuses (whose `sha`
+must equal it); `release_rules::check`, which gives an `Allowed`; `file_at` at
+`allowed.commit()` for the service's version file at that moment (a read error
+is 502 `version_file_unread`); `version_file::version_of` and
+`version_file::check`, which give the `Matched`; the attempt limit; the insert;
+then, in a task that outlives the request, `sign_tag(&Matched, ..)` and the
+GitHub calls. Only a `Matched` reaches the signing code, and `create_signed_tag`
+takes only a `SignedTag`, which only `sign_tag` makes, and the repository from
+the registry. No token is asked for and nothing is signed before both checks
+pass and the row is in.
+
+**Answers.** 201 `{request_id, service, tag, commit, state: "tagged", tag_url}`
+(the URL is built by the hub); 422 or 409 with `{error, message}` for each of
+the nine rule refusals (422 for `no_release`, `version`, `commit`; 409 for the
+rest) and 422 for the seven version-file names; 400 `bad_request`; 403
+`step_up_required`; 409 `request_id_reused`, `under_way`, `tag_exists`; 429
+`rate_limited`; 503 `app_cannot_tag` ("the GitHub App cannot create tags
+yet"); 502 `token_refused`, `tag_refused`, `tag_not_verified` (with one fixed
+`reason`), `ref_refused`, `ref_unknown` (`maybe_created: true`, the row is
+`unconfirmed`) and `github_unavailable`. A refusal by GitHub is audited with the
+step (`token`, `token_scope`, `tag`, `verify`, `ref`), the status when there is
+one, and the fixed reason. The summary holds the service, the tag and the
+commit only as `Checked` values, and notes only as `notes_len`.
+
+**The tag object.** Made as `git tag -s` with `gpg.format=ssh` makes it: the
+payload is `object <commit>`, `type commit`, `tag <tag>`, `tagger <name>
+<<email>> <seconds> +0000`, an empty line and the message `Release <tag>` and a
+line feed. Notes never go in it. The signature is sshsig (`SSHSIG`, version 1,
+the public key blob, namespace `git`, an empty reserved string, `sha512`, and
+the ed25519 signature), armoured with the base64 wrapped at 70 columns. The
+message sent to GitHub is the message and then the armour. The hub's output is
+tested byte for byte against tag objects that real git made with a throwaway key
+(SHA-1 and SHA-256 repositories). It uses GitHub's Git Data API and not the git
+binary: no git or object store in the container, no push credential, and no
+handling of the object format, and GitHub reports `verification` before any ref
+exists. **Tagger rule (Proposed, narrow on purpose).** The name is 1 to 100
+ASCII letters, digits, spaces, `.`, `_` and `-`, with a letter or a digit at
+both ends and no two spaces together; the email is 3 to 254 of letters, digits,
+`.`, `_`, `+`, `-` and one `@`, with a letter or a digit at both ends. Git and
+GitHub strip or drop other characters, and the payload must be written exactly
+as signed.
+
+**Verification and the ref.** Only a 201 for the tag object goes on. Then all of
+these must hold or no ref is asked for: the answer's `tag` is the tag; its
+`object.sha` is the commit and `object.type` is `commit`; its `sha` is a full id
+of the commit's length; `verification.verified` is the JSON value `true`;
+`verification.reason` is `valid`; and `verification.payload` equals the hub's
+payload byte for byte. The refusal carries one fixed reason: `answer_differs`,
+GitHub's own reason when it is one of the twelve documented values (the answer's
+text is never echoed or stored), `payload_differs`, or `other`. A tag object that
+was not verified is left dangling; it is harmless. The ref is then created by its
+full name `refs/tags/<tag>`, never with `force`, with exactly `ref` and `sha`. A
+201 counts only when it names that ref and the tag object (type `tag`). A 422
+whose message is exactly `Reference already exists` is `tag_exists`; any other
+4xx is `ref_refused`; a 3xx, a 5xx, a timeout, a lost connection or a 201 that
+says something else leaves the row `unconfirmed` with the tag object's id.
+
+**The token.** One installation token for the one repository with `contents:
+write` only, asked for inside the transport for each of the tag work and a notes
+patch, checked field by field (the permissions are exactly `contents: write`,
+with `metadata: read` allowed beside it; the selection is `selected`; the one
+repository is the service's; a missing field is a refusal), and dropped. It is
+never cached, never shared with the read sign-in's cache or cooldown, never on a
+GET, and a 401 is not retried. A 403, 404 or 422 on the token request is
+`app_cannot_tag`. One function, called before any request that carries the
+token, allows only POST `/repos/{o}/{r}/git/tags`, POST `/repos/{o}/{r}/git/refs`
+and PATCH `/repos/{o}/{r}/releases/{id}`, for that repository and with no query.
+The words `force`, DELETE and PUT appear in no request the hub builds.
+
+**The table (migration 9, `releases`).** One row for each request id, with the
+service, the tag, the commit (`commit_id`; SQLite will not take `commit` as a
+bare column name), the passkey, the state (`tagging`, `tagged`, `refused`,
+`unconfirmed`, `lost`), the tag object's id, the notes (at most 8,000
+characters), the notes state (`none`, `pending`, `added`, `given_up`), counters
+and times. A unique index allows one `tagging` or `unconfirmed` row for a
+service. A row left in `tagging` by a stop becomes `unconfirmed` at start. Final
+rows older than 90 days, or past 1,000, are pruned unless their notes are
+pending.
+
+**The follower.** Every 60 seconds, and only when a row needs it. For an
+`unconfirmed` row it reads the tag's ref: it is `tagged` only when the row has
+a stored tag object id and the ref's `object.sha` equals it with type `tag`;
+with no stored id or a ref that points elsewhere the row is `lost`; with no ref
+after three passes it is `lost` ("no tag was found"). For a `tagged` row with
+pending notes it reads the release by tag with the read token: none, another
+tag name or a draft means not yet. If the body already begins with the notes
+the row is `added` with no request. Otherwise one PATCH sets the body to the
+notes, two line feeds and the body just read (over 125,000 characters is
+`given_up`). A failure adds an attempt and backs off; after 5 failed PATCHes or
+24 hours after the tag the notes are `given_up`. After a PATCH of unknown
+outcome the next pass reads the release again first. Each token request counts
+in the same window of 5 a minute as the tag attempts. A rate limit pauses the
+pass. A service whose workflow makes no GitHub release keeps its notes pending
+until they are given up. The notes' final state is logged with its length only;
+the notes themselves are in the table and on GitHub and nowhere else.
+
+**Notes rule.** At most 8,000 characters; no control character but a line feed
+and a tab; white space at the end is removed; empty means none; otherwise 400.
+
+**Not proved against GitHub.** That "Create a tag object" writes the tagger line
+and the message exactly as the hub signed them; that a 422 on the token request
+is what GitHub answers before the App has Contents write; that a tag made with
+an App token starts the release workflow; and whether a repository with
+immutable releases accepts a change to a release body. The design is safe if the
+first is false: the hub compares GitHub's payload with its own and makes no ref
+unless GitHub says the tag is verified, so the cost is a tag object nothing
+points to. The fixtures for the create answers are hand-written.
 
 ### Dispatch and follow (P2-03)
 

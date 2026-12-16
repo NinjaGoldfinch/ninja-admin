@@ -868,3 +868,49 @@ async fn file_at_reads_the_fixtures() {
     };
     assert!(String::from_utf8(bytes).unwrap().contains("2.14.0"));
 }
+
+#[test]
+fn an_all_string_array_is_never_a_found_file() {
+    let body = br#"["file","base64","1","eA=="]"#;
+    let parsed = hub::sources::github::parse_file_contents(body);
+    assert!(
+        !matches!(parsed, Ok(hub::sources::github::FileAt::Found(..))),
+        "{parsed:?}"
+    );
+}
+
+#[test]
+fn the_release_page_parsers_read_the_recorded_shapes() {
+    use hub::sources::github::{
+        parse_branch_commit, parse_commits_since, parse_default_branch, parse_gh_release,
+        parse_tag_ref,
+    };
+    let root = hub::sources::fake::fixtures_dir().join("github/repos/NinjaGoldfinch/riot-proxy");
+    let read = |rel: &str| fs::read(root.join(rel)).unwrap();
+    assert_eq!(parse_default_branch(&read("repo.json")).unwrap(), "main");
+    assert_eq!(
+        parse_branch_commit(&read("branches/main.json")).unwrap(),
+        "a1".repeat(32)
+    );
+    assert!(parse_branch_commit(br#"{"commit":{"sha":"main"}}"#).is_err());
+    assert!(parse_default_branch(b"{}").is_err());
+    let name = format!("commits-since/v2.13.0...{}.json", "a1".repeat(32));
+    let since = parse_commits_since(&read(&name)).unwrap();
+    assert_eq!((since.total, since.commits.len()), (2, 2));
+    assert_eq!(since.commits[1].title, "Fix the other thing");
+    assert!(parse_commits_since(b"{}").is_err());
+    let rel = parse_gh_release(&read("releases/tags/v2.13.0.json")).unwrap();
+    assert_eq!(
+        (rel.id, rel.tag_name.as_str(), rel.draft),
+        (555_001, "v2.13.0", false)
+    );
+    assert_eq!(
+        parse_gh_release(br#"{"id":1,"tag_name":"v1","draft":true,"body":null}"#)
+            .unwrap()
+            .body,
+        ""
+    );
+    assert!(parse_gh_release(br#"{"id":"1","tag_name":"v1","draft":true}"#).is_err());
+    let r = parse_tag_ref(&read("git/ref/tags/v2.13.0.json")).unwrap();
+    assert_eq!((r.sha, r.kind), ("d4".repeat(32), "tag".to_string()));
+}

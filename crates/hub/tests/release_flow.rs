@@ -1061,15 +1061,106 @@ async fn five_failed_patches_or_a_day_gives_up() {
 
 #[tokio::test]
 async fn patches_share_the_attempt_window_with_tags() {
+    // The tag took slot 1 at the start of the window.
     let r = tagged_with_notes("rel_follow_window").await;
-    *r.fake.release.lock().unwrap() = gh("v1.1.0", "Generated", false);
-    for _ in 0..4 {
-        r.clock.advance(1_000);
+    *r.fake.create.lock().unwrap() = Err(WriteError::AppCannotTag(403));
+    for n in 2..=5 {
+        assert_eq!(
+            r.post(&body(n, "v1.1.0")).await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
-    // The tag took one slot; four more are free.
-    *r.fake.patch.lock().unwrap() = Err(WriteError::Unavailable(None));
+    assert_eq!(
+        r.post(&body(6, "v1.1.0")).await.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the window is full"
+    );
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", "Generated", false);
+    *r.fake.patch.lock().unwrap() = Ok(());
+    r.hub.release.pass(r.now()).await;
+    assert!(
+        r.fake.patches.lock().unwrap().is_empty(),
+        "no patch while the window is full"
+    );
+    assert_eq!(r.notes_state(1), "pending");
+    r.clock.advance(MIN);
     r.hub.release.pass(r.now()).await;
     assert_eq!(r.fake.patches.lock().unwrap().len(), 1);
+    assert_eq!(r.notes_state(1), "added");
+}
+
+thread_local! {
+    /// What this thread's log lines wrote; each test has its own thread.
+    static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct Buf;
+
+impl std::io::Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        LOG.with(|l| l.borrow_mut().extend_from_slice(b));
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn notes_never_reach_a_log_line() {
+    // A global subscriber, not a scoped one: tests running beside this one
+    // would otherwise cache "nobody listens" for the callsites. Its writer
+    // keeps each thread's lines apart.
+    let sub = tracing_subscriber::fmt()
+        .with_writer(|| Buf)
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(sub);
+    LOG.with(|l| l.borrow_mut().clear());
+    let r = tagged_with_notes("rel_follow_log").await;
+    r.hub.release.pass(r.now()).await;
+    *r.fake.release.lock().unwrap() = gh("v1.1.0", "Generated", false);
+    *r.fake.patch.lock().unwrap() = Err(WriteError::Unavailable(Some(500)));
+    r.hub.release.pass(r.now()).await;
+    assert_eq!(r.notes_state(1), "pending");
+    *r.fake.patch.lock().unwrap() = Ok(());
+    for _ in 0..30 {
+        r.clock.advance(MIN);
+        r.hub.release.pass(r.now()).await;
+        if r.notes_state(1) == "added" {
+            break;
+        }
+    }
+    assert_eq!(r.notes_state(1), "added");
+    let log = LOG.with(|l| String::from_utf8(l.borrow().clone()).unwrap());
+    assert!(log.contains("release notes settled"), "{log}");
+    assert!(!log.contains(NOTES_MARK), "{log}");
+}
+
+#[test]
+fn the_preview_cuts_on_characters_not_bytes() {
+    use hub::sources::github::clean_text;
+    assert_eq!(clean_text(&"é".repeat(64), 64), ("é".repeat(64), false));
+    assert_eq!(
+        clean_text(&format!("{}é😀x", "a".repeat(62)), 64),
+        (format!("{}é😀", "a".repeat(62)), true)
+    );
+    let (t, cut) = clean_text(&"😀".repeat(100), 64);
+    assert_eq!((t.chars().count(), cut), (64, true));
+}
+
+#[tokio::test]
+async fn the_preview_keeps_a_multi_byte_version_whole() {
+    let r = Rig::new("rel_preview_multibyte").await;
+    *r.fake.file.lock().unwrap() = Ok(cargo(&"é".repeat(64)));
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(v["version_file"]["value"], "é".repeat(64));
+    assert_eq!(v["version_file"]["value_cut"], false);
+    *r.fake.file.lock().unwrap() = Ok(cargo(&"é".repeat(65)));
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(v["version_file"]["value"], "é".repeat(64));
+    assert_eq!(v["version_file"]["value_cut"], true);
 }
 
 // ---- unsure tags ----

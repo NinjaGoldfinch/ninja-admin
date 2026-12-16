@@ -14,8 +14,10 @@ import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
 import Shell from "./lib/Shell.svelte";
 import SignIn from "./lib/SignIn.svelte";
+import Storage from "./lib/Storage.svelte";
 import { BUTTON_CLASS, type CredentialsLike } from "./lib/signin";
 import { connectStream, type EventSourceLike, type Stream } from "./lib/stream";
+import Traffic from "./lib/Traffic.svelte";
 import { pageTitle } from "./lib/title";
 
 let {
@@ -132,6 +134,10 @@ $effect(() => {
 			<Services {stream} />
 		{:else if section.id === "hosts"}
 			<Hosts {stream} />
+		{:else if section.id === "storage"}
+			<Storage {stream} {fetcher} onsignedout={signedOut} />
+		{:else if section.id === "traffic"}
+			<Traffic {stream} {fetcher} onsignedout={signedOut} />
 		{:else if section.id === "audit"}
 			<Audit {fetcher} onsignedout={signedOut} />
 		{:else}

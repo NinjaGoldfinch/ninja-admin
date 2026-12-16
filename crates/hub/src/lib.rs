@@ -19,6 +19,7 @@ pub mod sources;
 pub mod storage;
 pub mod stream;
 pub mod traffic;
+pub mod trends;
 pub mod web;
 
 use std::sync::Arc;
@@ -320,6 +321,15 @@ pub fn startup_with_backend(
     };
     let (feed, pump) = stream::open(db.clone(), stream::Intervals::default(), now_ms)?;
     let clock_for_audit = clock.clone();
+    let trends = Arc::new(trends::Trends::new(
+        db.clone(),
+        clock.clone(),
+        config
+            .cloudflare
+            .as_ref()
+            .map(|c| c.zones.clone())
+            .unwrap_or_default(),
+    ));
     let wake = Arc::new(tokio::sync::Notify::new());
     let discord = match secrets.discord_webhook() {
         Some(webhook) => {
@@ -367,7 +377,8 @@ pub fn startup_with_backend(
     let audit = Arc::new(audit::Audit::new(db.clone(), clock_for_audit));
     let mut public = routes::public_router(db.clone())
         .merge(stream::router(feed.clone()))
-        .merge(board::router(db.clone()));
+        .merge(board::router(db.clone()))
+        .merge(trends::router(trends));
     let mut writes = audit::Writes::new();
     if let Some(a) = &auth {
         let (routes, declared) = auth::router(a.clone());

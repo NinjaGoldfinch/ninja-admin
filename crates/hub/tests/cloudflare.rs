@@ -1306,6 +1306,27 @@ fn rows_are_added_up_and_a_missing_status_map_is_empty() {
 }
 
 #[test]
+fn a_groups_key_that_is_not_a_list_is_malformed_and_a_missing_one_is_zeros() {
+    let z = "a".repeat(32);
+    for bad in [json!(null), json!({}), json!(5), json!("x")] {
+        let case = json!([{"zoneTag": z, "httpRequests1hGroups": bad}]);
+        let err = zones_of(&zone_answer(case), std::slice::from_ref(&z)).unwrap_err();
+        let SourceError::Malformed(text) = err else {
+            panic!("not malformed: {bad}");
+        };
+        assert!(text.starts_with(ZONE_REQUESTS), "{text}");
+        assert!(!text.contains(z.as_str()), "{text}");
+    }
+    let case = json!([{"zoneTag": z}]);
+    let (records, missing) = zones_of(&zone_answer(case), std::slice::from_ref(&z)).unwrap();
+    assert_eq!(missing, 0);
+    assert_eq!(
+        (records[0].requests, records[0].bytes, records[0].statuses),
+        (0, 0, Default::default())
+    );
+}
+
+#[test]
 fn a_bad_zone_answer_is_malformed_and_the_text_holds_no_value_or_id() {
     let z = "a".repeat(32);
     let other = "d".repeat(32);

@@ -895,7 +895,11 @@ fn no_log_error_row_or_debug_holds_a_planted_id_token_or_query() {
         .collect();
     let error = snapshot(&db).error.unwrap_or_default();
     let secrets = [za(), zb(), account(), token_text()];
-    let debug = format!("{c:?} {:?}", ZonesPass::new(db.clone(), zones.clone()));
+    let mut debug = format!("{c:?} {:?}", ZonesPass::new(db.clone(), zones.clone()));
+    debug.push_str(&format!("{:?}", record(&za(), L, 1)));
+    for row in rollup_rows(&db, "hour", L).unwrap() {
+        debug.push_str(&format!("{row:?}"));
+    }
     let config = Config::parse(
         &format!(
             "{}\n[cloudflare]\naccount_id = \"{}\"\nzones = [\"{}\", \"{}\"]\n",
@@ -924,6 +928,38 @@ fn no_log_error_row_or_debug_holds_a_planted_id_token_or_query() {
     assert!(!log.contains("zoneTag_in"));
     // The ids are in the rows and the snapshot body, and nowhere else.
     assert!(snapshot(&db).body.unwrap().contains(&za()));
+}
+
+#[test]
+fn the_snapshot_lists_only_the_configured_zones_and_the_rollups_keep_the_rest() {
+    let _g = begin();
+    let fake = Fake::new();
+    let (mut c, db) = collector("cfz_retain", &fake, vec![za(), zb()]);
+    // A zone that is no longer configured has a row at the newest hour, and the
+    // marker says the pass reads that same hour.
+    write_hour(&db, L, &[record(&fc(), L, 9)], NOW, L).unwrap();
+    fake.set_zones(Ok(answer_of(&[
+        (za(), 4, 40, vec![(200, 4)]),
+        (zb(), 5, 50, vec![(200, 5)]),
+    ])));
+    run(c.pass(NOW));
+    let b = body(&db);
+    let listed: Vec<&str> = b["zones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|z| z["zone"].as_str().unwrap())
+        .collect();
+    let (a, bb) = (za(), zb());
+    assert_eq!(listed, {
+        let mut v = vec![a.as_str(), bb.as_str()];
+        v.sort_unstable();
+        v
+    });
+    assert_eq!(b["start_ms"], L);
+    let rows = rollup_rows(&db, "hour", L).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|r| r.zone == fc() && r.requests == 9));
 }
 
 // ---- the stream and start-up ----

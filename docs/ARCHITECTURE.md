@@ -236,7 +236,7 @@ it and a gate step fails when they are out of date.
 
 - `GET /api/stream` is the one SSE stream. It sends a full snapshot on connect,
   then changes, each tagged with a topic (`repos`, `services`, `deploys`,
-  `hosts`, `storage`). Only `repos`, `services`, `deploys` and `hosts` are sent so far.
+  `hosts`, `storage`, `traffic`).
   - **Snapshot.** `event: snapshot`, `id:` the last event id, and
     `data: {"items":[...]}`. A `snapshot` event replaces everything the client
     holds. It can also arrive in the middle of a stream, for a client that fell
@@ -262,8 +262,7 @@ it and a gate step fails when they are out of date.
     the keys that begin with `run/` are `deploys`; the key is
     `run/{service}/{env}`. For `cloudflare` (P4-02, P4-03), the key `r2` is
     `storage`, the key `zones` is `traffic`, and any other `cloudflare` key has
-    no topic. `web/src/lib/stream.ts` gains `traffic` in its topic list in
-    P4-04.
+    no topic. `web/src/lib/stream.ts` lists `traffic` among its topics (P4-04).
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -288,7 +287,9 @@ it and a gate step fails when they are out of date.
 - Read routes: `/api/repos`, `/api/services`, `/api/services/{name}`,
   `/api/deploys`, `/api/hosts`, `/api/audit` (P2-01: newest first, `limit` 1 to
   200 with a default of 50, `before` an id to page, `next_before` in the answer;
-  see "Audit" under Security). A read route changes nothing.
+  see "Audit" under Security), and two trend routes for the Storage and Traffic
+  screens (P4-04, **Proposed**): `/api/storage/trend` and `/api/traffic/trend`
+  (see "The screens (P4-04)"). A read route changes nothing.
 - Write routes (P2-01 on): each is declared with an action name where its route
   is built (`audit::Routes::write`), and each request on it gets one audit row,
   allowed or refused. Today they are the `/auth` ceremony routes, the two step-up
@@ -467,6 +468,8 @@ are at most 32 KiB):
 | `POST /auth/step-up/start` | `{}` or empty, with a session | `200`, the options of `login/start`; the challenge is bound to this session. `401` with no session. |
 | `POST /auth/step-up/finish` | as `login/finish`, with the same session | `200 {"ok": true}`, no `Set-Cookie`; sets `step_up_at_ms` on this session. `403` for any failure, `401` when the session is gone. |
 | `GET /api/audit` | `?limit=1..200` (default 50), `?before=<id>` | `200 {"items": [{id, at_ms, who, route, action, outcome, reason, status, summary}], "next_before": id or null}`, newest first. `before` is 1 to 19 digits; anything else, an unknown or repeated key, or a `limit` outside 1 to 200 is an empty `400`. |
+| `GET /api/storage/trend` | none: any query string, an empty one included, is an empty `400` | `200 {"days":30,"hours":48,"truncated":bool,"buckets":[{"bucket","day":[P],"hour":[P]}]}`, P being `{start_ms, hours, bytes (or null), objects (or null), operations_total, download_bytes, upload_bytes}`, points ascending by `start_ms`. At most 30 day rows (the clock's UTC day and the 29 before) and 48 hour rows for each bucket, at most 64 buckets (the first by name; `truncated` is true when more existed), and a hard `LIMIT` of 20,000 rows read. Not audited. `503` with fixed text when the database fails. **Proposed**. |
+| `GET /api/traffic/trend` | as above | `200 {"days":30,"hours":48,"zones":[{"zone","day":[Q],"hour":[Q]}]}`, Q being `{start_ms, hours, requests, bytes, "1xx", "2xx", "3xx", "4xx", "5xx", "other"}`, ascending. The same windows, and only the zones in `[cloudflare].zones` (at most 10); an empty list without `[cloudflare]`. Not audited. **Proposed**. |
 | `GET /api/session` | none | `200 {"signed_in": true}`; `401` when there is no valid session. The UI calls it after a stream error, because `EventSource` cannot see the status. |
 | `POST /api/deploys` | `{service, env, version, request_id, break_glass_reason?}`, at most 4 KiB, unknown fields refused | `202 {request_id, service, env, version, run_id, run_url}`; every other answer is in "Dispatch and follow (P2-03)". |
 | `POST /api/sign-out` | `{}` | `200`, deletes this session, clears the cookie. |
@@ -515,7 +518,16 @@ would deploy, and the reason in fixed text when it is off (see "The deploy
 button (P2-04)"). The Audit screen reads `GET /api/audit` over HTTP when it
 opens and on Refresh (it is not on the stream), lists the rows newest first with
 "Load older" for the next page, shows an `unfinished` row as a warning, and
-shows sign-in on a `401`.
+shows sign-in on a `401`. The Storage and Traffic screens (P4-04) show the
+`cloudflare` snapshots from the stream and read their trend from the two trend
+routes when they open and again when the snapshot's hour changes. A bucket with
+no size shows "no size yet", never 0, unless an earlier hour or day had one, and
+then it shows "(last known <UTC date and hour>)". A stale snapshot adds
+"(stale)" to the hour's caption, in the warning tone. A zone shows as the first
+8 characters of its id and an ellipsis, with the whole id in its `title`. The
+trend lines are small SVGs drawn by hand with attributes and classes only: the
+page's Content-Security-Policy refuses inline styles, so there is no `style`
+attribute and no `style:` directive.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed when a finish handler reads it, whether the
@@ -1406,3 +1418,24 @@ the count back. Every call sends at most one request and never retries. HTTP
 503 is `Unavailable` and starts no pause. All arithmetic saturates, the count
 of refusals stops at 8, and a pause never ends later than its own length after
 the clock's current reading.
+
+**The screens (P4-04).** The Storage and Traffic screens take the newest hour
+from the `cloudflare`/`r2` and `cloudflare`/`zones` snapshots, and the trends
+from `GET /api/storage/trend` and `GET /api/traffic/trend` (**Proposed**: the
+paths, the window of 30 day rows and 48 hour rows, the 64-bucket cap and the
+20,000-row limit). A trend is not in the snapshot bodies because a body that
+changed every hour and held 30 days of rows would be sent again, whole, to every
+stream on every change, and would fill the replay buffer. The routes sit under
+the session guard, change nothing, are not audited, take no query parameter, use
+fixed SQL text with bound parameters, and log fixed text only (no zone id, no
+account id, no bucket name). The window is measured from the hub's clock, not
+from the newest row. The collector reads one to two hours behind, so an hour line
+usually has about 46 points, and before the first full day of data a day line is
+short. The current UTC day is partial: the traffic day line of requests (a flow)
+leaves out a newest day of fewer than 24 hours, and the storage size line (a
+level, the largest value of the day) keeps it. A bucket that is in the trend but
+not in the snapshot is quiet this hour: its operations and egress show a dash.
+The hub holds zone ids only, so a zone shows by the start of its id; names would
+need a config label or a Cloudflare zones call with Zone:Read, left for a later
+task. Where the screen reads the storage answer's `truncated`, it shows "Showing
+the first 64 buckets."

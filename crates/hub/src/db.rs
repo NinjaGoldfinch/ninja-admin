@@ -97,6 +97,27 @@ pub const MIGRATIONS: &[&str] = &[
      CHECK (grain = 'day' OR hours = 1), \
      PRIMARY KEY (provider, bucket, grain, start_ms)) STRICT; \
      CREATE INDEX storage_rollups_age ON storage_rollups (grain, start_ms);",
+    // Traffic rollups (P4-03). One row for each zone and each UTC hour, and one
+    // for each zone and UTC day made from its hours. The status columns count
+    // requests by the class of the status the edge returned; `status_other`
+    // holds any status outside 100 to 599. Times are milliseconds.
+    "CREATE TABLE traffic_rollups (zone TEXT NOT NULL CHECK (length(zone) = 32 AND zone NOT GLOB '*[^0-9a-f]*'), \
+     grain TEXT NOT NULL CHECK (grain IN ('hour','day')), \
+     start_ms INTEGER NOT NULL CHECK (start_ms >= 0), \
+     end_ms INTEGER NOT NULL CHECK (end_ms > start_ms), \
+     hours INTEGER NOT NULL CHECK (hours BETWEEN 1 AND 24), \
+     requests INTEGER NOT NULL CHECK (requests >= 0), \
+     bytes INTEGER NOT NULL CHECK (bytes >= 0), \
+     status_1xx INTEGER NOT NULL CHECK (status_1xx >= 0), \
+     status_2xx INTEGER NOT NULL CHECK (status_2xx >= 0), \
+     status_3xx INTEGER NOT NULL CHECK (status_3xx >= 0), \
+     status_4xx INTEGER NOT NULL CHECK (status_4xx >= 0), \
+     status_5xx INTEGER NOT NULL CHECK (status_5xx >= 0), \
+     status_other INTEGER NOT NULL CHECK (status_other >= 0), \
+     updated_at_ms INTEGER NOT NULL, \
+     CHECK (grain = 'day' OR hours = 1), \
+     PRIMARY KEY (zone, grain, start_ms)) STRICT; \
+     CREATE INDEX traffic_rollups_age ON traffic_rollups (grain, start_ms);",
 ];
 
 /// One row of the `snapshots` table.

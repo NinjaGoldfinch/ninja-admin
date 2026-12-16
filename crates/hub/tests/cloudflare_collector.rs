@@ -1211,3 +1211,26 @@ fn the_intervals_default_to_the_proposed_five_minutes() {
     );
     assert_eq!(INTERVAL, Intervals::default().pass);
 }
+
+#[test]
+fn a_snapshot_that_cannot_be_stored_records_the_failure() {
+    let g = begin();
+    let fake = Fake::good();
+    let (mut c, db) = collector("cfc_put_fail", &fake);
+    rusqlite::Connection::open(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("cfc_put_fail")
+            .join("hub.sqlite3"),
+    )
+    .unwrap()
+    .execute_batch(
+        "CREATE TRIGGER no_body BEFORE INSERT ON snapshots WHEN NEW.body IS NOT NULL \
+         BEGIN SELECT RAISE(ABORT, 'no'); END;",
+    )
+    .unwrap();
+    run(c.pass(NOW));
+    let snap = snapshot(&db);
+    assert_eq!(snap.body, None);
+    assert!(snap.error.unwrap().contains("cannot store the snapshot"));
+    assert!(g.log().contains("cannot store the Cloudflare snapshot"));
+}

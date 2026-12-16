@@ -150,8 +150,27 @@ The snapshot `cloudflare`/`r2` holds the newest whole hour that was read:
 `{"provider":"r2","start_ms","end_ms","buckets":[{"bucket","bytes","objects",
 "operations","operations_total","download_bytes","upload_bytes"}]}`, buckets
 sorted by name, `bytes` and `objects` null when not known. It holds no time from
-the hub's clock, so it changes only when the data does. No other table is
-proposed.
+the hub's clock, so it changes only when the data does.
+
+Migration 8 (P4-03) adds `traffic_rollups`, the stored form of a zone's
+`TrafficRecord`. One row for each zone (32 lower-case hex characters), grain
+(`hour` or `day`) and start (the key), with `start_ms` and `end_ms`, `hours`
+(1 for an hour row, the count for a day row), `requests`, `bytes`, the requests
+by the class of the HTTP status the edge returned (`status_1xx` to
+`status_5xx`, and `status_other`) and `updated_at_ms`. Times are milliseconds
+and days are UTC days. A status from 100 to 599 counts by hundreds; any other
+(0, below 100, 600 and over) counts as `other`. A day row's columns are sums of
+its hour rows, saturating; a value above SQLite's integer range is stored as its
+largest. One write is one transaction: the hour's rows of the zones in the
+answer are replaced (a zone that was asked but is not in the answer gets no row
+for that hour, and is not stored as zeros), that UTC day's rows are made again
+from the day's hour rows, the marker `cloudflare.zones.next_hour_ms` in `meta`
+moves (it is independent of the R2 marker), and rows past their keep time are
+deleted. **Proposed**, not agreed: hour rows are kept 14 days and day rows 400
+days, as for storage. The snapshot `cloudflare`/`zones` holds the newest whole
+hour that was read: `{"start_ms","end_ms","zones":[{"zone","requests","bytes",
+"statuses":{"1xx","2xx","3xx","4xx","5xx","other"}}]}`, zones sorted by id, and
+holds no time from the hub's clock. No other table is proposed.
 
 ## What the hub never holds
 
@@ -191,6 +210,13 @@ proposed.
   hub holds no R2 or S3 key (D7), and the one query names no object dimension.
   The account id is not a secret but is used in one place, the request's
   `accountTag` variable, and is in no log line, error, row or snapshot.
+- A zone id in a log line, an error, `--check` output, `meta` or a `Debug`
+  output (P4-03). A zone id is not a secret either, but it is the key of
+  `traffic_rollups` and is in the `zones` snapshot body, because a row and a
+  screen must be told apart by zone, so zone ids do reach the database and the
+  UI. Beyond those two, and the request's `zoneTags` variable, they go nowhere:
+  `Debug` of the config prints `<set>` for each, and `--check` prints only the
+  count.
 
 ## Collection intervals
 
@@ -200,7 +226,7 @@ proposed.
 | GitHub runs in progress | 5 seconds while a run the panel started is live. **Proposed**, not agreed. The P2-03 follower uses 5 seconds. |
 | GitHub releases, deployments, statuses, pull requests | 60 seconds, agreed by the owner on 2026-12-14. The `history/` rows (P2-04) are read in the same sweep and add no interval. At start, each older entry read costs one status call and, when it has a job, one job call: at most 28 for each environment (14 entries, two calls each), once. Later, an entry whose status is `inactive`, `failure` or `error` with a finished job is settled and costs nothing; each older entry that never settles costs one conditional status call a sweep, and a 304 does not count against GitHub's limit. |
 | `ninja-ingest` | 30 seconds, and stale after 90 seconds (three intervals, the stream's rule): agreed by the owner on 2026-12-14. The hosts collector uses it, one pass after the last ended. The limit of 20 seconds for each host's calls (`HOST_DEADLINE` in `collectors/hosts.rs`) is the hub's current value and is still **proposed**, not agreed. |
-| Cloudflare analytics | 5 minutes (P4-02), one GraphQL request of cost 3 for the three R2 datasets in each pass, stale after 15 minutes (three intervals). **Proposed**, not agreed: ARCHITECTURE's earlier "1 to 5 minutes" stays proposed until the owner agrees. A read is of the newest whole UTC hour, so a value is one to two hours old, and data that Cloudflare adds more than about 55 minutes after an hour ends is missed (the hour is read again each pass until it turns). At 5 minutes the hub spends 6 of the client's 100 queries in a window of 300 seconds. |
+| Cloudflare analytics | 5 minutes (P4-02, P4-03), two GraphQL requests in each pass: one of cost 3 for the three R2 datasets and, when zones are set, one of cost 2 for each zone (the hub counts the selected `zoneTag` as a node, so 2 for one zone and 20 for ten), stale after 15 minutes (three intervals) for both. **Proposed**, not agreed: ARCHITECTURE's earlier "1 to 5 minutes" stays proposed until the owner agrees. A read is of the newest whole UTC hour, so a value is one to two hours old, and data that Cloudflare adds more than about 55 minutes after an hour ends is missed (the hour is read again each pass until it turns). Zone values are one to two hours old like R2's. At 5 minutes the hub spends 6 of the client's 100 queries in a window of 300 seconds with no zones, and with zones at most 2 passes of 3 + 2N in a window, so at most 6 + 4N: 46 for 10 zones. |
 
 ## The hub's API for the UI
 
@@ -234,8 +260,10 @@ it and a gate step fails when they are out of date.
     `ingest` key has no topic. For `board`, the keys that begin with `deploys/`
     are `deploys`, and any other `board` key has no topic. For `runs` (P2-03),
     the keys that begin with `run/` are `deploys`; the key is
-    `run/{service}/{env}`. For `cloudflare` (P4-02), the key `r2` is `storage`
-    and any other `cloudflare` key has no topic.
+    `run/{service}/{env}`. For `cloudflare` (P4-02, P4-03), the key `r2` is
+    `storage`, the key `zones` is `traffic`, and any other `cloudflare` key has
+    no topic. `web/src/lib/stream.ts` gains `traffic` in its topic list in
+    P4-04.
   - **Ids.** They come from the counter `stream.last_event_id` in `meta`, are
     stored before they are sent, and every start of the hub takes a new one, so
     an id is never used twice and always grows.
@@ -1038,6 +1066,8 @@ asked for first.
 - For the hub, P4-02 adds no crate and changes no feature. The Cloudflare client
   and the collector use what P4-01 used. The token reaches only the
   `Authorization` header.
+- For the hub, P4-03 adds no crate and changes no feature. The request
+  collector uses the same client, token and budget.
 - For `web/`, agreed by the owner for P0-06, at exact versions: `svelte` 5.60.2,
   `@sveltejs/vite-plugin-svelte` 7.3.3, `vite` 8.4.2, `tailwindcss` 4.3.5,
   `@tailwindcss/vite` 4.3.5, `svelte-check` 4.7.9, `@vitest/browser-playwright`
@@ -1059,9 +1089,14 @@ still compiles. The OpenAPI crate is not chosen.
 - **Config file.** `--config <path>`, default `/etc/ninja-admin/hub.toml`.
   Keys: `server.listen`, `server.admin_listen` and `storage.database`, and the
   `[[service]]` tables of the registry (see below), which live in this file.
-  The optional `[cloudflare]` table (P4-02) has one key, `account_id` (**Proposed**
+  The optional `[cloudflare]` table (P4-02) has the key `account_id` (**Proposed**
   name): exactly 32 lower-case hex characters, with a fixed error that never
-  holds the value. The Cloudflare collector starts only when the table and the
+  holds the value. P4-03 adds the optional `zones` (**Proposed** name): a list
+  of 0 to 10 zone ids, each exactly 32 lower-case hex characters, with no
+  repeats, with fixed errors that never hold a value. With none, the request
+  collector does not run and a leftover `cloudflare`/`zones` snapshot is
+  removed (`r2` stays). `Debug` of the config prints `<set>` for the account id
+  and each zone id, and `--check` adds `Cloudflare zones N`, the count. The Cloudflare collector starts only when the table and the
   variable `NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN` are both set; with one of them the
   hub logs one warning that names what is missing, and with neither it logs one
   info line, and the hub runs as before. When the collector does not run, the
@@ -1291,6 +1326,27 @@ one `_` and then such a name (`eu_my-bucket`, from Cloudflare's metrics page);
 the prefix stays in the name. Requests are summed over every `actionStatus`. An
 error text names the dataset and the field and never holds a value from the
 answer.
+
+**The zone dataset (P4-03).** One more request in each pass, written in the
+form `query_cost` accepts: `zones(filter: {zoneTag_in: $zoneTags})` over the
+configured zones (1 to 10), with `zoneTag` selected so that each answer entry
+can be matched to its zone, and `httpRequests1hGroups(limit: 100, filter:
+{datetime_geq: $from, datetime_lt: $to}) { sum { requests bytes
+responseStatusMap { edgeResponseStatus requests } } }` over one whole UTC hour.
+`requests` is every request the edge answered for the zone in the hour, cached
+or not; `bytes` is the bytes the edge sent to clients; `responseStatusMap`
+splits the requests by the HTTP status the edge returned. The collector sums a
+zone's rows, and each status goes to its class (100 to 599 by hundreds, the
+rest `other`). A zone in the answer with no row is zeros (no traffic); a zone
+asked for but not in the answer gets no record. The query is one constant equal
+to `fixtures/cloudflare/zones_request.json`; it selects no client address, path,
+country or other dimension. `query_cost` counts `zoneTag` as a node, so the
+hub's cost is 2 for each zone, above Cloudflare's likely N: the safe side.
+Guesses still open, from no real answer: that the hourly dataset is on the
+owner's plan (the fallback is `httpRequestsAdaptiveGroups`, a later task), that
+`zoneTag` can be selected inside `zones`, that the variable type is `[string!]`,
+and what Cloudflare does with a zone the token cannot read. The token needs
+Zone, Analytics, Read as well.
 
 **The wire.** One `POST` to `https://api.cloudflare.com/client/v4/graphql`,
 fixed in code (no config key, no override). `CloudflareWire` in `https.rs` is

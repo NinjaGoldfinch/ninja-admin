@@ -42,3 +42,6 @@ database = "/var/lib/ninja-admin/hub.sqlite3"
 # does not run. The key name is proposed, not agreed.
 # [cloudflare]
 # account_id = "<ACCOUNT_ID>"
+# Request summaries (P4-03): up to 10 zone ids, each the "Zone ID" on the zone's
+# Overview page (32 lower-case hex). The token needs Zone > Analytics > Read.
+# zones = ["<ZONE_ID>"]

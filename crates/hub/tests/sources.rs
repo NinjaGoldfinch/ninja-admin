@@ -806,6 +806,8 @@ const FIXTURES_READ: &[&str] = &[
     "cloudflare/r2_answer.json",
     "cloudflare/r2_request.json",
     "cloudflare/rate_limited.json",
+    "cloudflare/zones_answer.json",
+    "cloudflare/zones_request.json",
     "github/app/installations/dispatch-token.json",
     "github/installation/repositories.json",
     "github/repos/NinjaGoldfinch/example-archived/commits/main/check-runs.json",

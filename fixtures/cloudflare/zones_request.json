@@ -1,0 +1,12 @@
+{
+  "query": "query Zones($zoneTags: [string!], $from: Time!, $to: Time!) { viewer { zones(filter: {zoneTag_in: $zoneTags}) { zoneTag httpRequests1hGroups(limit: 100, filter: {datetime_geq: $from, datetime_lt: $to}) { sum { requests bytes responseStatusMap { edgeResponseStatus requests } } } } } }",
+  "variables": {
+    "zoneTags": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "cccccccccccccccccccccccccccccccc"
+    ],
+    "from": "2026-12-13T00:00:00Z",
+    "to": "2026-12-13T01:00:00Z"
+  }
+}

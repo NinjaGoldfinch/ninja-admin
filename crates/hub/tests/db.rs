@@ -372,8 +372,8 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_six_are_unchanged_and_migration_seven_is_the_storage_rollups() {
-    // The digests of entries 1 to 6 as they shipped (entry 4 in v0.3.0).
+fn entries_one_to_seven_are_unchanged_and_migration_eight_is_the_traffic_rollups() {
+    // The digests of entries 1 to 7 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
         "02447895c85970b121c59536bac9c920ee8c6b944cf97a8e723dc17877b717bf",
@@ -381,14 +381,82 @@ fn entries_one_to_six_are_unchanged_and_migration_seven_is_the_storage_rollups()
         "fad44c13c83a496061eeb761cfc8601056064b8a9474572c96325befa7cb54f4",
         "5b78bf09a317ee4ef0e09918d6ced7ddebc28fb0eb3cef2f314fa7ee6edae172",
         "d530efeaef9a74f628300239d3accc8ceea5a4ad995c6198952eccfa97ab7dd7",
+        "fc9573d0934c06b9b3649bd97fa1687f573fe062a9e66ec6949b7db027cfd350",
     ];
-    assert_eq!(MIGRATIONS.len(), 7);
-    let have: Vec<String> = MIGRATIONS[..6].iter().map(|m| sha256_hex_of(m)).collect();
+    assert_eq!(MIGRATIONS.len(), 8);
+    let have: Vec<String> = MIGRATIONS[..7].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
     assert!(MIGRATIONS[4].starts_with("CREATE TABLE dispatches "));
     assert!(MIGRATIONS[5].starts_with("CREATE TABLE discord_outbox "));
     assert!(MIGRATIONS[6].starts_with("CREATE TABLE storage_rollups "));
+    assert!(MIGRATIONS[7].starts_with("CREATE TABLE traffic_rollups "));
+}
+
+#[test]
+fn migration_eight_applies_on_a_version_seven_file_and_keeps_the_storage_rollups() {
+    let dir = common::test_dir("db_traffic_migrate");
+    let path = dir.join("hub.sqlite3");
+    {
+        let mut c = Connection::open(&path).unwrap();
+        migrate_with(&mut c, &MIGRATIONS[..7]).unwrap();
+        assert_eq!(version(&c), 7);
+        c.execute(
+            "INSERT INTO storage_rollups (provider, bucket, grain, start_ms, end_ms, hours, \
+             bytes, objects, download_bytes, upload_bytes, operations, updated_at_ms) \
+             VALUES ('r2', 'abc', 'hour', 0, 1000, 1, 1, 1, 0, 0, '{}', 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 8);
+    let c = Connection::open(&path).unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM storage_rollups"), 1);
+    assert_eq!(n("SELECT count(*) FROM traffic_rollups"), 0);
+}
+
+#[test]
+fn the_traffic_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_traffic_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    // zone, grain, start, end, hours, requests, bytes, 1xx, 2xx, 3xx, 4xx, 5xx, other
+    let insert =
+        |z: &str, g: &str, s: i64, e: i64, h: i64, v: [i64; 8]| {
+            c.execute(
+            "INSERT INTO traffic_rollups (zone, grain, start_ms, end_ms, hours, requests, bytes, \
+             status_1xx, status_2xx, status_3xx, status_4xx, status_5xx, status_other, \
+             updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1)",
+            rusqlite::params![z, g, s, e, h, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]],
+        )
+        };
+    let zone = "ab12".repeat(8);
+    let zeros = [0i64; 8];
+    assert!(insert(&zone, "hour", 0, 1000, 1, zeros).is_ok());
+    // The key is (zone, grain, start).
+    assert!(insert(&zone, "hour", 0, 1000, 1, zeros).is_err());
+    assert!(insert(&zone, "day", 0, 1000, 24, zeros).is_ok());
+    // A bad zone: short, long, upper-case, not hex.
+    assert!(insert(&"ab12".repeat(7), "hour", 5, 6, 1, zeros).is_err());
+    assert!(insert(&"ab12".repeat(9), "hour", 5, 6, 1, zeros).is_err());
+    assert!(insert(&"AB12".repeat(8), "hour", 5, 6, 1, zeros).is_err());
+    assert!(insert(&"zz12".repeat(8), "hour", 5, 6, 1, zeros).is_err());
+    assert!(insert(&zone, "week", 5, 6, 1, zeros).is_err());
+    assert!(insert(&zone, "hour", -1, 6, 1, zeros).is_err());
+    assert!(insert(&zone, "hour", 5, 5, 1, zeros).is_err());
+    assert!(insert(&zone, "day", 5, 6, 0, zeros).is_err());
+    assert!(insert(&zone, "day", 5, 6, 25, zeros).is_err());
+    // An hour row is one hour.
+    assert!(insert(&zone, "hour", 7, 8, 2, zeros).is_err());
+    // No negative count, in any of the eight columns.
+    for i in 0..8 {
+        let mut v = zeros;
+        v[i] = -1;
+        assert!(insert(&zone, "hour", 9, 10, 1, v).is_err(), "column {i}");
+    }
 }
 
 #[test]
@@ -591,7 +659,7 @@ fn migration_seven_applies_on_a_version_six_file_and_keeps_what_it_holds() {
         .unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 7);
+    assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
     let c = Connection::open(&path).unwrap();
     let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(n("SELECT count(*) FROM dispatches"), 1);

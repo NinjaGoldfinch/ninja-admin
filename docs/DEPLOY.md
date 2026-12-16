@@ -292,60 +292,81 @@ in Discord and make a new one.
 ## Cloudflare summaries
 
 The hub can read the size, the requests and the egress of your R2 buckets from
-Cloudflare's analytics, once every 5 minutes, and keep hourly and daily
-summaries. It is optional: without the token and the account id the hub runs
-as before. Nothing shows on a screen until the Storage screen (P4-04); until
-then you can only see it in the journal. The names and the interval here are
-proposed, not agreed.
+Cloudflare's analytics, and the requests, bytes and status classes of the zones
+you choose, once every 5 minutes, and keep hourly and daily summaries. It is
+optional: without the token and the account id the hub runs as before, and
+without a `zones` list it does not read zones. Nothing shows on a screen until
+the Storage and Traffic screens (P4-04); until then you can only see it in the
+journal. The names and the interval here are proposed, not agreed.
+
+**The order matters.** The env line can go in at any time. The `[cloudflare]`
+table, and now its `zones` list, go into `/etc/ninja-admin/hub.toml` only after
+the release that knows them is live: an older hub refuses an unknown table or
+key and would not restart. Then run `--check` against the new binary, and then
+restart.
 
 1. Make the token. In Cloudflare open My Profile > API Tokens (or, for an
    account token, Manage Account > Account API tokens), choose Create Token,
-   then Custom token. Give it one permission: Account, Account Analytics, Read.
-   Limit it to your one account, and add no other permission (Zone Analytics
-   read comes with P4-03). A token with an end date stops the collector on that
-   date. Leave the client address filter empty unless the hub's outgoing
-   address is fixed. Copy the token once, when it is shown.
+   then Custom token. Give it the permission Account, Account Analytics, Read.
+   For zone summaries add Zone, Analytics, Read, for the zones you want or for
+   all zones of the account. If you made the token earlier, edit it: its value
+   does not change. Limit it to your one account and add no other permission. A
+   token with an end date stops the collector on that date. Leave the client
+   address filter empty unless the hub's outgoing address is fixed. Copy the
+   token once, when it is shown.
 2. Add one line to `/etc/ninja-admin/env` with an editor, as root, so that the
-   token stays out of the shell history (do not use `echo`):
+   token stays out of the shell history (do not use `echo`). This can be done
+   before the release is live:
 
    ```text
    NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN=<the token>
    ```
 
-3. Add the account id to `/etc/ninja-admin/hub.toml`. It is 32 lower-case hex
-   characters, shown in the Cloudflare dashboard. It is not a secret, and the
-   token never goes in this file:
+3. Copy `/var/lib/ninja-admin/hub.sqlite3*` before you deploy the release that
+   adds the zone summaries: it adds database migration 8, which only goes
+   forward. Deploy it, and wait until it is live.
+4. Only now add the account id to `/etc/ninja-admin/hub.toml`, and for zone
+   summaries the zone ids. The account id is 32 lower-case hex characters,
+   shown in the Cloudflare dashboard. Each zone id is "Zone ID" in the right
+   column of the zone's Overview page, also 32 lower-case hex characters; list
+   up to 10, with no repeats. None is a secret, and the token never goes in this
+   file:
 
    ```toml
    [cloudflare]
    account_id = "<ACCOUNT_ID>"
+   zones = ["<ZONE_ID>", "<ZONE_ID>"]
    ```
 
-4. Check that the hub reads both. `--check` never prints the token or the id:
+5. Check that the new hub reads all of it. `--check` never prints the token or
+   an id:
 
    ```sh
    systemd-run --pipe --wait -p User=ninja-admin -p EnvironmentFile=/etc/ninja-admin/env \
      /srv/ninja-admin-hub/current/ninja-admin-hub --check --config /etc/ninja-admin/hub.toml
    ```
 
-   The line holds `Cloudflare token set; Cloudflare account set`. A token that
-   is not 1 to 4096 visible characters, or an id that is not 32 lower-case hex
-   characters, stops the hub at start and the error names the variable or key
-   only.
-5. Copy `/var/lib/ninja-admin/hub.sqlite3*` before the first deploy of this
-   release: it adds database migration 7, which only goes forward. Then restart
-   the hub: `systemctl restart ninja-admin-hub`.
-6. Check the journal: `journalctl -u ninja-admin-hub -n 50`. You should see
-   "the Cloudflare collector runs", a line about catching up on the last 24
+   The line holds `Cloudflare token set; Cloudflare account set; Cloudflare
+   zones 2` (the number of zones in the list, 0 when there is none). A token
+   that is not 1 to 4096 visible characters, an id that is not 32 lower-case hex
+   characters, more than 10 zones or a repeated zone stops the hub at start and
+   the error names the variable or key only.
+6. Restart the hub: `systemctl restart ninja-admin-hub`.
+7. Check the journal: `journalctl -u ninja-admin-hub -n 80 --no-pager`. You
+   should see "the Cloudflare collector runs", "the Cloudflare request collector
+   reads zones" with the number of zones, lines about catching up on the last 24
    hours (the first start reads one hour at a time, every 5 minutes), and, after
-   the first good read, "read Cloudflare's R2 analytics" with the number of
-   buckets. A line "cannot read Cloudflare's R2 analytics; keeping the last
-   values" with the kind `refused` usually means the token is wrong, has the
-   wrong permission or has ended. The journal never holds the token or the id.
+   the first good reads, "read Cloudflare's R2 analytics" with the number of
+   buckets and "read Cloudflare's zone analytics" with the number of zones. A
+   line "cannot read Cloudflare's zone analytics; keeping the last values" with
+   the kind `refused` usually means the token lacks Zone, Analytics, Read for
+   that zone, or has ended; the R2 reads go on. The journal never holds the
+   token or an id.
 
 The values are one to two hours old: the hub reads the newest whole UTC hour.
-Cloudflare leaves out transfers under 100 KiB from the egress, so egress is a
-lower bound.
+Cloudflare leaves out transfers under 100 KiB from the R2 egress, so egress is a
+lower bound. A zone you add later is read from the hour the hub is at; the hours
+before are not filled in.
 
 ## Your own domain
 

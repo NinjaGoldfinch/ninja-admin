@@ -146,8 +146,9 @@ fn main() -> ExitCode {
         } else {
             "unset"
         };
+        let cloudflare_zones = config.cloudflare.as_ref().map_or(0, |c| c.zones.len());
         println!(
-            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}; Cloudflare token {cloudflare_token}; Cloudflare account {cloudflare_account}",
+            "config ok; admin read token {token}; GitHub App {app}; sign-in {sign_in}; setup code {setup}; {} services, {with_contract} with a contract; Discord webhook {discord}; Cloudflare token {cloudflare_token}; Cloudflare account {cloudflare_account}; Cloudflare zones {cloudflare_zones}",
             config.services.len()
         );
         return ExitCode::SUCCESS;

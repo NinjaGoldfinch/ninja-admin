@@ -18,6 +18,7 @@ pub mod secrets;
 pub mod sources;
 pub mod storage;
 pub mod stream;
+pub mod traffic;
 pub mod web;
 
 use std::sync::Arc;
@@ -95,6 +96,14 @@ impl Hub {
     /// config has `[cloudflare]` and the token variable is set.
     pub fn runs_cloudflare(&self) -> bool {
         self.cloudflare.is_some()
+    }
+
+    /// How many zones the Cloudflare request collector reads: 0 when it does
+    /// not run.
+    pub fn cloudflare_zones(&self) -> usize {
+        self.cloudflare
+            .as_ref()
+            .map_or(0, CloudflareCollector::zone_count)
     }
 
     /// Whether `startup` built the Discord sender, that is, whether the
@@ -271,11 +280,26 @@ pub fn startup_with_backend(
     let cloudflare = match (&config.cloudflare, secrets.cloudflare_token()) {
         (Some(cfg), Some(token)) => {
             tracing::info!("the Cloudflare collector runs");
-            Some(CloudflareCollector::new(
+            let collector = CloudflareCollector::new(
                 HttpCloudflare::new(token.clone()),
                 db.clone(),
                 cfg.account_id.clone(),
-            ))
+            )
+            .with_zones(cfg.zones.clone());
+            if cfg.zones.is_empty() {
+                tracing::info!("no zones are set: the Cloudflare request collector does not run");
+                // The R2 snapshot stays; a leftover zone snapshot goes.
+                let keep = [cloudflare_collector::KEY.to_string()];
+                if let Err(e) = db.prune_snapshots(cloudflare_collector::SOURCE, &keep) {
+                    tracing::error!(error = %e, "cannot prune old Cloudflare snapshots");
+                }
+            } else {
+                tracing::info!(
+                    zones = cfg.zones.len(),
+                    "the Cloudflare request collector reads zones"
+                );
+            }
+            Some(collector)
         }
         (table, token) => {
             match (table.is_some(), token.is_some()) {

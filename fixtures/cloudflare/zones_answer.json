@@ -1,0 +1,50 @@
+{
+  "data": {
+    "viewer": {
+      "zones": [
+        {
+          "zoneTag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "httpRequests1hGroups": [
+            {
+              "sum": {
+                "requests": 1000,
+                "bytes": 5242880,
+                "responseStatusMap": [
+                  {
+                    "edgeResponseStatus": 200,
+                    "requests": 900
+                  },
+                  {
+                    "edgeResponseStatus": 301,
+                    "requests": 50
+                  },
+                  {
+                    "edgeResponseStatus": 404,
+                    "requests": 30
+                  },
+                  {
+                    "edgeResponseStatus": 499,
+                    "requests": 5
+                  },
+                  {
+                    "edgeResponseStatus": 503,
+                    "requests": 14
+                  },
+                  {
+                    "edgeResponseStatus": 0,
+                    "requests": 1
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "zoneTag": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "httpRequests1hGroups": []
+        }
+      ]
+    }
+  },
+  "errors": null
+}

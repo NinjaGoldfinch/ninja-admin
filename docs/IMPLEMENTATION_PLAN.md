@@ -483,8 +483,8 @@ After: P4-01. Checked by: the gate.
 
 After: P4-01. Checked by: the gate.
 
-- [ ] The collector reads requests, bytes and status classes per zone.
-- [ ] It writes hourly and daily rollups.
+- [x] The collector reads requests, bytes and status classes per zone.
+- [x] It writes hourly and daily rollups.
 
 ## P4-04 The storage and traffic screens
 
@@ -527,3 +527,4 @@ spelling. Add no AI attribution of any kind to a commit, pull request or
 document. If the plan is unclear or contradicts itself, list the points in
 your reply and do not guess.
 ```
+| Zone request analytics: `httpRequests1hGroups` with `sum { requests bytes responseStatusMap { edgeResponseStatus requests } }`, under `zones(filter: {zoneTag_in: ...})` (up to 10 zones), the zone filter taking a list. Not seen in a real answer. | https://developers.cloudflare.com/analytics/graphql-api/migration-guides/zone-analytics/ , https://developers.cloudflare.com/analytics/graphql-api/features/filtering/ and Cloudflare's GraphQL launch post | 2026-12-16 |

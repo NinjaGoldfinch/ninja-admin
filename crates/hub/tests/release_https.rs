@@ -165,6 +165,7 @@ fn the_allow_list_has_three_routes_for_the_one_repository() {
     let no = |m: Method, p: String| assert!(!contents_route_allowed(&m, &p, r), "{m} {p}");
     no(Method::GET, format!("/repos/{r}/git/tags"));
     no(Method::DELETE, format!("/repos/{r}/git/refs/tags/v1"));
+    no(Method::DELETE, format!("/repos/{r}/releases/555001"));
     no(Method::PUT, format!("/repos/{r}/contents/a.txt"));
     no(Method::PATCH, format!("/repos/{r}/git/refs/tags/v1"));
     no(Method::POST, format!("/repos/{r}/contents/a.txt"));
@@ -209,6 +210,12 @@ fn each_parser_refuses_the_others_permission() {
     assert!(parse_dispatch_token_answer(dispatch.as_bytes(), REPO).is_ok());
     assert!(parse_dispatch_token_answer(contents.as_bytes(), REPO).is_err());
     assert!(parse_contents_token_answer(dispatch.as_bytes(), REPO).is_err());
+    let mut v: Value = serde_json::from_str(&dispatch).unwrap();
+    assert_eq!(v["permissions"]["actions"], "write");
+    v["permissions"]["contents"] = json!("write");
+    let both = v.to_string();
+    assert!(parse_dispatch_token_answer(both.as_bytes(), REPO).is_err());
+    assert!(parse_contents_token_answer(both.as_bytes(), REPO).is_err());
 }
 
 #[test]

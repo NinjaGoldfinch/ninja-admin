@@ -273,6 +273,8 @@ fn tagger_names() {
         "a\"b",
         "a\nb",
         "é",
+        "a.",
+        "a_",
         &"a".repeat(101),
     ] {
         assert!(!valid_tagger_name(bad), "{bad:?}");
@@ -300,5 +302,49 @@ fn tagger_emails() {
         &format!("{}@b", "a".repeat(253)),
     ] {
         assert!(!valid_tagger_email(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn trailing_bytes_in_the_public_blob_are_refused() {
+    let mut b = body();
+    assert_eq!(b[39..43], 51u32.to_be_bytes());
+    b.insert(94, 0);
+    b[39..43].copy_from_slice(&52u32.to_be_bytes());
+    assert_eq!(err(parse_body(&b)), KeyError::Trailing);
+}
+
+#[test]
+fn the_private_sections_public_key_must_match_the_outer_one() {
+    let mut b = body();
+    let at = private_at(&b);
+    assert_eq!(b[at + 27..at + 59], b[62..94]);
+    assert_eq!(b[at + 95..at + 127], b[62..94]);
+    b[at + 27] ^= 1;
+    assert_eq!(err(parse_body(&b)), KeyError::PublicMismatch);
+}
+
+#[test]
+fn a_signed_tags_debug_shows_lengths_only() {
+    let s = sign_tag(&matched(SHA1_COMMIT, "v1.2.3"), &key(), &tagger(), SECS);
+    let want = format!(
+        "SignedTag {{ tag_len: {}, commit_len: {}, message_len: {}, payload_len: {}, .. }}",
+        s.tag().len(),
+        s.commit().len(),
+        s.message().len(),
+        s.payload().len()
+    );
+    assert_eq!(format!("{s:?}"), want);
+    for text in [format!("{s:?}"), format!("{s:#?}")] {
+        for secret in [
+            "ninja-admin-hub",
+            "tagger@example.com",
+            SHA1_COMMIT,
+            "v1.2.3",
+            "SSH SIGNATURE",
+            s.payload(),
+        ] {
+            assert!(!text.contains(secret), "{secret}");
+        }
     }
 }

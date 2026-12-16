@@ -260,7 +260,8 @@ pub fn payload(commit: &str, tag: &str, tagger: &Tagger, secs: u64) -> String {
 }
 
 /// A tag object with its signature. Only [`sign_tag`] makes one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SignedTag {
     tag: String,
     commit: String,
@@ -268,6 +269,17 @@ pub struct SignedTag {
     date: String,
     message: String,
     payload: String,
+}
+
+impl fmt::Debug for SignedTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedTag")
+            .field("tag_len", &self.tag.len())
+            .field("commit_len", &self.commit.len())
+            .field("message_len", &self.message.len())
+            .field("payload_len", &self.payload.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SignedTag {

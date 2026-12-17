@@ -920,6 +920,10 @@ pub struct GhRelease {
 pub const ASSETS_MAX: usize = 20;
 /// The most characters kept of one asset name.
 pub const ASSET_NAME_MAX: usize = 100;
+/// The most characters kept of one text field of a workflow run (the commit id
+/// and the branch name). A commit id of 64 characters and a usual branch name
+/// fit.
+pub const RUN_TEXT_MAX: usize = 100;
 
 /// One run of a workflow, as far as the release follower reads it. The link is
 /// made from the id, never taken from GitHub.
@@ -944,7 +948,7 @@ pub fn parse_workflow_runs(body: &[u8]) -> Result<Vec<WorkflowRun>, SourceError>
     let text = |r: &serde_json::Value, k: &str| {
         r.get(k)
             .and_then(serde_json::Value::as_str)
-            .map(|t| clean_text(t, ASSET_NAME_MAX).0)
+            .map(|t| clean_text(t, RUN_TEXT_MAX).0)
     };
     Ok(list
         .iter()

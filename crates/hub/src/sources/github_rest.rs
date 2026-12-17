@@ -892,7 +892,6 @@ pub fn ref_answer_matches(body: &[u8], tag: &str, tag_object: &str) -> bool {
         && text(v.get("object").and_then(|o| o.get("type"))) == Some("tag")
 }
 
-/// Whether a 422 answer to the ref request is the one for an existing ref.
 /// Whether a 4xx answer to a ref create is a rule violation: the JSON
 /// `message` starts with `Repository rule violations found`. The text is only
 /// compared, never kept.
@@ -907,6 +906,7 @@ pub fn ruleset_answer(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a 422 answer to the ref request is the one for an existing ref.
 pub fn ref_exists_answer(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -1077,7 +1077,7 @@ pub fn pull_body(
         "head": branch,
         "base": base,
         "body": format!(
-            "Opened from the Releases page of ninja-admin. It changes only the version: {}.",
+            "Opened from the Release and deploy page of ninja-admin. It changes only the version: {}.",
             paths.join(", ")
         ),
     })

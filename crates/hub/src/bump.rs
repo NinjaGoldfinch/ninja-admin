@@ -700,10 +700,11 @@ impl Release {
         let repo = service.repo.as_str();
         let (head, tags) = tokio::join!(
             timed(
+                "default_head",
                 "/repos/{owner}/{repo}/branches/{branch}",
                 backend.default_head(repo)
             ),
-            timed("/repos/{owner}/{repo}/tags", backend.tags(repo)),
+            timed("tags", "/repos/{owner}/{repo}/tags", backend.tags(repo)),
         );
         let BranchHead {
             branch,
@@ -711,15 +712,18 @@ impl Release {
         } = head?;
         let (file, bumps, tree, existing) = tokio::join!(
             timed(
+                "file_at",
                 "/repos/{owner}/{repo}/contents/{path}",
                 backend.file_at(repo, release.version_file.path.as_str(), &head)
             ),
             Self::read_bump_files(backend, repo, &release.bump_files, &head),
             timed(
+                "commit_tree",
                 "/repos/{owner}/{repo}/git/commits/{sha}",
                 backend.commit_tree(repo, &head)
             ),
             timed(
+                "branch_ref",
                 "/repos/{owner}/{repo}/git/ref/heads/{branch}",
                 backend.branch_ref(repo, branch_name)
             ),
@@ -745,6 +749,7 @@ impl Release {
         let one = |i: usize| async move {
             match files.get(i) {
                 Some(f) => timed(
+                    "bump_file_at",
                     "/repos/{owner}/{repo}/contents/{path}",
                     backend.bump_file_at(repo, f.path.as_str(), commit),
                 )

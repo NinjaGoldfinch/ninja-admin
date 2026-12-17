@@ -45,9 +45,18 @@ export type ReleaseAnswer =
 			reason?: string;
 			maybeCreated: boolean;
 	  }
+	| { kind: "limited" }
 	| { kind: "no_answer" };
 
 const ERROR_NAME = /^[a-z][a-z0-9_]{0,39}$/;
+
+// An answer with no error name that can be read. A bare 429 is the guard's (or
+// something in front of the hub): the request was most likely not served, but
+// it is not proved, so a POST keeps its request id.
+const unanswered = (
+	res: Response,
+): { kind: "limited" } | { kind: "no_answer" } =>
+	res.status === 429 ? { kind: "limited" } : { kind: "no_answer" };
 
 const rec = (v: unknown): Record<string, unknown> | null =>
 	typeof v === "object" && v !== null && !Array.isArray(v)
@@ -79,7 +88,7 @@ export async function postRelease(
 		// Any 201 is a tag, even with a body that cannot be read.
 		return res.status === 201
 			? { kind: "tagged", tag: null, commit: null }
-			: { kind: "no_answer" };
+			: unanswered(res);
 	}
 	const o = rec(parsed);
 	if (res.status === 201) {
@@ -93,7 +102,7 @@ export async function postRelease(
 	}
 	const error = o?.error;
 	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
-		return { kind: "no_answer" };
+		return unanswered(res);
 	}
 	if (res.status === 403 && error === "step_up_required") {
 		return { kind: "step_up" };
@@ -133,6 +142,7 @@ export type PrereleaseAnswer =
 	| { kind: "signed_out" }
 	// maybeStarted: the hub says a run may have started.
 	| { kind: "refused"; error: string; maybeStarted: boolean }
+	| { kind: "limited" }
 	| { kind: "no_answer" };
 
 // POST /api/releases/prerelease. The answer's `run_url` and `message` are never
@@ -161,7 +171,7 @@ export async function postPrerelease(
 	} catch {
 		return res.status === 202
 			? { kind: "started", runId: null }
-			: { kind: "no_answer" };
+			: unanswered(res);
 	}
 	const o = rec(parsed);
 	if (res.status === 202) {
@@ -176,7 +186,7 @@ export async function postPrerelease(
 	}
 	const error = o?.error;
 	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
-		return { kind: "no_answer" };
+		return unanswered(res);
 	}
 	if (res.status === 403 && error === "step_up_required") {
 		return { kind: "step_up" };
@@ -217,6 +227,7 @@ export type BumpAnswer =
 			// Only for bump_file, at most 200 characters.
 			path?: string;
 	  }
+	| { kind: "limited" }
 	| { kind: "no_answer" };
 
 const wholeNumber = (v: unknown): v is number =>
@@ -248,7 +259,7 @@ export async function postBump(
 	} catch {
 		return res.status === 201
 			? { kind: "opened", prNumber: null }
-			: { kind: "no_answer" };
+			: unanswered(res);
 	}
 	const o = rec(parsed);
 	if (res.status === 201) {
@@ -257,7 +268,7 @@ export async function postBump(
 	}
 	const error = o?.error;
 	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
-		return { kind: "no_answer" };
+		return unanswered(res);
 	}
 	if (res.status === 403 && error === "step_up_required") {
 		return { kind: "step_up" };
@@ -282,6 +293,7 @@ export type PreviewAnswer =
 	| { kind: "ok"; preview: Preview }
 	| { kind: "signed_out" }
 	| { kind: "refused"; error: string }
+	| { kind: "limited" }
 	| { kind: "no_answer" };
 
 export async function getPreview(
@@ -308,7 +320,7 @@ export async function getPreview(
 	try {
 		parsed = await res.json();
 	} catch {
-		return { kind: "no_answer" };
+		return unanswered(res);
 	}
 	if (res.status === 200) {
 		const preview = parsePreview(parsed);
@@ -316,7 +328,7 @@ export async function getPreview(
 	}
 	const error = rec(parsed)?.error;
 	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
-		return { kind: "no_answer" };
+		return unanswered(res);
 	}
 	return { kind: "refused", error };
 }

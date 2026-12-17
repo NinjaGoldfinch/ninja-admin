@@ -63,7 +63,7 @@ release = { tag_pattern = "v<semver>", version_file = { path = "Cargo.toml", kin
 # or `openapi` (any version file; the `info.version` of an OpenAPI document).
 # Absent: only the version file changes. An older hub refuses the key.
 # ninja-admin:
-# release = { bump_files = [{ path = "Cargo.lock", kind = "cargo-lock" }] }
+# release = { required_checks = ["check"], version_file = { path = "Cargo.toml", kind = "cargo" }, bump_files = [{ path = "Cargo.lock", kind = "cargo-lock" }] }
 # kage-api:
 # release = { version_file = { path = "pyproject.toml", kind = "pyproject" }, bump_files = [{ path = "uv.lock", kind = "uv-lock" }, { path = "openapi.json", kind = "openapi" }] }
 # kage-recorder: none (only package.json changes).

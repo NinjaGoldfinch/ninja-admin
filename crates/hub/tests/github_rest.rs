@@ -1037,3 +1037,23 @@ fn release_assets_are_names_only_cut_at_twenty() {
     let r = parse_gh_release(long.as_bytes()).unwrap();
     assert_eq!(r.assets[0].chars().count(), 100);
 }
+
+#[test]
+fn the_bump_pull_request_body_names_the_release_and_deploy_page() {
+    let version = hub::release_rules::Version {
+        major: 0,
+        minor: 4,
+        patch: 2,
+    };
+    let body = hub::sources::github_rest::pull_body(
+        &version,
+        "release-bump/v0.4.2",
+        "main",
+        &["Cargo.toml", "Cargo.lock"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["body"],
+        "Opened from the Release and deploy page of ninja-admin. It changes only the version: Cargo.toml, Cargo.lock."
+    );
+}

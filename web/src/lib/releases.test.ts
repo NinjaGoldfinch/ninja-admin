@@ -19,7 +19,11 @@ import {
 	bumpReasonText,
 	cleanNotes,
 	clockTime,
+	deployButtonId,
 	FOLLOWING,
+	type Follow,
+	followLive,
+	followText,
 	lastReadText,
 	NOTES_MAX,
 	notesStateText,
@@ -27,6 +31,7 @@ import {
 	PRERELEASE_REFUSAL_TEXT,
 	PRERELEASE_STATE_TEXT,
 	parseBump,
+	parseFollow,
 	parsePreview,
 	previewReasonText,
 	pullLink,
@@ -1048,17 +1053,11 @@ test("the confirm text and the branch-left text", () => {
 		"x release-bump/v1.2.3",
 		undefined,
 	]) {
-		expect(bumpBranchLeftText(b), String(b)).toContain("the bump branch");
+		const text = bumpBranchLeftText(b);
+		expect(text, String(b)).toMatch(/^The bump branch is left on GitHub\./);
+		expect(text, String(b)).not.toContain("The branch the");
 	}
 });
-
-import {
-	deployButtonId,
-	type Follow,
-	followLive,
-	followText,
-	parseFollow,
-} from "./releases";
 
 describe("following a release (P3-04)", () => {
 	const COMMIT = "a1".repeat(32);

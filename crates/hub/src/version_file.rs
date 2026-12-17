@@ -34,9 +34,10 @@
 //! The tag must be the pattern's prefix followed by the file's version, byte
 //! for byte, as the services' workflows compare (`v` and the version of
 //! `Cargo.toml`, or the tag after `refs/tags/v` against package.json's
-//! `version`, or the `[project]` `version` of `pyproject.toml`). [`check`] takes the [`Allowed`], whose tag is the prefix and
-//! `MAJOR.MINOR.PATCH` in plain decimal, so it compares the file's version with
-//! that text and needs no pattern. [`matches`] takes a pattern and a tag for a
+//! `version`, or the `[project]` `version` of `pyproject.toml`). [`check`] takes
+//! the [`Allowed`], whose tag is the prefix and `MAJOR.MINOR.PATCH` in plain
+//! decimal, so it compares the file's version with that text and needs no
+//! pattern. [`matches`] takes a pattern and a tag for a
 //! preview where there is no [`Allowed`] yet.
 //!
 //! # Refusals

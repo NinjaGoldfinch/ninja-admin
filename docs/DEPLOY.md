@@ -443,10 +443,15 @@ written. Only `kage-recorder` needs it, with `workflow = "ci.yml"`, because its
 tag build is in `ci.yml`. The same file may also be its alpha workflow. See
 "Following a release (P3-04)" in `docs/ARCHITECTURE.md`.
 
-Owner step for `kage-recorder`: on CT 106, in `/etc/ninja-admin/services.toml`,
+Owner step for `kage-recorder`: on CT 106, in `/etc/ninja-admin/hub.toml`,
 add `workflow = "ci.yml"` inside its existing `release = { ... }` table, run
-`ninja-admin-hub --check`, then restart the hub with
-`systemctl restart ninja-admin-hub`. Without it the page looks for
+the check:
+
+```bash
+(set -a; . /etc/ninja-admin/env; set +a; runuser -u ninja-admin -- /srv/ninja-admin-hub/current/ninja-admin-hub --check --config /etc/ninja-admin/hub.toml)
+```
+
+then restart the hub with `systemctl restart ninja-admin-hub`. Without it the page looks for
 `release.yml` in `kage-recorder` and shows the build as "not started yet".
 
 Alpha builds. A service opts in with `prerelease = { workflow = "ci.yml",
@@ -489,8 +494,9 @@ Version bump pull requests. The hub can open the pull request that bumps the
 version itself (`POST /api/releases/bump`, P3-05); merging stays yours, on
 GitHub. Never POST this route by hand: it opens a real pull request. It uses
 the GitHub App with a token made for that one job (one repository, Contents
-write and Pull requests write), which it drops at the end. The page for it is a
-later task, so nothing changes on the Release and deploy page yet.
+write and Pull requests write), which it drops at the end. The Prepare next
+version button for it is in the service's Release panel on the Release and
+deploy page.
 
 1. In the GitHub App's settings give **Pull requests: Read and write** (Sam set
    this on 2026-12-17). Accept a pending permission request on the installation
@@ -522,20 +528,20 @@ Things to know about bumps:
   in a SHA-256 repository. If it does not, the hub stops with
   `commit_not_verified` and makes no branch.
 
-Things to know. The panel makes stable versions, and (with the `prerelease` config key above, not the signing key) asks
-for alphas. `kage-recorder`'s stable
+Things to know. The panel makes stable versions, and (with the `prerelease`
+config key above, not the signing key) asks for alphas. `kage-recorder`'s stable
 release is the panel's signed tag: its CI publishes a release when a pushed
 `vX.Y.Z` tag equals the version in `package.json`. The panel ignores its alpha
-tags when it finds the latest stable.
-`kage-recorder` has a tag ruleset named `release tags` that lets only
-repository admins create a stable `v*` tag. Before its first release from the
-panel, add the hub's GitHub App to that ruleset's bypass list (repository
-Settings, Rules, Rulesets). Until then GitHub refuses the tag and no release is
-made; the panel says "GitHub refused the tag: a ruleset blocks it" (the answer
-is `ref_refused` with `reason: "ruleset"`). This has not been tried yet. A tag made with an App token does start the release
-workflow. If you add a tag ruleset later, it must let the App create `v*`
-tags. A ruleset on the default branches and on `v*` tags is also the way to
-narrow what a contents-write token could do.
+tags when it finds the latest stable. `kage-recorder` has a tag ruleset named
+`release tags` that lets only repository admins create a stable `v*` tag. Before
+its first release from the panel, add the hub's GitHub App to that ruleset's
+bypass list (repository Settings, Rules, Rulesets). Until then GitHub refuses
+the tag and no release is made; the panel says "GitHub refused the tag: a
+ruleset blocks it" (the answer is `ref_refused` with `reason: "ruleset"`). This
+has not been tried yet. A tag made with an App token does start the release
+workflow. For any other repository, if you add a tag ruleset later, it must let
+the App create `v*` tags. A ruleset on the default branches and on `v*` tags is
+also the way to narrow what a contents-write token could do.
 
 ## Your own domain
 

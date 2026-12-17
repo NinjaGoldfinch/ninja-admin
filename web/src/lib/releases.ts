@@ -819,7 +819,7 @@ export const ALPHA_LIVE = new Set([
 ]);
 
 export const PUBLISHED_AGAIN_TEXT =
-	"The run finished and this commit already had this alpha, so it was built again or nothing new was published (main has not changed).";
+	"Built again; no new files were published. This commit already had this alpha.";
 
 export function builtOtherText(branch: string, runCommit: string): string {
 	return `${branch} moved before the run started; CI built ${runCommit.slice(0, 12)}`;
@@ -951,6 +951,9 @@ export const HEAD_CHANGED_TEXT =
 export const BUMP_WAITING_TEXT =
 	"Still waiting for the pull request. Press Refresh to look again.";
 
+// A bare 429 from the guard, with no error body.
+export const TOO_MANY_TEXT = "Too many requests. Try again shortly.";
+
 export const BUMP_NO_ANSWER_TEXT =
 	"No answer from the hub. A pull request may or may not have been opened. Try again sends the same request.";
 export const BUMP_FOLLOWING_TEXT =
@@ -968,7 +971,10 @@ export function bumpBranchName(branch: string | null | undefined): string {
 }
 
 export function bumpBranchLeftText(branch: string | null | undefined): string {
-	return `The branch ${bumpBranchName(branch)} is left on GitHub. Delete it on GitHub, or open the pull request from it by hand, before trying again.`;
+	const named = bumpBranchName(branch);
+	const subject =
+		named === "the bump branch" ? "The bump branch" : `The branch ${named}`;
+	return `${subject} is left on GitHub. Delete it on GitHub, or open the pull request from it by hand, before trying again.`;
 }
 
 export function bumpConfirmText(

@@ -28,6 +28,7 @@ import {
 	RELEASE_STEP_UP_TEXT,
 	releaseReasonText,
 	SIGNING_NOT_SET_TEXT,
+	TOO_MANY_TEXT,
 } from "./releases";
 import type { CredentialsLike } from "./signin";
 import { STEP_UP_TEXT } from "./stepup";
@@ -1671,7 +1672,13 @@ describe("the releases cases and the page", () => {
 						pv("ninja-admin", {
 							latest_stable: "v0.4.1",
 							latest_request: lastRequest("tagged"),
-							results: ALLOWED.map((r) => ({ ...r, outcome: "tag_exists" })),
+							proposals: { patch: "v0.4.2", minor: "v0.5.0", major: "v1.0.0" },
+							// The file still says 0.4.1, so the hub's answer is a mismatch.
+							results: ["v0.4.2", "v0.5.0", "v1.0.0"].map((version) => ({
+								version,
+								outcome: "version_mismatch",
+								file_matches: false,
+							})),
 						}),
 					),
 				],
@@ -1687,6 +1694,10 @@ describe("the releases cases and the page", () => {
 			.poll(() => txt(card()))
 			.toContain("Notes: The notes will be added");
 		expect(attempt()).toContain("v0.4.1: tag created on GitHub");
+		// The notes went with the tag, so the box is empty for the next release.
+		expect(
+			card()?.querySelector<HTMLTextAreaElement>("textarea")?.value ?? "",
+		).toBe("");
 		const a = card()?.querySelector("[data-attempt] a") as HTMLAnchorElement;
 		expect(a.href).toBe("https://github.com/o/ninja-admin/releases/tag/v0.4.1");
 		await shot("ship-releases-tagged");
@@ -1840,6 +1851,36 @@ describe("the releases cases and the page", () => {
 		await expect.poll(() => release()?.disabled).toBe(false);
 		await confirmRelease();
 		await expect.poll(() => ids.used.length).toBe(2);
+	});
+
+	test("a bare 429 on the preview shows the too-many text", async () => {
+		const h = hub({ "ninja-admin": [{ status: 429 }] });
+		await setup(h.f, {
+			service: "",
+			ready: false,
+			items: [board("ninja-admin")],
+		});
+		await expect
+			.poll(() => entryText("ninja-admin", "status"))
+			.toContain(TOO_MANY_TEXT);
+	});
+
+	test("a bare 429 on the post says so and Try again sends the same id and text", async () => {
+		const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+			{ status: 429 },
+			TAGGED(),
+		]);
+		const ids = makeIds();
+		await setup(h.f, { services: ["ninja-admin"], newId: ids.newId });
+		await confirmRelease();
+		await expect.poll(attempt).toContain(TOO_MANY_TEXT);
+		expect(button(card(), "Try again")).toBeDefined();
+		button(card(), "Try again")?.click();
+		await expect.poll(attempt).toContain("tag created on GitHub");
+		const posts = h.posts();
+		expect(posts).toHaveLength(2);
+		expect(posts[0]?.body).toBe(posts[1]?.body);
+		expect(ids.used).toHaveLength(1);
 	});
 
 	test("under_way on a retry starts the follow instead of a refusal", async () => {
@@ -2267,43 +2308,24 @@ describe("the releases cases and the page", () => {
 	});
 
 	test("nothing is read again while the post is in flight", async () => {
-		let release: (r: Response) => void = () => {};
+		let answerPost: (r: Response) => void = () => {};
 		const calls: string[] = [];
 		const f = async (path: string, init?: RequestInit) => {
 			calls.push(path);
 			if (path === "/api/releases" && init?.method === "POST") {
 				return new Promise<Response>((r) => {
-					release = r;
-				});
-			}
-			return new Response(
-				JSON.stringify(
-					pv("ninja-admin", { latest_request: lastRequest("tagging") }),
-				),
-				{ status: 200 },
-			);
-		};
-		await setup(f, { services: ["ninja-admin"], followMs: 10 });
-		// The preview says tagging, so the button is off: open from a clean state.
-		cleanup?.();
-		document.body.innerHTML = "";
-		calls.length = 0;
-		const g = async (path: string, init?: RequestInit) => {
-			calls.push(path);
-			if (path === "/api/releases" && init?.method === "POST") {
-				return new Promise<Response>((r) => {
-					release = r;
+					answerPost = r;
 				});
 			}
 			return new Response(JSON.stringify(pv("ninja-admin")), { status: 200 });
 		};
-		await setup(g, { services: ["ninja-admin"], followMs: 10 });
+		await setup(f, { services: ["ninja-admin"], followMs: 10 });
 		await confirmRelease();
 		await expect.poll(() => calls.includes("/api/releases")).toBe(true);
 		const n = calls.length;
 		await wait(80);
 		expect(calls.length).toBe(n);
-		release(
+		answerPost(
 			new Response(JSON.stringify((TAGGED() as { body: unknown }).body), {
 				status: 201,
 			}),
@@ -4453,7 +4475,13 @@ describe("the releases cases and the page", () => {
 
 	test("staging live, smoke passed and production ready looks right", async () => {
 		const h = hub({ "ninja-admin": [withFollow(READY)] });
-		await setup(h.f, { items: [followBoard()] });
+		// The board's row agrees with the follow: staging is live at v0.4.1.
+		const live = board("ninja-admin", {
+			latest_release: { tag: "v0.4.1", staging_smoke: "success" },
+			staging: { version: "v0.4.1", sha: COMMIT, smoke: "success" },
+			offers: [{ environment: "prod", version: "v0.4.1", refusal: null }],
+		});
+		await setup(h.f, { items: [live] });
 		await expect.poll(followList).not.toBeNull();
 		await shot("ship-releases-follow-ready", 1000);
 	});

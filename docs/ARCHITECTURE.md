@@ -183,6 +183,10 @@ holds no time from the hub's clock. No other table is proposed.
   (GitHub adds `metadata: read`). It uses that token for the tag object, the tag
   ref and the release notes, and drops it. See "Releases from the panel
   (P3-03)".
+- For a version bump (P3-05) the hub asks for a short-lived token with
+  `contents: write` and `pull_requests: write` on the one repository, uses it
+  for the commit, the branch and the pull request, and drops it. It never
+  merges. The bump token has its own allow-list of five writes and one read.
 - More than a signing key for releases. The ed25519 key is read from
   `NINJA_ADMIN_HUB_RELEASE_SIGNING_KEY_B64` into memory only. It is never in the
   config file, the database, a log line, an error, a `Debug` output, an audit
@@ -196,10 +200,6 @@ The hub's own code sends only three requests with such a token (a tag object, a
 tag ref and a release body), and one function inside the transport refuses
 anything else. A ruleset on the default branches and on `v*` tags is the owner's
 way to narrow this; it is not set up by P3-03.
-- For a version bump (P3-05) the hub asks for a short-lived token with
-  `contents: write` and `pull_requests: write` on the one repository, uses it
-  for the commit, the branch and the pull request, and drops it. It never
-  merges. The bump token has its own allow-list of five writes and one read.
 - A service token that is more than a `read` token. The variable of each service
   holds that service's `read` token, in memory only: never in the config file,
   the database, a log line, an error or a `Debug` output. An `act` token is
@@ -919,8 +919,9 @@ differences listed below.
     non-empty string. `pyproject`: the file is TOML, the top-level `project`
     must be a table, a `dynamic` that is present must be an array of strings
     without `version` (also when a static version is there), and `version` must
-    be a non-empty string; each failure is `version_file_no_version`. A version is returned exactly as written, never trimmed.
-    No refusal holds the parser's text or any text from the file.
+    be a non-empty string; each failure is `version_file_no_version`. A version
+    is returned exactly as written, never trimmed. No refusal holds the parser's
+    text or any text from the file.
   - **The refusals,** in order: `version_file_missing`, `version_file_too_large`
     (over 64 KiB decoded), `version_file_not_utf8`, `version_file_unparseable`,
     `version_file_no_version`, `version_file_ambiguous` and `version_mismatch`.
@@ -969,9 +970,10 @@ differences listed below.
   the first `version =` line under a line that is exactly `[project]`: a dotted
   key, an inline table, single quotes, an indent or a comment on the header
   passes here and fails in CI after the tag. A version in a PEP 440 form other
-  than MAJOR.MINOR.PATCH never matches, and `uv.lock` is not read. One file is checked for each service, so a service whose workflow
-  checks more than one (ninja-monitor's release.yml checks `Cargo.toml` and
-  `ingest/Cargo.toml`) is checked here on the one it names. The check believes
+  than MAJOR.MINOR.PATCH never matches, and `uv.lock` is not read. One file is
+  checked for each service, so a service whose workflow checks more than one
+  (ninja-monitor's release.yml checks `Cargo.toml` and `ingest/Cargo.toml`) is
+  checked here on the one it names. The check believes
   the text it is given: P3-03 must read the file at the commit of the `Allowed`,
   at the moment of the release. A 404 means the file, the commit or the
   repository was not found, and all three are `version_file_missing`. A

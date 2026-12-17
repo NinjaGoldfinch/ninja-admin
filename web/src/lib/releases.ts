@@ -1115,7 +1115,14 @@ const FOLLOW_STATES: Record<FollowStageName, Set<string>> = {
 		"unknown",
 		"skipped",
 	]),
-	production: new Set(["ready", "live", "refused", "unknown", "skipped"]),
+	production: new Set([
+		"waiting",
+		"ready",
+		"live",
+		"refused",
+		"unknown",
+		"skipped",
+	]),
 };
 
 // The states that are still moving. The page reads the preview again while
@@ -1143,6 +1150,7 @@ export function parseFollow(v: unknown): Follow | null {
 		if (s === null || typeof s.name !== "string") continue;
 		if (!Object.hasOwn(FOLLOW_STATES, s.name)) continue;
 		const name = s.name as FollowStageName;
+		if (stages.some((x) => x.name === name)) continue;
 		const state =
 			typeof s.state === "string" && FOLLOW_STATES[name].has(s.state)
 				? s.state
@@ -1206,6 +1214,7 @@ const FOLLOW_TEXT: Record<FollowStageName, Record<string, string>> = {
 		skipped: "Smoke: skipped",
 	},
 	production: {
+		waiting: "Production: waiting",
 		ready: "Production: ready to deploy",
 		refused: "Production: not offered",
 		unknown: "Production: unknown",

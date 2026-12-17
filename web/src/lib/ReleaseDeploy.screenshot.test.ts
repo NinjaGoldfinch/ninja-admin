@@ -4335,6 +4335,28 @@ describe("the releases cases and the page", () => {
 		await expect.poll(() => h.gets("ninja-admin")).toBeGreaterThan(47);
 	});
 
+	test("the follow keeps reading while production waits for the board", async () => {
+		const lagging = FOLLOW([
+			["build", "success"],
+			["published", "published", { files: ["a"] }],
+			["production", "waiting"],
+		]);
+		const h = hub({
+			"ninja-admin": [
+				withFollow(lagging),
+				withFollow(lagging),
+				withFollow(READY),
+			],
+		});
+		await setup(h.f, { items: [followBoard()], alphaFollowMs: 5 });
+		await expect.poll(() => h.gets("ninja-admin")).toBe(3);
+		await expect
+			.poll(() => txt(followList()?.querySelector("li:last-child")))
+			.toBe("Production: ready to deploy");
+		await wait(60);
+		expect(h.gets("ninja-admin")).toBe(3);
+	});
+
 	test("a stage that is final or failed does not keep the follow reading", async () => {
 		const failed = FOLLOW([
 			["build", "failed", { run_url: RUN_URL }],

@@ -322,6 +322,10 @@ impl Release {
                         }
                     }
                 }
+            } else {
+                // The board has a row, but its offer is still for an earlier
+                // release: it has not caught up with this tag yet.
+                production.state = "waiting";
             }
         }
 

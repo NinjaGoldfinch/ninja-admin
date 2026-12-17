@@ -1162,6 +1162,7 @@ describe("following a release (P3-04)", () => {
 		expect(t("smoke", "running")).toBe("Smoke: running");
 		expect(t("smoke", "waiting")).toBe("Smoke: waiting");
 		expect(t("smoke", "failed")).toBe("Smoke failed");
+		expect(t("production", "waiting")).toBe("Production: waiting");
 		expect(t("production", "ready")).toBe("Production: ready to deploy");
 		expect(t("production", "live")).toBe("Production: v1.2.3 live");
 		expect(t("production", "refused")).toBe("Production: not offered");
@@ -1187,6 +1188,7 @@ describe("following a release (P3-04)", () => {
 			["staging", "waiting"],
 			["staging", "deploying"],
 			["smoke", "waiting"],
+			["production", "waiting"],
 		] as [string, string][]) {
 			expect(live([[n, s]]), `${n} ${s}`).toBe(true);
 		}
@@ -1206,6 +1208,15 @@ describe("following a release (P3-04)", () => {
 		] as [string, string][]) {
 			expect(live([[n, s]]), `${n} ${s}`).toBe(false);
 		}
+	});
+
+	test("parseFollow keeps only the first stage of each name", () => {
+		const f = parseFollow(
+			body([stage("build", "running"), stage("build", "success")]),
+		);
+		expect(f?.stages.map((s) => [s.name, s.state])).toEqual([
+			["build", "running"],
+		]);
 	});
 
 	test("the deploy button id is built from the service and environment", () => {

@@ -1340,7 +1340,7 @@ when it has `prod`:
 | `published` | `not_found_yet`, `draft`, `no_assets`, `published`, `unknown` | `release_by_tag`: the release exists for the tag, is not a draft and has files. `files` holds the asset names only, at most 20, each cut at 100 characters |
 | `staging` | `live`, `deploying`, `waiting`, `failed`, `unknown` | The board's stored row for the service: live when `staging.version` is the tag, deploying when an `in_progress` entry for staging has the tag |
 | `smoke` | `waiting`, `running`, `passed`, `failed`, `unknown` | The board's `latest_release.staging_smoke` when `latest_release.tag` is the tag, else `staging.smoke` when `staging.version` is the tag |
-| `production` | `ready`, `live`, `refused`, `unknown` | The board's `offers` entry for `prod`, by name only: `ready` when it has no refusal, `refused` with `refusal` set to one of the known refusal names, `live` when `production.version` is the tag. An offer for another version, a refusal name the hub does not know or no row is `unknown` |
+| `production` | `waiting`, `ready`, `live`, `refused`, `unknown` | The board's `offers` entry for `prod`, by name only: `ready` when it has no refusal, `refused` with `refusal` set to one of the known refusal names, `live` when `production.version` is the tag. `waiting` when the board has a row whose offer is still for another version (it has not caught up with the tag, so the page keeps reading). A refusal name the hub does not know, or no row, or a row that does not parse, is `unknown` |
 
 Every stage can also be `skipped`. `unknown` is what a failed read, a missing
 board row or a board body that does not parse gives: nothing is guessed, and a

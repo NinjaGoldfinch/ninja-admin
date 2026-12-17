@@ -2323,9 +2323,12 @@ async fn a_service_without_staging_has_production_ready_from_its_offer() {
     r.tagged("nostg", TAG, &c, 1);
     *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
     *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
-    // No board row yet: unknown, not guessed.
+    // The board's row has no offer for this tag yet: production waits.
     let f = r.follow("nostg").await;
-    assert_eq!(st(&f, "production"), "unknown");
+    assert_eq!(st(&f, "production"), "waiting");
+    // A body that does not parse is unknown, not guessed.
+    r.board_text("nostg", "not json");
+    assert_eq!(st(&r.follow("nostg").await, "production"), "unknown");
     let mut row = board_row(None, None, json!([]), None, None);
     row["offers"] = json!([{"environment": "prod", "version": TAG, "refusal": null}]);
     r.board("nostg", &row);
@@ -2338,10 +2341,11 @@ async fn a_service_without_staging_has_production_ready_from_its_offer() {
             ("production".to_string(), "ready".to_string()),
         ]
     );
-    // An offer for another version is not this release's.
+    // An offer for another version is not this release's: the board has not
+    // caught up, so production waits (and the page keeps reading).
     row["offers"] = json!([{"environment": "prod", "version": "v1.0.0", "refusal": null}]);
     r.board("nostg", &row);
-    assert_eq!(st(&r.follow("nostg").await, "production"), "unknown");
+    assert_eq!(st(&r.follow("nostg").await, "production"), "waiting");
     // Live already.
     row["production"] = json!({"version": TAG, "sha": "a1".repeat(20)});
     r.board("nostg", &row);

@@ -4,6 +4,8 @@
 // hub's `message` and `tag_url` are never read: the texts are ours, and the
 // link is built from the preview's repository.
 
+import type { BumpBody, PrereleaseBody, ReleaseBody } from "./releaseRequest";
+
 export const NOTES_MAX = 8000;
 
 export type NotGreen = {
@@ -974,3 +976,78 @@ export function bumpConfirmText(
 ): string {
 	return `Open a pull request that bumps ${service} to ${version} from ${branch} at ${commit.slice(0, 12)}?`;
 }
+
+// The per-service state of the page. It lives in ReleaseDeploy.svelte, and the
+// panels only read it.
+export type Kind = "patch" | "minor" | "major" | "file";
+export const KINDS: Kind[] = ["patch", "minor", "major"];
+
+// The choices this preview offers: `file` only when the hub gave it.
+export function kindsOf(p: Preview): Kind[] {
+	return p.proposals.file === undefined ? KINDS : [...KINDS, "file"];
+}
+
+export type ReleaseCard = {
+	status: "loading" | "ready" | "hidden" | "failed";
+	preview: Preview | null;
+	// The fixed text of the last failed read, or null.
+	text: string | null;
+};
+
+// One attempt for each service. It holds the version, commit and notes the
+// confirm showed, and the body built once for that attempt: every send of the
+// attempt uses the same request id and the same text, byte for byte.
+export type ReleaseAttempt = {
+	service: string;
+	repo: string;
+	version: string;
+	commit: string;
+	notes: string | null;
+	phase: "panel" | "sending" | "no_answer" | "tagged" | "ended";
+	requestId: string | null;
+	body: ReleaseBody | null;
+	json: string | null;
+	retried: boolean;
+	tag: string | null;
+	note: string | null;
+};
+
+// The attempt for an alpha, kept apart from the stable one. Its body is built
+// once: every send uses the same request id and the same text.
+export type AlphaAttempt = {
+	service: string;
+	repo: string;
+	version: string;
+	branch: string;
+	commit: string;
+	// The newest alpha's tag when it is already on this commit.
+	existing: string | null;
+	phase: "panel" | "sending" | "no_answer" | "started" | "ended";
+	requestId: string | null;
+	body: PrereleaseBody | null;
+	json: string | null;
+	retried: boolean;
+	runId: number | null;
+	note: string | null;
+};
+
+// The attempt for a bump, kept apart from the others. Its body is built once
+// when Confirm is pressed: every send uses the same request id and text.
+export type BumpAttempt = {
+	service: string;
+	repo: string;
+	branch: string;
+	commit: string;
+	version: string;
+	phase: "choose" | "panel" | "sending" | "no_answer" | "opened" | "ended";
+	requestId: string | null;
+	body: BumpBody | null;
+	json: string | null;
+	retried: boolean;
+	prNumber: number | null;
+	note: string | null;
+	// A pull request the note points to, a number checked by pullLink.
+	noteLink: number | null;
+	// A line added to the note, shown as text.
+	noteBranchLeft: string | null;
+};

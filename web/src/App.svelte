@@ -7,10 +7,9 @@ import {
 	realFetch,
 	signOutThenCheck,
 } from "./lib/auth";
-import Deploys from "./lib/Deploys.svelte";
 import Hosts from "./lib/Hosts.svelte";
 import { sectionFromHash } from "./lib/nav";
-import Releases from "./lib/Releases.svelte";
+import ReleaseDeploy from "./lib/ReleaseDeploy.svelte";
 import Repositories from "./lib/Repositories.svelte";
 import Services from "./lib/Services.svelte";
 import Shell from "./lib/Shell.svelte";
@@ -127,12 +126,19 @@ $effect(() => {
 	</div>
 {:else if phase === "ok" && stream}
 	<Shell current={section.id} onsignout={signOutNow}>
+		<!-- Mounted while the stream is open and hidden on other sections, so a
+		switch of service or section drops no attempt, follow or typed value. -->
+		<div class={section.id === "ship" ? "" : "hidden"}>
+			<ReleaseDeploy
+				{stream}
+				{fetcher}
+				{credentials}
+				onsignedout={signedOut}
+				active={section.id === "ship"}
+			/>
+		</div>
 		{#if section.id === "repositories"}
 			<Repositories {stream} />
-		{:else if section.id === "deploys"}
-			<Deploys {stream} {fetcher} {credentials} onsignedout={signedOut} />
-		{:else if section.id === "releases"}
-			<Releases {stream} {fetcher} {credentials} onsignedout={signedOut} />
 		{:else if section.id === "services"}
 			<Services {stream} />
 		{:else if section.id === "hosts"}

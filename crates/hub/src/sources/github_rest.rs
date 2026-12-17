@@ -71,6 +71,14 @@ pub trait Transport {
     fn get(&self, path: &str) -> impl Future<Output = Result<HttpAnswer, SourceError>> + Send;
 }
 
+/// A shared transport: the same token cache and ETag store behind several
+/// clients.
+impl<T: Transport + Send + Sync> Transport for std::sync::Arc<T> {
+    fn get(&self, path: &str) -> impl Future<Output = Result<HttpAnswer, SourceError>> + Send {
+        (**self).get(path)
+    }
+}
+
 /// The GitHub REST client.
 pub struct RestGitHub<T: Transport> {
     transport: T,

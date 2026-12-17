@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import {
 	cleanNotes,
+	clockTime,
 	FOLLOWING,
+	lastReadText,
 	NOTES_MAX,
 	notesStateText,
 	notVerifiedText,
 	parsePreview,
+	previewReasonText,
 	RELEASE_REFUSAL_TEXT,
 	RELEASE_STEP_UP_TEXT,
 	releaseReasonText,
@@ -351,4 +354,29 @@ test("cleanNotes counts code points against 8000", () => {
 	expect(cleanNotes(`${"a".repeat(8000)}   `).ok).toBe(true);
 	// Carriage returns do not count.
 	expect(cleanNotes(`${"a".repeat(8000)}\r`).ok).toBe(true);
+});
+
+test("a failed preview read has its own two texts and falls back to the table", () => {
+	expect(previewReasonText("github_unavailable")).toBe(
+		"GitHub did not answer in time. Try Refresh.",
+	);
+	expect(previewReasonText("rate_limited")).toBe(
+		"Too many checks in the last minute. Try again shortly.",
+	);
+	// The POST keeps its own text.
+	expect(releaseReasonText("github_unavailable")).toBe(
+		"GitHub did not answer. No tag was made.",
+	);
+	expect(previewReasonText("checks_failed")).toBe(
+		releaseReasonText("checks_failed"),
+	);
+	expect(previewReasonText("__proto__")).toBe("__proto__");
+});
+
+test("the last read time is HH:MM:SS in local time, zero-padded", () => {
+	expect(clockTime(new Date(2026, 11, 14, 9, 5, 7))).toBe("09:05:07");
+	expect(clockTime(new Date(2026, 11, 14, 23, 59, 59))).toBe("23:59:59");
+	expect(
+		lastReadText(new Date(2026, 11, 14, 12, 3, 41), "GitHub did not answer."),
+	).toBe("Last read 12:03:41. GitHub did not answer.");
 });

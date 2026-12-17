@@ -15,7 +15,7 @@
 //! a token, the notes, a body or a URL from GitHub. Nothing here reads the
 //! system clock: the clock is injected.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +67,9 @@ pub const NAME_MAX: usize = 100;
 pub const NOT_GREEN_MAX: usize = 50;
 pub const NO_TAGS: &str = "the GitHub App cannot create tags yet";
 pub const NOT_VERIFIED: &str = "GitHub did not verify the tag's signature; no tag was made";
+
+/// How long a good preview is reused.
+pub const PREVIEW_CACHE_MS: u64 = 10_000;
 
 pub type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -126,16 +129,18 @@ pub trait Backend: Send + Sync {
     ) -> Fut<'a, Result<(), WriteError>>;
 }
 
-/// The real backend: its own read client and its own write transport.
+/// The real backend: the hub's shared read transport (its token cache and ETag
+/// store, also used by the GitHub collector) and its own write transport. Write
+/// tokens are made per action and never stored with the read ones.
 pub struct RealBackend {
-    read: RestGitHub<HttpsTransport>,
+    read: RestGitHub<Arc<HttpsTransport>>,
     write: HttpsTransport,
 }
 
 impl RealBackend {
-    pub fn new(app: GitHubApp) -> RealBackend {
+    pub fn new(read: Arc<HttpsTransport>, app: GitHubApp) -> RealBackend {
         RealBackend {
-            read: RestGitHub::new(HttpsTransport::new(app.clone())),
+            read: RestGitHub::new(read),
             write: HttpsTransport::new(app),
         }
     }
@@ -621,8 +626,26 @@ pub struct Release {
     tagger: Option<Tagger>,
     attempts: Mutex<VecDeque<u64>>,
     previews: Mutex<VecDeque<u64>>,
+    cache: Mutex<PreviewCache>,
     pause_until_ms: Mutex<u64>,
     notify: Notify,
+}
+
+/// Empties a service's cached previews when made and again when dropped, so
+/// every way out of the POST leaves none.
+struct Forget<'a>(&'a Release, &'a str);
+
+impl<'a> Forget<'a> {
+    fn new(r: &'a Release, service: &'a str) -> Forget<'a> {
+        r.forget(service);
+        Forget(r, service)
+    }
+}
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.forget(self.1);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -663,6 +686,35 @@ struct Reads {
     runs: Vec<CheckRun>,
     statuses: RefStatuses,
     on_default: bool,
+    /// The version file and the commits since the latest stable tag, read
+    /// only for a preview.
+    file: Option<FileAt>,
+    since: Option<CommitsSince>,
+}
+
+/// One GitHub read, with its time in a debug line. `shape` is a fixed path
+/// template: no token, ref, version or query value is ever logged.
+async fn timed<T>(
+    shape: &'static str,
+    fut: Fut<'_, Result<T, SourceError>>,
+) -> Result<T, SourceError> {
+    let start = tokio::time::Instant::now();
+    let r = fut.await;
+    tracing::debug!(
+        path = shape,
+        ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ok = r.is_ok(),
+        "github read"
+    );
+    r
+}
+
+/// The preview's answers kept for [`PREVIEW_CACHE_MS`].
+#[derive(Default)]
+struct PreviewCache {
+    /// (service, version asked) to (when, generation, body).
+    entries: HashMap<(String, Option<String>), (u64, u64, Value)>,
+    gens: HashMap<String, u64>,
 }
 
 impl Release {
@@ -683,6 +735,7 @@ impl Release {
             tagger,
             attempts: Mutex::new(VecDeque::new()),
             previews: Mutex::new(VecDeque::new()),
+            cache: Mutex::new(PreviewCache::default()),
             pause_until_ms: Mutex::new(0),
             notify: Notify::new(),
         })
@@ -735,29 +788,82 @@ impl Release {
     }
 
     /// The reads both the preview and the POST make, for one commit (`None`:
-    /// the head of the default branch). All of them are GETs.
+    /// the head of the default branch). All of them are GETs. They run in two
+    /// rounds: the default head with the tags, then the rest, which need the
+    /// head and the branch. With `preview` the version file and the commits
+    /// since the latest stable tag are read in the second round too. Errors
+    /// are taken in the order a one-by-one read would meet them.
     async fn read_for(
         backend: &dyn Backend,
         service: &Service,
         commit: Option<&str>,
+        preview: Option<&ReleaseConfig>,
     ) -> Result<Reads, SourceError> {
         let repo = service.repo.as_str();
+        let (head, tags) = tokio::join!(
+            timed(
+                "/repos/{owner}/{repo}/branches/{branch}",
+                backend.default_head(repo)
+            ),
+            timed("/repos/{owner}/{repo}/tags", backend.tags(repo)),
+        );
         let BranchHead {
             branch,
             commit: head,
-        } = backend.default_head(repo).await?;
+        } = head?;
         let commit = commit.map_or_else(|| head.clone(), str::to_string);
-        let tags = backend.tags(repo).await?;
-        let compared = backend.compare(repo, &branch, &commit).await?;
-        let runs = backend.check_runs(repo, &commit).await?;
-        let statuses = backend.ref_statuses(repo, &commit).await?;
+        let latest = preview.and_then(|p| {
+            let tags = tags.as_ref().ok()?;
+            release_rules::stable_tags(&p.tag_pattern, tags)
+                .first()
+                .map(|t| t.name.clone())
+        });
+        let (compared, runs, statuses, file, since) = tokio::join!(
+            timed(
+                "/repos/{owner}/{repo}/compare/{base}...{head}",
+                backend.compare(repo, &branch, &commit)
+            ),
+            timed(
+                "/repos/{owner}/{repo}/commits/{ref}/check-runs",
+                backend.check_runs(repo, &commit)
+            ),
+            timed(
+                "/repos/{owner}/{repo}/commits/{ref}/status",
+                backend.ref_statuses(repo, &commit)
+            ),
+            async {
+                match preview {
+                    Some(p) => timed(
+                        "/repos/{owner}/{repo}/contents/{path}",
+                        backend.file_at(repo, p.version_file.path.as_str(), &commit),
+                    )
+                    .await
+                    .map(Some),
+                    None => Ok(None),
+                }
+            },
+            async {
+                match &latest {
+                    Some(t) => timed(
+                        "/repos/{owner}/{repo}/compare/{base}...{head}",
+                        backend.commits_since(repo, t, &commit),
+                    )
+                    .await
+                    .map(Some),
+                    None => Ok(None),
+                }
+            },
+        );
+        let tags = tags?;
         Ok(Reads {
             branch,
             head: commit,
             tags,
-            runs,
-            statuses,
-            on_default: compared.head_in_base(),
+            runs: runs?,
+            statuses: statuses?,
+            on_default: compared?.head_in_base(),
+            file: file?,
+            since: since?,
         })
     }
 
@@ -843,6 +949,7 @@ impl Release {
         };
         let base = base_summary_for(service, release, &b.version, &b.commit);
         let now = self.clock.now_ms();
+        let _forget = Forget::new(self, &service.name);
 
         let rid = b.request_id.clone();
         match self.on_db(move |d| d.release_get(&rid)).await {
@@ -867,7 +974,7 @@ impl Release {
 
         let read = tokio::time::timeout(
             READ_LIMIT,
-            Self::read_for(&*backend, service, Some(&b.commit)),
+            Self::read_for(&*backend, service, Some(&b.commit), None),
         )
         .await;
         let reads = match read {
@@ -1229,14 +1336,17 @@ fn plain_param(v: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// `service` and `version` from the raw query. `None` is a refusal.
-fn parse_query(query: Option<&str>) -> Option<(String, Option<String>)> {
-    let (mut service, mut version) = (None, None);
+/// `service`, `version` and `fresh` from the raw query. `fresh` is only `1`,
+/// once at most. `None` is a refusal.
+fn parse_query(query: Option<&str>) -> Option<(String, Option<String>, bool)> {
+    let (mut service, mut version, mut fresh) = (None, None, None);
     for part in query?.split('&') {
         let (k, v) = part.split_once('=')?;
         let slot = match k {
             "service" => &mut service,
             "version" => &mut version,
+            "fresh" if v != "1" => return None,
+            "fresh" => &mut fresh,
             _ => return None,
         };
         if slot.is_some() || !plain_param(v, 64) {
@@ -1244,7 +1354,7 @@ fn parse_query(query: Option<&str>) -> Option<(String, Option<String>)> {
         }
         *slot = Some(v.to_string());
     }
-    Some((service?, version))
+    Some((service?, version, fresh.is_some()))
 }
 
 fn json_response(status: StatusCode, body: &Value) -> Response {
@@ -1330,6 +1440,67 @@ fn outcome(
 }
 
 impl Release {
+    /// The service's newest request as the preview shows it.
+    async fn latest_request_json(&self, service: &str) -> Value {
+        let name = service.to_string();
+        self.on_db(move |d| d.release_latest(&name))
+            .await
+            .ok()
+            .flatten()
+            .map(|r| {
+                json!({
+                    "request_id": r.request_id, "tag": r.tag, "state": r.state,
+                    "notes_state": r.notes_state,
+                })
+            })
+            .unwrap_or(Value::Null)
+    }
+
+    /// Empties the service's cached previews and makes a read that began
+    /// earlier unable to store its answer.
+    fn forget(&self, service: &str) {
+        let mut c = lock(&self.cache);
+        c.entries.retain(|(s, _), _| s != service);
+        *c.gens.entry(service.to_string()).or_insert(0) += 1;
+    }
+
+    fn generation(&self, service: &str) -> u64 {
+        lock(&self.cache).gens.get(service).copied().unwrap_or(0)
+    }
+
+    /// A cached body young enough, whose `latest_request` is still what the
+    /// table says. A body that is out of date is dropped.
+    async fn cached(&self, service: &str, asked: &Option<String>) -> Option<Value> {
+        let key = (service.to_string(), asked.clone());
+        let now = self.clock.now_ms();
+        let body = {
+            let c = lock(&self.cache);
+            let (at, _, body) = c.entries.get(&key)?;
+            if now.saturating_sub(*at) >= PREVIEW_CACHE_MS {
+                return None;
+            }
+            body.clone()
+        };
+        if body.get("latest_request") == Some(&self.latest_request_json(service).await) {
+            Some(body)
+        } else {
+            self.forget(service);
+            None
+        }
+    }
+
+    /// Keeps a good body, unless the service was forgotten since `epoch`.
+    fn store(&self, service: &str, asked: Option<String>, epoch: u64, at: u64, body: &Value) {
+        let mut c = lock(&self.cache);
+        if c.gens.get(service).copied().unwrap_or(0) != epoch {
+            return;
+        }
+        c.entries
+            .retain(|_, (t, _, _)| at.saturating_sub(*t) < PREVIEW_CACHE_MS);
+        c.entries
+            .insert((service.to_string(), asked), (at, epoch, body.clone()));
+    }
+
     async fn preview(
         &self,
         service: &Service,
@@ -1340,18 +1511,17 @@ impl Release {
             .backend
             .clone()
             .ok_or_else(|| SourceError::Unavailable("no backend".into()))?;
-        let repo = service.repo.as_str();
-        let reads = Self::read_for(&*backend, service, None).await?;
+        let reads = Self::read_for(&*backend, service, None, Some(release)).await?;
         let pattern = &release.tag_pattern;
         let stable = release_rules::stable_tags(pattern, &reads.tags);
         let latest = stable.first();
         let path = release.version_file.path.as_str();
-        let file = backend.file_at(repo, path, &reads.head).await?;
-        let value = version_file::version_of(release.version_file.kind, &file);
-        let since = match latest {
-            Some(t) => Some(backend.commits_since(repo, &t.name, &reads.head).await?),
-            None => None,
-        };
+        let file = reads
+            .file
+            .as_ref()
+            .ok_or_else(|| SourceError::Unavailable("no file".into()))?;
+        let value = version_file::version_of(release.version_file.kind, file);
+        let since = &reads.since;
 
         let from = latest.map_or(
             Version {
@@ -1386,7 +1556,7 @@ impl Release {
             }
             Err(f) => (Value::Null, false, json!(f.name())),
         };
-        let (commits, total, commits_cut) = match &since {
+        let (commits, total, commits_cut) = match since {
             Some(c) => (
                 json!(
                     c.commits
@@ -1399,18 +1569,7 @@ impl Release {
             ),
             None => (Value::Null, Value::Null, false),
         };
-        let name = service.name.clone();
-        let latest_request = self
-            .on_db(move |d| d.release_latest(&name))
-            .await
-            .ok()
-            .flatten()
-            .map(|r| {
-                json!({
-                    "request_id": r.request_id, "tag": r.tag, "state": r.state,
-                    "notes_state": r.notes_state,
-                })
-            });
+        let latest_request = self.latest_request_json(&service.name).await;
         Ok(json!({
             "service": service.name,
             "repo": service.repo,
@@ -1438,7 +1597,7 @@ impl Release {
 }
 
 async fn get_preview(State(r): State<Arc<Release>>, req: Request) -> Response {
-    let Some((name, asked)) = parse_query(req.uri().query()) else {
+    let Some((name, asked, fresh)) = parse_query(req.uri().query()) else {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     };
     let Some(service) = r.services.iter().find(|s| s.name == name) else {
@@ -1450,13 +1609,33 @@ async fn get_preview(State(r): State<Arc<Release>>, req: Request) -> Response {
     if r.backend.is_none() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "github_not_set");
     }
+    let start = tokio::time::Instant::now();
+    let done = |res: Response, cached: bool| {
+        tracing::debug!(
+            service = %service.name,
+            ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            cached,
+            status = res.status().as_u16(),
+            "release preview"
+        );
+        res
+    };
+    if !fresh && let Some(body) = r.cached(&service.name, &asked).await {
+        return done(json_response(StatusCode::OK, &body), true);
+    }
     if !Release::window(&r.previews, r.clock.now_ms(), PREVIEWS_PER_MINUTE) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+        return done(error(StatusCode::TOO_MANY_REQUESTS, "rate_limited"), false);
     }
-    match tokio::time::timeout(READ_LIMIT, r.preview(service, release, asked)).await {
-        Ok(Ok(body)) => json_response(StatusCode::OK, &body),
-        _ => error(StatusCode::BAD_GATEWAY, "github_unavailable"),
-    }
+    let epoch = r.generation(&service.name);
+    let res =
+        match tokio::time::timeout(READ_LIMIT, r.preview(service, release, asked.clone())).await {
+            Ok(Ok(body)) => {
+                r.store(&service.name, asked, epoch, r.clock.now_ms(), &body);
+                json_response(StatusCode::OK, &body)
+            }
+            _ => error(StatusCode::BAD_GATEWAY, "github_unavailable"),
+        };
+    done(res, false)
 }
 
 /// `GET /api/releases` (the preview, not audited) and `POST /api/releases`

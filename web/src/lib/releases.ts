@@ -294,6 +294,27 @@ export function releaseReasonText(name: string): string {
 	return RELEASE_REFUSAL_TEXT.get(name) ?? name;
 }
 
+// What a failed preview read says. The POST keeps its own texts.
+export const PREVIEW_READ_TEXT: ReadonlyMap<string, string> = new Map([
+	["github_unavailable", "GitHub did not answer in time. Try Refresh."],
+	["rate_limited", "Too many checks in the last minute. Try again shortly."],
+]);
+
+export function previewReasonText(name: string): string {
+	return PREVIEW_READ_TEXT.get(name) ?? releaseReasonText(name);
+}
+
+// HH:MM:SS in local time.
+export function clockTime(d: Date): string {
+	const two = (n: number) => String(n).padStart(2, "0");
+	return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+// A failed re-read of a card that has data: when the data was read.
+export function lastReadText(at: Date, text: string): string {
+	return `Last read ${clockTime(at)}. ${text}`;
+}
+
 // The fixed `reason` the hub gives with tag_not_verified.
 export const TAG_NOT_VERIFIED_REASON_TEXT: ReadonlyMap<string, string> =
 	new Map([

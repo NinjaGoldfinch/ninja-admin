@@ -11,11 +11,13 @@ import {
 import {
 	cleanNotes,
 	FOLLOWING,
+	lastReadText,
 	NOTES_MAX,
 	NOTES_REFUSED_TEXT,
 	notesStateText,
 	notVerifiedText,
 	type Preview,
+	previewReasonText,
 	RELEASE_STEP_UP_TEXT,
 	releaseReasonText,
 	requestStateText,
@@ -33,6 +35,7 @@ let {
 	onsignedout = () => {},
 	newId = () => crypto.randomUUID(),
 	followMs = 30000,
+	now = () => new Date(),
 }: {
 	stream: Stream;
 	fetcher?: FetchLike;
@@ -40,7 +43,11 @@ let {
 	onsignedout?: () => void;
 	newId?: () => string;
 	followMs?: number;
+	now?: () => Date;
 } = $props();
+
+// How many services are read at once.
+const LOADS_AT_ONCE = 4;
 
 // How many re-reads the follow makes before it asks for a Refresh.
 const FOLLOW_MAX = 20;
@@ -86,15 +93,21 @@ let attempts = $state<Record<string, Attempt>>({});
 let chosen = $state<Record<string, Kind>>({});
 let notes = $state<Record<string, string>>({});
 let gaveUp = $state<Record<string, boolean>>({});
+// True for the life of each read of a service's preview.
+let checking = $state<Record<string, boolean>>({});
+// When each service's last good read finished.
+const readAt: Record<string, Date> = {};
 let disposed = false;
 
 const follows = new Map<string, number>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const loading = new Set<string>();
-const again = new Set<string>();
+// A reload asked for while one is under way; true when it must skip the hub's
+// cache.
+const again = new Map<string, boolean>();
 const queue: string[] = [];
 const seen = new Set<string>();
-let pumping = false;
+let active = 0;
 
 $effect(() => {
 	disposed = false;
@@ -111,7 +124,8 @@ $effect(() => {
 
 const services = $derived(deployRows(view.items).map((r) => r.service));
 
-// Each service on the board is asked once, one at a time. The hub has no list
+// Each service on the board is asked once, up to LOADS_AT_ONCE at a time. The
+// hub has no list
 // of the services that have a release table, so the ones that answer
 // no_release are hidden.
 $effect(() => {
@@ -121,17 +135,19 @@ $effect(() => {
 			queue.push(s);
 		}
 	}
-	void pump();
+	pump();
 });
 
-async function pump() {
-	if (pumping) return;
-	pumping = true;
-	while (queue.length > 0 && !disposed) {
+function pump() {
+	while (!disposed && active < LOADS_AT_ONCE && queue.length > 0) {
 		const s = queue.shift();
-		if (s !== undefined) await load(s);
+		if (s === undefined) break;
+		active += 1;
+		void load(s).finally(() => {
+			active -= 1;
+			pump();
+		});
 	}
-	pumping = false;
 }
 
 function stopTimer(service: string) {
@@ -167,7 +183,7 @@ function plan(service: string) {
 	);
 }
 
-async function load(service: string): Promise<void> {
+async function load(service: string, fresh = false): Promise<void> {
 	if (disposed) return;
 	// Never while a request is being sent.
 	if (attempts[service]?.phase === "sending") {
@@ -175,15 +191,17 @@ async function load(service: string): Promise<void> {
 		return;
 	}
 	if (loading.has(service)) {
-		again.add(service);
+		again.set(service, (again.get(service) ?? false) || fresh);
 		return;
 	}
 	loading.add(service);
+	checking[service] = true;
 	if (cards[service] === undefined) {
 		cards[service] = { status: "loading", preview: null, text: null };
 	}
-	const r = await getPreview(service, fetcher);
+	const r = await getPreview(service, fetcher, { fresh });
 	loading.delete(service);
+	checking[service] = false;
 	if (disposed) return;
 	const prev = cards[service]?.preview ?? null;
 	if (r.kind === "signed_out") {
@@ -191,27 +209,34 @@ async function load(service: string): Promise<void> {
 		return;
 	}
 	if (r.kind === "ok") {
+		readAt[service] = now();
 		cards[service] = { status: "ready", preview: r.preview, text: null };
 	} else if (r.kind === "refused" && r.error === "no_release") {
 		cards[service] = { status: "hidden", preview: null, text: null };
 	} else {
+		const text =
+			r.kind === "refused"
+				? previewReasonText(r.error)
+				: "No answer from the hub.";
+		const at = readAt[service];
 		cards[service] = {
 			status: prev === null ? "failed" : "ready",
 			preview: prev,
-			text:
-				r.kind === "refused"
-					? releaseReasonText(r.error)
-					: "No answer from the hub.",
+			text: prev !== null && at !== undefined ? lastReadText(at, text) : text,
 		};
 	}
 	plan(service);
-	if (again.delete(service)) void load(service);
+	const more = again.get(service);
+	if (more !== undefined) {
+		again.delete(service);
+		void load(service, more);
+	}
 }
 
 function refresh(service: string) {
 	follows.delete(service);
 	gaveUp[service] = false;
-	void load(service);
+	void load(service, true);
 }
 
 const hiddenNames = $derived(
@@ -398,11 +423,20 @@ function shortSha(s: string): string {
 				<button
 					type="button"
 					class={BUTTON_CLASS}
-					disabled={card?.status === "loading" || a?.phase === "sending"}
+					disabled={checking[s] === true || a?.phase === "sending"}
 					onclick={() => refresh(s)}
 				>
 					Refresh
 				</button>
+				{#if checking[s] === true && p !== null}
+					<span class="inline-flex items-center gap-1 text-xs text-muted" data-checking>
+						<span
+							aria-hidden="true"
+							class="inline-block size-3 animate-spin motion-reduce:animate-none rounded-full border-2 border-current border-t-transparent"
+						></span>
+						Checking…
+					</span>
+				{/if}
 			</div>
 
 			{#if card?.status === "loading"}

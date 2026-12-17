@@ -1,0 +1,12 @@
+[project]
+name = "kage-api"
+version = "0.6.0"
+description = "A made-up service used as a test fixture"
+requires-python = ">=3.13"
+dependencies = [
+    "alpha-lib>=1.0",
+    "beta-lib>=0.6",
+]
+
+[tool.example]
+version = "9.9.9"

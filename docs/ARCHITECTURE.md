@@ -1361,6 +1361,86 @@ ruleset refuses `POST git/refs` (if the prefix differs the answer stays plain
 dispatch; that a boolean input takes the string "true" from an App token as it
 does from the `gh` tool.
 
+### The bump pull request (P3-05)
+
+All names here are **Proposed**, as elsewhere in this document. Sam chose on
+2026-12-17 that the hub opens the version-bump pull request itself through its
+GitHub App (DECISIONS O6), instead of a `release-prep.yml` in each repository.
+P3-05 comes in three parts. Part 1 (this one) is the pure edits, the config key
+and the token's request and check. It adds no route, no table and no page, and
+changes nothing the owner can see. The route, the table and the follower come
+in part 2, and the page in part 3.
+
+**Config.** `release.bump_files` is an optional list of the other files a bump
+changes with the version file. Each entry is `{ path = "...", kind = "..." }`
+and unknown keys are refused. The kinds are `cargo-lock`, `uv-lock` and
+`openapi`; an unknown kind is a fixed error that does not hold the value.
+Absent means none: only the version file changes. At load, each with a fixed
+error that names the key and never the value: at most 4 entries; each path
+passes the rule of `version_file.path`; no path twice; no path equal to
+`version_file.path`; `cargo-lock` only with a version file of kind `cargo`;
+`uv-lock` only with `pyproject`; at most one `cargo-lock` and one `uv-lock`;
+`openapi` goes with any kind. An older hub refuses the key. kage-api needs both
+`uv.lock` and `openapi.json`, because its CI runs `python -m kage_api.openapi
+--check`, which compares `openapi.json` with the rendered document, and the
+document's `info.version` is the package version.
+
+**The edits** are in `crates/hub/src/bump_edit.rs`, pure like `version_file.rs`
+(no route, no GitHub read, no clock, no disk, no logging). One entry point
+takes a version file's bytes and the new version (`edit_version_file`) and one
+takes a bump file's bytes (`edit_bump_file`). Each gives back the new bytes and
+the number of lines changed. The old version is what `read_version` gives. It
+must be plain `MAJOR.MINOR.PATCH` and the new one must be higher. Every edit
+changes only the text between the two double quotes of a version value, and that
+text must be exactly the old version, so line ends, spacing, comments and order
+stay. Then the original is parsed with the value or values set to the new
+version, the result is parsed, and the two must be equal. For a version file
+`read_version` must also give the new version, which catches a `Cargo.toml`
+where `[workspace.package]` and `[package]` both hold the version as text. A file
+that is not UTF-8, or is over 64 KiB (version file) or 1 MiB (bump file), is
+refused, and no input makes an edit panic. The rules by kind:
+
+- `cargo`: the rule of `scripts/bump-version.sh`. A header is a line that starts
+  with `[`. In `[workspace.package]`, or in `[package]` when there is no
+  workspace version, the first `version` line must be `version = "<old>"`, with
+  spaces or tabs allowed before `version`, around `=` and at the end.
+- `pyproject`: the rule of kage-api's `scripts/package.sh` (awk). The section is
+  on only after a line that is exactly `[project]`; the first line there that
+  starts with `version`, spaces, `=` must be exactly `version = "<old>"` from
+  its first column.
+- `npm` and `openapi`: a hand-written scanner that knows strings, escapes and
+  nesting finds the string at the key path `version`, or `info` then `version`.
+  The key must be written plainly. A nested or later `version` key is never
+  touched, and a key written twice is a refusal.
+- `uv-lock`: the `[[package]]` header lines must be as many as the parsed
+  `package` array. Exactly one entry has `source = { editable = "." }`, and its
+  name must be the version file's `[project]` name, both normalised (lower case,
+  each run of `-`, `_` and `.` as one `-`). In its lines, up to the next line
+  that starts with `[`, exactly one is `version = "<old>"`.
+- `cargo-lock`: the same header rule. Every entry that has no `source` key and
+  whose version is the old version is changed (one or more). The name of each
+  must be the name of no other entry, because other entries name it as `"name
+  version"` and a text edit would miss that. A path package that has its own
+  version equal to the workspace's would be changed too, and the pull request's
+  CI (`--locked`) would show it.
+
+A refusal is `version` (the version file) or `bump_file` (any bump file) and
+holds no text of any file. No type that holds file bytes derives `Debug`. The
+test on ninja-admin's own `Cargo.toml` and `Cargo.lock` was also compared once,
+byte for byte, with what `scripts/bump-version.sh` writes on a scratch copy.
+
+**The token.** `bump_token_request_body(repo_name)` in
+`sources/github_app.rs` asks for the one repository and `contents: write` and
+`pull_requests: write`. `parse_bump_token_answer` passes only when the
+permissions are exactly those two (and optionally `metadata: read`), the
+selection is `selected`, and the one repository is the service's. A missing
+field is a refusal. `BumpToken` has no `Clone`, `Debug`, `Display`, `Serialize`
+or `Deref`. The everyday token still asks for `pull_requests: read` and refuses
+anything above `read`.
+
+**Not yet built.** The Git Data calls, the table, `POST /api/releases/bump`, the
+preview and the follower are part 2.
+
 ### Dispatch and follow (P2-03)
 
 `crates/hub/src/dispatch.rs`. The handler checks in this order, all before any

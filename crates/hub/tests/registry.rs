@@ -868,3 +868,135 @@ fn the_prerelease_workflow_must_not_be_the_deploy_workflow() {
     );
     assert!(!err.contains("ci.yml"), "{err}");
 }
+
+// ---- release.bump_files (P3-05) ----
+
+mod bump_files {
+    use super::*;
+
+    fn release(release: &str) -> Result<Config, String> {
+        parse(&service(&format!(
+            "name = \"svc\"\nrepo = \"O/svc\"\nrelease = {release}"
+        )))
+    }
+
+    fn files(entries: &str) -> String {
+        format!("{{ bump_files = [{entries}] }}")
+    }
+
+    #[test]
+    fn the_three_kinds_parse_and_absent_means_none() {
+        let c = release("{}").unwrap();
+        assert!(
+            c.services[0]
+                .release
+                .as_ref()
+                .unwrap()
+                .bump_files
+                .is_empty()
+        );
+        let c = release(&files(r#"{ path = "Cargo.lock", kind = "cargo-lock" }"#)).unwrap();
+        let f = &c.services[0].release.as_ref().unwrap().bump_files;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].path.as_str(), "Cargo.lock");
+        assert_eq!(f[0].kind.name(), "cargo-lock");
+        let both = r#"{ path = "uv.lock", kind = "uv-lock" }, { path = "openapi.json", kind = "openapi" }"#;
+        let text = format!(
+            "{{ version_file = {{ path = \"pyproject.toml\", kind = \"pyproject\" }}, bump_files = [{both}] }}"
+        );
+        assert_eq!(
+            release(&text).unwrap().services[0]
+                .release
+                .as_ref()
+                .unwrap()
+                .bump_files
+                .len(),
+            2
+        );
+        // `openapi` goes with any kind of version file.
+        let text = r#"{ version_file = { path = "package.json", kind = "npm" }, bump_files = [{ path = "api/openapi.json", kind = "openapi" }] }"#;
+        assert!(release(text).is_ok());
+    }
+
+    #[test]
+    fn each_bad_entry_gets_a_fixed_error_that_does_not_hold_the_value() {
+        let py = r#"version_file = { path = "pyproject.toml", kind = "pyproject" }"#;
+        let cases: Vec<(String, &str)> = vec![
+            (
+                files(&format!(r#"{{ path = "x.lock", kind = "{MARKER}" }}"#)),
+                "must be cargo-lock, uv-lock or openapi",
+            ),
+            (
+                files(&format!(
+                    r#"{{ path = "{MARKER}/../x", kind = "openapi" }}"#
+                )),
+                "relative path",
+            ),
+            (
+                files(r#"{ path = "x.json", kind = "openapi", extra = 1 }"#),
+                "unknown field",
+            ),
+            (files(r#"{ path = "x.json" }"#), "missing field"),
+            (
+                files(
+                    &(1..=5)
+                        .map(|i| format!(r#"{{ path = "f{i}.json", kind = "openapi" }}"#))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+                "more than 4 entries",
+            ),
+            (
+                files(
+                    r#"{ path = "a.json", kind = "openapi" }, { path = "a.json", kind = "openapi" }"#,
+                ),
+                "repeats an earlier path",
+            ),
+            (
+                files(r#"{ path = "Cargo.toml", kind = "cargo-lock" }"#),
+                "must not be the version_file.path",
+            ),
+            (
+                files(r#"{ path = "uv.lock", kind = "uv-lock" }"#),
+                "does not go with the version_file kind",
+            ),
+            (
+                files(
+                    r#"{ path = "Cargo.lock", kind = "cargo-lock" }, { path = "Other.lock", kind = "cargo-lock" }"#,
+                ),
+                "repeats an earlier kind",
+            ),
+            (
+                format!(
+                    "{{ {py}, bump_files = [{{ path = \"Cargo.lock\", kind = \"cargo-lock\" }}] }}"
+                ),
+                "does not go with the version_file kind",
+            ),
+            (
+                format!(
+                    "{{ {py}, bump_files = [{{ path = \"uv.lock\", kind = \"uv-lock\" }}, {{ path = \"b.lock\", kind = \"uv-lock\" }}] }}"
+                ),
+                "repeats an earlier kind",
+            ),
+            (
+                format!(
+                    "{{ {py}, bump_files = [{{ path = \"pyproject.toml\", kind = \"openapi\" }}] }}"
+                ),
+                "must not be the version_file.path",
+            ),
+        ];
+        for (text, want) in cases {
+            let err = release(&text).unwrap_err();
+            assert!(err.contains(want), "{text}: {err}");
+            no_echo(&err);
+        }
+    }
+
+    #[test]
+    fn two_openapi_files_are_allowed() {
+        let text = files(
+            r#"{ path = "a.json", kind = "openapi" }, { path = "b.json", kind = "openapi" }"#,
+        );
+        assert!(release(&text).is_ok());
+    }
+}

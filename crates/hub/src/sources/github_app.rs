@@ -310,7 +310,7 @@ pub fn parse_dispatch_token_answer(
     body: &[u8],
     full_name: &str,
 ) -> Result<DispatchToken, DispatchTokenError> {
-    parse_scoped(body, full_name, "actions").map(DispatchToken)
+    parse_scoped(body, full_name, &["actions"]).map(DispatchToken)
 }
 
 /// The same refusals for the contents token.
@@ -343,14 +343,15 @@ pub fn parse_contents_token_answer(
     body: &[u8],
     full_name: &str,
 ) -> Result<ContentsToken, ScopedTokenError> {
-    parse_scoped(body, full_name, "contents").map(ContentsToken)
+    parse_scoped(body, full_name, &["contents"]).map(ContentsToken)
 }
 
-/// The shared check. Private: no caller names a permission.
+/// The shared check. Private: no caller names a permission. Each of `required`
+/// must be `write`, and nothing else but `metadata: read` may be there.
 fn parse_scoped(
     body: &[u8],
     full_name: &str,
-    permission: &str,
+    required: &[&str],
 ) -> Result<String, DispatchTokenError> {
     let answer: DispatchAnswer =
         serde_json::from_slice(body).map_err(|_| DispatchTokenError::Malformed)?;
@@ -359,9 +360,11 @@ fn parse_scoped(
     }
     let too_wide = DispatchTokenError::TooWide;
     let permissions = answer.permissions.ok_or(too_wide)?;
-    let has_it = permissions.get(permission).and_then(|v| v.as_str()) == Some("write");
+    let has_it = required
+        .iter()
+        .all(|p| permissions.get(*p).and_then(|v| v.as_str()) == Some("write"));
     let only_allowed = permissions.iter().all(|(name, level)| {
-        (name == permission && level.as_str() == Some("write"))
+        (required.contains(&name.as_str()) && level.as_str() == Some("write"))
             || (name == "metadata" && level.as_str() == Some("read"))
     });
     if !has_it || !only_allowed {
@@ -375,4 +378,41 @@ fn parse_scoped(
         _ => return Err(too_wide),
     }
     Ok(answer.token)
+}
+
+// ---- the per-bump token (P3-05) ----
+
+/// The body of the request for the token of one version bump: one repository,
+/// `contents: write` (the blobs, the tree, the commit and the branch) and
+/// `pull_requests: write` (the pull request). GitHub adds `metadata: read`
+/// itself.
+pub fn bump_token_request_body(repo_name: &str) -> String {
+    serde_json::json!({
+        "repositories": [repo_name],
+        "permissions": { "contents": "write", "pull_requests": "write" },
+    })
+    .to_string()
+}
+
+/// A token for one version bump. It has no `Clone`, `Debug`, `Display`,
+/// `Serialize` or `Deref`: it is built by [`parse_bump_token_answer`], used for
+/// one job and dropped.
+pub struct BumpToken(String);
+
+impl BumpToken {
+    /// The token text, for the `Authorization` header of one job only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Reads the answer to the bump token request. It fails closed unless the
+/// permissions are exactly `contents: write` and `pull_requests: write` (and
+/// optionally `metadata: read`), the selection is `selected` and the one
+/// repository is `full_name` (ASCII case-insensitive).
+pub fn parse_bump_token_answer(
+    body: &[u8],
+    full_name: &str,
+) -> Result<BumpToken, ScopedTokenError> {
+    parse_scoped(body, full_name, &["contents", "pull_requests"]).map(BumpToken)
 }

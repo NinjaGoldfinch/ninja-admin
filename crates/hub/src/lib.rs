@@ -6,6 +6,7 @@ pub mod auth;
 pub mod base64;
 pub mod board;
 pub mod build_info;
+pub mod bump_edit;
 pub mod collectors;
 pub mod config;
 pub mod db;

@@ -450,8 +450,12 @@ After: P3-03. Checked by: the gate.
 
 ## P3-05 The bump pull request
 
-After: P3-03, O6. Checked by: the owner. The workflow itself lands in each
-service's repository.
+After: P3-03, O6. Checked by: the owner. Sam chose on 2026-12-17 (O6) that the
+hub opens the bump pull request itself through its GitHub App, with no
+`release-prep.yml` in the service repositories. Part 1 (the text edits, the
+`release.bump_files` key and the bump token's request and check) is in
+`crates/hub/src/bump_edit.rs`; the route, the table, the follower and the page
+come in the next two tasks.
 
 - [ ] The panel can start the version-bump pull request for a service and shows
       its state.

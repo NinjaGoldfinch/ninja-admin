@@ -1,0 +1,42 @@
+version = 1
+revision = 5
+requires-python = ">=3.13"
+
+[manifest]
+members = ["kage-api"]
+
+[[package]]
+name = "alpha-lib"
+version = "0.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "beta-lib" },
+]
+
+[[package]]
+name = "kage-api"
+version = "0.6.0"
+source = { editable = "." }
+dependencies = [
+    { name = "alpha-lib" },
+    { name = "beta-lib" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "beta-lib" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "alpha-lib", specifier = ">=1.0" },
+    { name = "beta-lib", specifier = ">=0.6" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "beta-lib", specifier = ">=0.6" }]
+
+[[package]]
+name = "zeta-lib"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }

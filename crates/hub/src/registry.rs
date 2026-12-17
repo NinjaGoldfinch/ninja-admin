@@ -55,6 +55,11 @@ pub struct ReleaseConfig {
     /// set. Absent: the hub offers no alpha for the service.
     #[serde(default)]
     pub prerelease: Option<PrereleaseConfig>,
+    /// The other files a version bump changes with the version file (P3-05):
+    /// a lock file or an OpenAPI document. Absent or empty: only the version
+    /// file changes. An older hub refuses the key.
+    #[serde(default)]
+    pub bump_files: Vec<crate::bump_edit::BumpFile>,
 }
 
 /// The workflow the hub starts to ask for an alpha, and the boolean input
@@ -604,6 +609,47 @@ pub fn validate(services: &[Service]) -> Result<(), String> {
                 return Err(format!(
                     "{label}: release.prerelease.workflow must not be the deploy.workflow"
                 ));
+            }
+        }
+        if let Some(r) = s.release.as_ref().filter(|r| !r.bump_files.is_empty()) {
+            use crate::bump_edit::{BUMP_FILES_MAX, BumpKind};
+            use crate::version_file::VersionKind;
+            let files = &r.bump_files;
+            if files.len() > BUMP_FILES_MAX {
+                return Err(format!(
+                    "{label}: release.bump_files has more than {BUMP_FILES_MAX} entries"
+                ));
+            }
+            for (j, f) in files.iter().enumerate() {
+                let n = j + 1;
+                if files[..j].iter().any(|g| g.path == f.path) {
+                    return Err(format!(
+                        "{label}: release.bump_files entry {n} repeats an earlier path"
+                    ));
+                }
+                if f.path.as_str() == r.version_file.path.as_str() {
+                    return Err(format!(
+                        "{label}: release.bump_files entry {n} must not be the version_file.path"
+                    ));
+                }
+                let needs = match f.kind {
+                    BumpKind::CargoLock => Some(VersionKind::Cargo),
+                    BumpKind::UvLock => Some(VersionKind::Pyproject),
+                    BumpKind::Openapi => None,
+                };
+                if needs.is_some_and(|k| k != r.version_file.kind) {
+                    return Err(format!(
+                        "{label}: release.bump_files entry {n} has a kind that does not go with the version_file kind"
+                    ));
+                }
+                if files[..j]
+                    .iter()
+                    .any(|g| g.kind == f.kind && f.kind != BumpKind::Openapi)
+                {
+                    return Err(format!(
+                        "{label}: release.bump_files entry {n} repeats an earlier kind"
+                    ));
+                }
             }
         }
         if let Some(d) = &s.deploy {

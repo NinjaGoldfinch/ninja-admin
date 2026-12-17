@@ -51,6 +51,21 @@ pub struct ReleaseConfig {
     /// Default `Cargo.toml`, `cargo`. There is no "none".
     #[serde(default)]
     pub version_file: crate::version_file::VersionFile,
+    /// The workflow that makes a pre-release when run with one boolean input
+    /// set. Absent: the hub offers no alpha for the service.
+    #[serde(default)]
+    pub prerelease: Option<PrereleaseConfig>,
+}
+
+/// The workflow the hub starts to ask for an alpha, and the boolean input
+/// that makes it publish.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrereleaseConfig {
+    /// A bare workflow file name, `*.yml` or `*.yaml`.
+    pub workflow: String,
+    /// The input's plain name.
+    pub input: String,
 }
 
 /// How the service is deployed.
@@ -501,6 +516,19 @@ fn valid_workflow(file: &str) -> bool {
         && !file.starts_with('.')
 }
 
+/// A workflow input name: 1 to 100 ASCII letters, digits, `_` and `-`,
+/// starting with a letter or `_`.
+pub fn valid_input(name: &str) -> bool {
+    (1..=100).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+}
+
 /// Checks the services. Errors name a key and never echo a value.
 pub fn validate(services: &[Service]) -> Result<(), String> {
     let mut seen: Vec<&str> = Vec::new();
@@ -559,6 +587,23 @@ pub fn validate(services: &[Service]) -> Result<(), String> {
                         "{label}: release.required_checks entry {n} repeats an earlier one"
                     ));
                 }
+            }
+        }
+        if let Some(p) = s.release.as_ref().and_then(|r| r.prerelease.as_ref()) {
+            if !valid_workflow(&p.workflow) {
+                return Err(format!(
+                    "{label}: release.prerelease.workflow must be a bare .yml or .yaml file name"
+                ));
+            }
+            if !valid_input(&p.input) {
+                return Err(format!(
+                    "{label}: release.prerelease.input must be a plain input name"
+                ));
+            }
+            if s.deploy.as_ref().is_some_and(|d| d.workflow == p.workflow) {
+                return Err(format!(
+                    "{label}: release.prerelease.workflow must not be the deploy.workflow"
+                ));
             }
         }
         if let Some(d) = &s.deploy {

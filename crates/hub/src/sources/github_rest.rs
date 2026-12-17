@@ -432,10 +432,20 @@ pub struct DispatchRequest<'a> {
     pub workflow: &'a str,
     /// The branch to run on.
     pub git_ref: &'a str,
-    pub env: &'a str,
-    pub version: &'a str,
-    /// Sent as the `break_glass` input only when it is `Some`.
-    pub break_glass: Option<&'a str>,
+    pub inputs: DispatchInputs<'a>,
+}
+
+/// The inputs a dispatch sends.
+pub enum DispatchInputs<'a> {
+    /// A deploy: `env` and `version`, and `break_glass` only when it is `Some`.
+    Deploy {
+        env: &'a str,
+        version: &'a str,
+        break_glass: Option<&'a str>,
+    },
+    /// One boolean input set to true. It is sent as the string "true", as
+    /// `workflow_dispatch` takes every input.
+    Flag { name: &'a str },
 }
 
 /// The run GitHub says it started.
@@ -482,12 +492,26 @@ pub fn dispatch_path(repo: &str, workflow: &str) -> Result<String, SourceError> 
 /// The dispatch body: `ref`, `inputs` and `return_run_details`, and nothing else.
 pub fn dispatch_body(req: &DispatchRequest<'_>) -> Result<String, SourceError> {
     check_ref(req.git_ref)?;
-    check_env(req.env)?;
     let mut inputs = serde_json::Map::new();
-    inputs.insert("env".into(), req.env.into());
-    inputs.insert("version".into(), req.version.into());
-    if let Some(reason) = req.break_glass {
-        inputs.insert("break_glass".into(), reason.into());
+    match &req.inputs {
+        DispatchInputs::Deploy {
+            env,
+            version,
+            break_glass,
+        } => {
+            check_env(env)?;
+            inputs.insert("env".into(), (*env).into());
+            inputs.insert("version".into(), (*version).into());
+            if let Some(reason) = break_glass {
+                inputs.insert("break_glass".into(), (*reason).into());
+            }
+        }
+        DispatchInputs::Flag { name } => {
+            if !crate::registry::valid_input(name) {
+                return Err(bad_name());
+            }
+            inputs.insert((*name).into(), "true".into());
+        }
     }
     Ok(serde_json::json!({
         "ref": req.git_ref,
@@ -521,6 +545,8 @@ pub fn parse_dispatch_answer(status: u16, body: &[u8]) -> Result<DispatchedRun, 
 pub struct RunInfo {
     pub status: String,
     pub conclusion: Option<String>,
+    /// The commit the run built, when GitHub gave a full commit id.
+    pub head_sha: Option<String>,
 }
 
 /// One job of a run.
@@ -552,6 +578,7 @@ pub fn parse_run(body: &[u8]) -> Result<RunInfo, SourceError> {
     Ok(RunInfo {
         status: text_of(&v, "status").ok_or_else(|| SourceError::Malformed("run".into()))?,
         conclusion: text_of(&v, "conclusion"),
+        head_sha: text_of(&v, "head_sha").filter(|s| super::github::is_full_commit_id(s)),
     })
 }
 
@@ -688,6 +715,8 @@ pub enum WriteError {
     },
     /// A name that cannot be put in a path. Nothing was sent.
     BadName,
+    /// GitHub refused the ref because a repository rule (a ruleset) blocks it.
+    RefRuleset(u16),
 }
 
 /// A tag that exists: the id of its tag object.
@@ -787,6 +816,20 @@ pub fn ref_answer_matches(body: &[u8], tag: &str, tag_object: &str) -> bool {
 }
 
 /// Whether a 422 answer to the ref request is the one for an existing ref.
+/// Whether a 4xx answer to a ref create is a rule violation: the JSON
+/// `message` starts with `Repository rule violations found`. The text is only
+/// compared, never kept.
+pub fn ruleset_answer(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(|m| m.starts_with("Repository rule violations found"))
+        })
+        .unwrap_or(false)
+}
+
 pub fn ref_exists_answer(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()

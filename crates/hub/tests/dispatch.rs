@@ -16,7 +16,9 @@ use hub::deploy_checks::Refusal;
 use hub::sources::SourceError;
 use hub::sources::github::StatusState;
 use hub::sources::github_app::{AppKey, GitHubApp};
-use hub::sources::github_rest::{DispatchError, DispatchRequest, DispatchedRun, Transport};
+use hub::sources::github_rest::{
+    DispatchError, DispatchInputs, DispatchRequest, DispatchedRun, Transport,
+};
 use hub::sources::https::{HttpsTransport, RawAnswer, Wire};
 use serde_json::{Value, json};
 
@@ -1098,9 +1100,11 @@ fn request(break_glass: Option<&str>) -> DispatchRequest<'_> {
         repo: "NinjaGoldfinch/riot-proxy",
         workflow: "deploy.yml",
         git_ref: "main",
-        env: "prod",
-        version: "v1.4.0",
-        break_glass,
+        inputs: DispatchInputs::Deploy {
+            env: "prod",
+            version: "v1.4.0",
+            break_glass,
+        },
     }
 }
 
@@ -1340,4 +1344,85 @@ async fn the_follower_leaves_a_dispatch_in_flight_alone() {
     let again = r.post(&body).await;
     assert_eq!((again.status, again.text()), (first.status, first.text()));
     assert_eq!(r.backend.dispatches().len(), 1);
+}
+
+// ---- the flag form of the inputs (alpha builds) ----
+
+#[test]
+fn the_deploy_body_is_exactly_this_text() {
+    let body = hub::sources::github_rest::dispatch_body(&request(None)).unwrap();
+    assert_eq!(
+        body,
+        r#"{"inputs":{"env":"prod","version":"v1.4.0"},"ref":"main","return_run_details":true}"#
+    );
+    let body = hub::sources::github_rest::dispatch_body(&request(Some("a reason"))).unwrap();
+    assert_eq!(
+        body,
+        r#"{"inputs":{"break_glass":"a reason","env":"prod","version":"v1.4.0"},"ref":"main","return_run_details":true}"#
+    );
+}
+
+fn flag(name: &str) -> DispatchRequest<'_> {
+    DispatchRequest {
+        repo: "NinjaGoldfinch/kage-recorder",
+        workflow: "ci.yml",
+        git_ref: "main",
+        inputs: DispatchInputs::Flag { name },
+    }
+}
+
+#[test]
+fn the_flag_body_is_the_ref_the_one_input_as_a_string_and_the_run_details() {
+    let body = hub::sources::github_rest::dispatch_body(&flag("publish_release")).unwrap();
+    assert_eq!(
+        body,
+        r#"{"inputs":{"publish_release":"true"},"ref":"main","return_run_details":true}"#
+    );
+    for bad in ["", "1x", "a b", "a\"b", "a/b", &"x".repeat(101)] {
+        assert!(
+            hub::sources::github_rest::dispatch_body(&flag(bad)).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_flag_dispatch_asks_for_actions_write_on_the_one_repository() {
+    let one = token_answer(
+        json!({"actions": "write"}),
+        Some("selected"),
+        json!([{"name": "kage-recorder", "full_name": "NinjaGoldfinch/kage-recorder"}]),
+    );
+    let (t, wire) = transport(vec![raw(201, &one), raw(200, FIXTURE_DISPATCH)]);
+    let run = t.dispatch(&flag("publish_release")).await.unwrap();
+    assert_eq!(run, DispatchedRun { run_id: 7000 });
+    let sent = wire.sent.lock().unwrap().clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent[0].body).unwrap(),
+        json!({"repositories": ["kage-recorder"], "permissions": {"actions": "write"}})
+    );
+    assert_eq!(
+        sent[1].uri,
+        "https://api.github.com/repos/NinjaGoldfinch/kage-recorder/actions/workflows/ci.yml/dispatches"
+    );
+    assert_eq!(sent[1].auth, format!("Bearer {MARKER}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent[1].body).unwrap(),
+        json!({"ref": "main", "inputs": {"publish_release": "true"}, "return_run_details": true})
+    );
+}
+
+#[tokio::test]
+async fn a_flag_dispatch_refuses_a_token_for_other_repositories() {
+    let wide = token_answer(
+        json!({"actions": "write"}),
+        Some("selected"),
+        json!([{"name": "kage-recorder", "full_name": "NinjaGoldfinch/kage-recorder"}, {"name": "other", "full_name": "NinjaGoldfinch/other"}]),
+    );
+    let (t, wire) = transport(vec![raw(201, &wide)]);
+    assert_eq!(
+        t.dispatch(&flag("publish_release")).await.unwrap_err(),
+        DispatchError::TokenTooWide
+    );
+    assert_eq!(wire.sent.lock().unwrap().len(), 1);
 }

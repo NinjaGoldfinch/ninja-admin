@@ -372,7 +372,7 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_eight_are_unchanged_and_migration_nine_is_the_releases() {
+fn entries_one_to_nine_are_unchanged_and_migration_ten_is_the_prereleases() {
     // The digests of entries 1 to 7 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
@@ -383,7 +383,7 @@ fn entries_one_to_eight_are_unchanged_and_migration_nine_is_the_releases() {
         "d530efeaef9a74f628300239d3accc8ceea5a4ad995c6198952eccfa97ab7dd7",
         "fc9573d0934c06b9b3649bd97fa1687f573fe062a9e66ec6949b7db027cfd350",
     ];
-    assert_eq!(MIGRATIONS.len(), 9);
+    assert_eq!(MIGRATIONS.len(), 10);
     let have: Vec<String> = MIGRATIONS[..7].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
@@ -392,6 +392,12 @@ fn entries_one_to_eight_are_unchanged_and_migration_nine_is_the_releases() {
     assert!(MIGRATIONS[6].starts_with("CREATE TABLE storage_rollups "));
     assert!(MIGRATIONS[7].starts_with("CREATE TABLE traffic_rollups "));
     assert!(MIGRATIONS[8].starts_with("CREATE TABLE releases "));
+    assert!(MIGRATIONS[9].starts_with("CREATE TABLE prereleases "));
+    assert_eq!(
+        sha256_hex_of(MIGRATIONS[8]),
+        "e348a6ec990fcec735cba0cb84706dfdc7ea18f2d67e1db8bac0530c1fad4584",
+        "migration 9 changed"
+    );
     // Entry 8's digest, computed from main before migration 9 was added.
     assert_eq!(
         sha256_hex_of(MIGRATIONS[7]),
@@ -441,7 +447,7 @@ fn migration_nine_applies_on_a_version_eight_file_and_keeps_the_rollups() {
         .unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 9);
+    assert_eq!(db.schema_version().unwrap(), MIGRATIONS.len() as i64);
     let c = Connection::open(&path).unwrap();
     let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(n("SELECT count(*) FROM storage_rollups"), 1);
@@ -897,5 +903,93 @@ fn the_outbox_table_refuses_rows_that_break_its_checks() {
     assert!(
         update("UPDATE discord_outbox SET outcome = 'given_up', done_at_ms = 5 WHERE id = 1")
             .is_ok()
+    );
+}
+
+// ---- migration 10: the prereleases table ----
+
+#[test]
+fn the_prereleases_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_prereleases_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let c40 = "ab".repeat(20);
+    let insert = |id: &str, service: &str, commit: &str, version: &str, state: &str| {
+        c.execute(
+            "INSERT INTO prereleases (request_id, service, commit_id, version, state, \
+             created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1)",
+            rusqlite::params![id, service, commit, version, state],
+        )
+    };
+    let id = |n: u32| format!("req-{n:016}");
+    assert!(insert(&id(1), "svc", &c40, "0.1.0", "refused").is_ok());
+    assert!(insert(&id(1), "svc", &c40, "0.1.0", "refused").is_err());
+    assert!(insert("short", "svc", &c40, "0.1.0", "refused").is_err());
+    assert!(insert(&id(2), "", &c40, "0.1.0", "refused").is_err());
+    assert!(insert(&id(2), "svc", &"AB".repeat(20), "0.1.0", "refused").is_err());
+    assert!(insert(&id(2), "svc", &"ab".repeat(19), "0.1.0", "refused").is_err());
+    assert!(insert(&id(2), "svc", &c40, "", "refused").is_err());
+    assert!(insert(&id(2), "svc", &c40, &"1".repeat(65), "refused").is_err());
+    assert!(insert(&id(2), "svc", &c40, "0.1.0", "done").is_err());
+    for state in ["published", "not_published", "failed", "lost"] {
+        assert!(
+            insert(&id(3), "svc", &c40, "0.1.0", state).is_ok(),
+            "{state}"
+        );
+        c.execute("DELETE FROM prereleases WHERE request_id = ?1", [id(3)])
+            .unwrap();
+    }
+    // One live row for a service, in any of the four live states.
+    assert!(insert(&id(4), "svc", &c40, "0.1.0", "waiting").is_ok());
+    for state in ["dispatching", "queued", "waiting", "running"] {
+        assert!(
+            insert(&id(5), "svc", &c40, "0.1.0", state).is_err(),
+            "{state}"
+        );
+    }
+    assert!(insert(&id(5), "other", &c40, "0.1.0", "running").is_ok());
+    let update = |sql: &str| c.execute(sql, []);
+    assert!(update("UPDATE prereleases SET run_id = 0 WHERE request_id = 'x'").is_ok());
+    assert!(update("UPDATE prereleases SET run_id = 0").is_err());
+    assert!(update("UPDATE prereleases SET passes = -1").is_err());
+    assert!(update("UPDATE prereleases SET misses = -1").is_err());
+    assert!(update("UPDATE prereleases SET tag = ''").is_err());
+    assert!(update("UPDATE prereleases SET prior_tag = ''").is_err());
+    assert!(update("UPDATE prereleases SET run_commit_id = 'zz'").is_err());
+    assert!(
+        update(&format!(
+            "UPDATE prereleases SET answer_body = '{}'",
+            "x".repeat(1025)
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn prerelease_rows_are_recovered_and_the_old_ones_pruned() {
+    let db = Db::open(&common::test_dir("db_prereleases_prune").join("hub.sqlite3")).unwrap();
+    let c40 = "ab".repeat(20);
+    let id = |n: u32| format!("req-{n:016}");
+    let new = |n: u32, now: u64| {
+        db.prerelease_insert(&id(n), "svc", &c40, "0.1.0", None, None, now)
+            .unwrap()
+    };
+    use hub::release::prerelease::PreInserted;
+    assert!(matches!(new(1, 1_000), PreInserted::New));
+    assert!(matches!(new(2, 1_001), PreInserted::Live));
+    assert!(matches!(new(1, 1_002), PreInserted::Repeat(_)));
+    assert_eq!(db.prerelease_recover(2_000).unwrap(), 1);
+    let row = db.prerelease_get(&id(1)).unwrap().unwrap();
+    assert_eq!(row.state, "lost");
+    assert_eq!(row.answer_status, Some(502));
+    assert!(db.prerelease_live().unwrap().is_empty());
+    // A final row older than 90 days goes with the next insert.
+    let later = 100 * 24 * 60 * 60 * 1000;
+    assert!(matches!(new(3, later), PreInserted::New));
+    assert!(db.prerelease_get(&id(1)).unwrap().is_none());
+    assert_eq!(
+        db.prerelease_latest("svc").unwrap().unwrap().request_id,
+        id(3)
     );
 }

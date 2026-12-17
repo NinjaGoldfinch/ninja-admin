@@ -428,21 +428,58 @@ version of the tag:
 | `riot-proxy` | `release = { required_checks = ["<CI_CHECK_NAME>"] }` (read the name from the commit's checks page; the default `Cargo.toml`, `cargo` fits) |
 | `ninjagoldfinch-lol` | `release = { version_file = { path = "package.json", kind = "npm" } }` (its root `package.json` holds the version; it has no release workflow, so no GitHub release appears and notes stay pending until they are given up after 24 hours) |
 | `kage-api` | `release = { required_checks = ["check"], version_file = { path = "pyproject.toml", kind = "pyproject" } }` (a Python service: its version is `version` in the `[project]` table of `pyproject.toml`, and its CI gate is the job `check`. Its own build reads the version line by line, so the line must stay in the plain form `version = "X.Y.Z"` directly under `[project]`. `uv.lock` is not read here, but main's `check` fails when `uv.lock` does not match) |
-| `kage-recorder` | `release = { required_checks = ["Version", "Test (windows-latest)", "Third-party notices", "Build (windows-latest)", "Build (windows-latest, devtools)"], version_file = { path = "package.json", kind = "npm" } }` (these are the check runs that its CI starts on a push to main) |
+| `kage-recorder` | `release = { required_checks = ["Version", "Test (windows-latest)", "Third-party notices", "Build (windows-latest)", "Build (windows-latest, devtools)"], version_file = { path = "package.json", kind = "npm" }, prerelease = { workflow = "ci.yml", input = "publish_release" } }` (these are the check runs that its CI starts on a push to main; `prerelease` is the manual run of `ci.yml` with `publish_release` true, which makes an alpha) |
 
 Check the result with `ninja-admin-hub --check`: it prints `release signing key
 set (SHA256:...)` and `release tagger set`, never the name or the email.
 Without the key and the table every release answers `signing_not_set`.
 
-Things to know. The panel makes stable versions only. `kage-recorder`'s stable
+Alpha builds. A service opts in with `prerelease = { workflow = "ci.yml",
+input = "publish_release" }` in its `release` table: a bare workflow file name
+(not the deploy workflow) and the plain name of a boolean input. Without it the
+hub offers no alpha. The hub never makes a pre-release tag: it runs that
+workflow on the default branch with the input set to true, using a token made
+for that one dispatch (one repository, Actions write; the GitHub App already
+has Actions read and write from P2), and follows the run. The workflow names the
+alpha and makes its tag and release. The hub can start an alpha and follow it
+now (`POST /api/releases/prerelease`); the button on the Releases page comes
+with the next task, so there is nothing to press in the panel yet. This version
+adds a table (migration 10): copy the database first, as step 1 says. An older
+hub refuses the `prerelease` key, so remove it before you roll back.
+
+Limits of alphas, said plainly:
+
+- GitHub runs the branch, not a commit. If main moves between the hub's read and
+  the dispatch, CI builds the newer commit; the hub reads the run's commit and
+  says so.
+- A manual run adds its check runs to the commit. While an alpha run is going,
+  the commit's checks are pending, so a stable release of it is refused until
+  the run ends. After a failed alpha run the commit's checks are failed: a
+  stable release and another alpha of that commit are refused until that run's
+  failed jobs are re-run green on GitHub, or main moves. The hub cannot re-run
+  jobs.
+- Publishing a commit that already has its alpha builds it again and replaces
+  that alpha's files. `kage-recorder`'s own tool refuses this; its CI allows it,
+  and so does the hub.
+- Releasing stable X.Y.Z leaves alphas refused (`already_released`) until the
+  version file declares the next version.
+- Not proved against GitHub yet: the text and status of GitHub's answer when a
+  ruleset refuses a tag; that `kage-recorder`'s `release` environment accepts
+  the App's dispatch (if it asks for a reviewer the run waits, and the hub shows
+  `waiting`); and that a boolean input takes the string "true" from an App
+  token as it does from the `gh` tool.
+
+Things to know. The panel makes stable versions, and (with the key above) asks
+for alphas. `kage-recorder`'s stable
 release is the panel's signed tag: its CI publishes a release when a pushed
 `vX.Y.Z` tag equals the version in `package.json`. The panel ignores its alpha
-tags, and publishing alphas is a separate action coming in a later task.
+tags when it finds the latest stable.
 `kage-recorder` has a tag ruleset named `release tags` that lets only
 repository admins create a stable `v*` tag. Before its first release from the
 panel, add the hub's GitHub App to that ruleset's bypass list (repository
 Settings, Rules, Rulesets). Until then GitHub refuses the tag and no release is
-made. This has not been tried yet. A tag made with an App token does start the release
+made; the panel says "GitHub refused the tag: a ruleset blocks it" (the answer
+is `ref_refused` with `reason: "ruleset"`). This has not been tried yet. A tag made with an App token does start the release
 workflow. If you add a tag ruleset later, it must let the App create `v*`
 tags. A ruleset on the default branches and on `v*` tags is also the way to
 narrow what a contents-write token could do.

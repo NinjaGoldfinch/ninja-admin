@@ -21,7 +21,10 @@ use crate::deploy_checks::Refusal as DeployRefusal;
 use crate::sources::github::DeploymentState;
 
 /// How long the two GitHub reads may take together before the stages they feed
-/// are `unknown`.
+/// are `unknown`. It is shorter than `READ_LIMIT` on purpose: that limit
+/// bounds the whole preview, so a slow follow read only leaves its stages
+/// `unknown` and the preview still answers. With one 20 s limit, a stuck
+/// follow read would make the whole preview `github_unavailable`.
 const FOLLOW_READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// What is kept once a release is success-final: the run completed with
@@ -368,10 +371,12 @@ impl Release {
         let both = async {
             tokio::join!(
                 timed(
+                    "workflow_runs",
                     "/repos/{owner}/{repo}/actions/workflows/{workflow}/runs",
                     backend.workflow_runs(repo, &release.workflow, commit)
                 ),
                 timed(
+                    "release_by_tag",
                     "/repos/{owner}/{repo}/releases/tags/{tag}",
                     backend.release_by_tag(repo, tag)
                 ),

@@ -755,10 +755,11 @@ impl Release {
         let repo = service.repo.as_str();
         let (head, tags) = tokio::join!(
             timed(
+                "default_head",
                 "/repos/{owner}/{repo}/branches/{branch}",
                 backend.default_head(repo)
             ),
-            timed("/repos/{owner}/{repo}/tags", backend.tags(repo)),
+            timed("tags", "/repos/{owner}/{repo}/tags", backend.tags(repo)),
         );
         let BranchHead {
             branch,
@@ -766,14 +767,17 @@ impl Release {
         } = head?;
         let (runs, statuses, file) = tokio::join!(
             timed(
+                "check_runs",
                 "/repos/{owner}/{repo}/commits/{ref}/check-runs",
                 backend.check_runs(repo, &head)
             ),
             timed(
+                "ref_statuses",
                 "/repos/{owner}/{repo}/commits/{ref}/status",
                 backend.ref_statuses(repo, &head)
             ),
             timed(
+                "file_at",
                 "/repos/{owner}/{repo}/contents/{path}",
                 backend.file_at(repo, release.version_file.path.as_str(), &head)
             ),

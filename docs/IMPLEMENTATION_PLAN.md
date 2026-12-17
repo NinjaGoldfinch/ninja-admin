@@ -273,7 +273,7 @@ gate.
 - [x] A service whose contract `status` reports a version that differs from
       GitHub's deployment history against any configured environment is marked
       "mismatch". A service with no contract yet is never marked.
-- [x] The Release and deploy page shows the board and has no buttons yet.
+- [x] The Deploys screen (now the Release and deploy page) shows the board and has no buttons yet.
 
 ## P1-06 Hosts
 

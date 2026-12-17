@@ -66,6 +66,7 @@ import {
 	type ReleaseCard,
 	refRefusedText,
 	releaseReasonText,
+	TOO_MANY_TEXT,
 } from "./releases";
 import type { CredentialsLike } from "./signin";
 import { STEP_UP_TEXT, withStepUp } from "./stepup";
@@ -174,10 +175,10 @@ const rows = $derived(deployRows(view.items));
 const runs = $derived(runsFor(view.items));
 const services = $derived(rows.map((r) => r.service));
 
-// Each service on the board is asked once, up to LOADS_AT_ONCE at a time. The
-// hub has no list of the services that have a release table, so the ones that
-// answer no_release show "Not released from the panel." in place of the panel.
-// Nothing is read before the section is first opened.
+// Each service on the board is asked once, up to LOADS_AT_ONCE at a time.
+// The hub has no list of the services that have a release table, so the ones
+// that answer no_release show "Not released from the panel." in place of the
+// panel. Nothing is read before the section is first opened.
 let opened = $state(false);
 $effect(() => {
 	if (active) opened = true;
@@ -384,7 +385,9 @@ async function load(service: string, fresh = false): Promise<void> {
 		const text =
 			r.kind === "refused"
 				? previewReasonText(r.error)
-				: "No answer from the hub.";
+				: r.kind === "limited"
+					? TOO_MANY_TEXT
+					: "No answer from the hub.";
 		const at = readAt[service];
 		cards[service] = {
 			status: prev === null ? "failed" : "ready",
@@ -525,8 +528,10 @@ async function send(service: string, id: string) {
 	if (r.kind === "signed_out") {
 		onsignedout();
 	} else if (r.kind === "tagged") {
-		// The tag from the answer only when it is the one that was sent.
-		a.tag = r.tag === a.version && r.commit === a.commit ? r.tag : a.version;
+		// The tag shown is always the version that was sent.
+		a.tag = a.version;
+		// The notes went with this tag; the next release must not send them again.
+		notes[service] = "";
 		a.phase = "tagged";
 		a.body = null;
 		a.json = null;
@@ -542,9 +547,11 @@ async function send(service: string, id: string) {
 		} else {
 			end(service, releaseReasonText(r.maybeCreated ? "ref_unknown" : r.error));
 		}
-	} else if (r.kind === "no_answer") {
+	} else if (r.kind === "no_answer" || r.kind === "limited") {
+		// A bare 429 keeps the request id, as no answer does: it does not prove
+		// that the first send did nothing.
 		a.phase = "no_answer";
-		a.note = NO_ANSWER_TEXT;
+		a.note = r.kind === "limited" ? TOO_MANY_TEXT : NO_ANSWER_TEXT;
 	} else {
 		end(service, RELEASE_STEP_UP_TEXT.still_needed);
 	}
@@ -694,9 +701,11 @@ async function sendAlpha(service: string, id: string) {
 		} else {
 			endAlpha(service, alphaReasonText(r.error));
 		}
-	} else if (r.kind === "no_answer") {
+	} else if (r.kind === "no_answer" || r.kind === "limited") {
+		// A bare 429 keeps the request id, as no answer does: it does not prove
+		// that the first send did nothing.
 		a.phase = "no_answer";
-		a.note = ALPHA_NO_ANSWER_TEXT;
+		a.note = r.kind === "limited" ? TOO_MANY_TEXT : ALPHA_NO_ANSWER_TEXT;
 	} else {
 		endAlpha(service, ALPHA_STEP_UP_TEXT.still_needed);
 	}
@@ -894,9 +903,11 @@ async function sendBump(service: string, id: string) {
 		} else {
 			endBump(service, bumpReasonText(r.error), { branchLeft });
 		}
-	} else if (r.kind === "no_answer") {
+	} else if (r.kind === "no_answer" || r.kind === "limited") {
+		// A bare 429 keeps the request id, as no answer does: it does not prove
+		// that the first send did nothing.
 		a.phase = "no_answer";
-		a.note = BUMP_NO_ANSWER_TEXT;
+		a.note = r.kind === "limited" ? TOO_MANY_TEXT : BUMP_NO_ANSWER_TEXT;
 	} else {
 		endBump(service, BUMP_STEP_UP_TEXT.still_needed);
 	}

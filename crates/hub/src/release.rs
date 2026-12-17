@@ -808,15 +808,18 @@ struct Reads {
     bumps: Vec<FileAt>,
 }
 
-/// One GitHub read, with its time in a debug line. `shape` is a fixed path
-/// template: no token, ref, version or query value is ever logged.
+/// One GitHub read, with its time in a debug line. `read` is the fixed name of
+/// the backend method and holds no value, and `shape` is a fixed path template:
+/// no token, ref, version or query value is ever logged.
 async fn timed<T>(
+    read: &'static str,
     shape: &'static str,
     fut: Fut<'_, Result<T, SourceError>>,
 ) -> Result<T, SourceError> {
     let start = tokio::time::Instant::now();
     let r = fut.await;
     tracing::debug!(
+        read,
         path = shape,
         ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         ok = r.is_ok(),
@@ -907,7 +910,8 @@ impl Release {
     /// The reads both the preview and the POST make, for one commit (`None`:
     /// the head of the default branch). All of them are GETs. They run in two
     /// rounds: the default head with the tags, then the rest, which need the
-    /// head and the branch. With `preview` the version file and the commits
+    /// head and the branch. When either of the first two fails, no read of the
+    /// second round is made. With `preview` the version file and the commits
     /// since the latest stable tag are read in the second round too. Errors
     /// are taken in the order a one-by-one read would meet them.
     async fn read_for(
@@ -919,38 +923,44 @@ impl Release {
         let repo = service.repo.as_str();
         let (head, tags) = tokio::join!(
             timed(
+                "default_head",
                 "/repos/{owner}/{repo}/branches/{branch}",
                 backend.default_head(repo)
             ),
-            timed("/repos/{owner}/{repo}/tags", backend.tags(repo)),
+            timed("tags", "/repos/{owner}/{repo}/tags", backend.tags(repo)),
         );
         let BranchHead {
             branch,
             commit: head,
         } = head?;
         let commit = commit.map_or_else(|| head.clone(), str::to_string);
+        // The tags error is taken here, before the second round makes any read.
+        let tags = tags?;
         let latest = preview.and_then(|p| {
-            let tags = tags.as_ref().ok()?;
-            release_rules::stable_tags(&p.tag_pattern, tags)
+            release_rules::stable_tags(&p.tag_pattern, &tags)
                 .first()
                 .map(|t| t.name.clone())
         });
         let (compared, runs, statuses, file, since, bumps) = tokio::join!(
             timed(
+                "compare",
                 "/repos/{owner}/{repo}/compare/{base}...{head}",
                 backend.compare(repo, &branch, &commit)
             ),
             timed(
+                "check_runs",
                 "/repos/{owner}/{repo}/commits/{ref}/check-runs",
                 backend.check_runs(repo, &commit)
             ),
             timed(
+                "ref_statuses",
                 "/repos/{owner}/{repo}/commits/{ref}/status",
                 backend.ref_statuses(repo, &commit)
             ),
             async {
                 match preview {
                     Some(p) => timed(
+                        "file_at",
                         "/repos/{owner}/{repo}/contents/{path}",
                         backend.file_at(repo, p.version_file.path.as_str(), &commit),
                     )
@@ -962,6 +972,7 @@ impl Release {
             async {
                 match &latest {
                     Some(t) => timed(
+                        "commits_since",
                         "/repos/{owner}/{repo}/compare/{base}...{head}",
                         backend.commits_since(repo, t, &commit),
                     )
@@ -979,7 +990,6 @@ impl Release {
                 }
             },
         );
-        let tags = tags?;
         Ok(Reads {
             branch,
             head: commit,
@@ -1650,12 +1660,13 @@ impl Release {
             .backend
             .clone()
             .ok_or_else(|| SourceError::Unavailable("no backend".into()))?;
-        // The follow reads run beside the other reads, never after them.
-        let (reads, follow) = tokio::join!(
+        // The follow reads run beside the other reads, never after them. When
+        // those fail the follow is dropped, so a read of it that has not yet
+        // started is never made.
+        let (reads, follow) = tokio::try_join!(
             Self::read_for(&*backend, service, None, Some(release)),
-            self.follow_json(&*backend, service, release),
-        );
-        let reads = reads?;
+            async { Ok::<Value, SourceError>(self.follow_json(&*backend, service, release).await) },
+        )?;
         let pattern = &release.tag_pattern;
         let stable = release_rules::stable_tags(pattern, &reads.tags);
         let latest = stable.first();

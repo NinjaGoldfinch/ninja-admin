@@ -371,3 +371,27 @@ test("postBump keeps only the checked extras of a refusal", async () => {
 		branchLeft: true,
 	});
 });
+
+test("a bare 429 is limited, a 429 with an error name is refused, a bare 403 is no answer", async () => {
+	const bare = (status: number, text: string) => async () =>
+		new Response(text, { status });
+	const calls: Array<
+		(f: () => Promise<Response>) => Promise<{ kind: string }>
+	> = [
+		(f) => postRelease(releaseBody("s", "v1.0.1", SHA, "id", null), f),
+		(f) => postPrerelease(prereleaseBody("s", SHA, "id"), f),
+		(f) => postBump(bumpBody("s", "v1.0.1", SHA, "id"), f),
+		(f) => getPreview("s", f),
+	];
+	for (const call of calls) {
+		expect((await call(bare(429, ""))).kind).toBe("limited");
+		expect((await call(bare(429, "<html>Too many</html>"))).kind).toBe(
+			"limited",
+		);
+		expect((await call(bare(429, "{}"))).kind).toBe("limited");
+		expect((await call(bare(403, ""))).kind).toBe("no_answer");
+		expect((await call(bare(429, '{"error":"rate_limited"}'))).kind).toBe(
+			"refused",
+		);
+	}
+});

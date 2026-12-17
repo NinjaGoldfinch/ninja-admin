@@ -55,6 +55,7 @@ struct Fake {
     statuses: Mutex<Option<RefStatuses>>,
     file: Mutex<Result<FileAt, SourceError>>,
     read_error: Mutex<bool>,
+    tags_fail: Mutex<bool>,
     release: Mutex<Option<GhRelease>>,
     tag_ref: Mutex<Option<TagRef>>,
     create: Mutex<Result<TagMade, WriteError>>,
@@ -98,6 +99,7 @@ impl Fake {
             statuses: Mutex::new(None),
             file: Mutex::new(Ok(cargo("1.1.0"))),
             read_error: Mutex::new(false),
+            tags_fail: Mutex::new(false),
             release: Mutex::new(None),
             tag_ref: Mutex::new(None),
             create: Mutex::new(Ok(TagMade {
@@ -182,7 +184,12 @@ impl Backend for Fake {
     }
     fn tags<'a>(&'a self, _: &'a str) -> Fut<'a, Result<Vec<Tag>, SourceError>> {
         self.log("tags");
-        self.read("tags", Ok(self.tags.lock().unwrap().clone()))
+        let answer = if *self.tags_fail.lock().unwrap() {
+            Err(SourceError::Unavailable("down".into()))
+        } else {
+            Ok(self.tags.lock().unwrap().clone())
+        };
+        self.read("tags", answer)
     }
     fn compare<'a>(
         &'a self,
@@ -2635,4 +2642,53 @@ async fn a_release_that_is_published_but_whose_run_is_not_done_is_read_again() {
     r.follow("stg").await;
     r.follow("stg").await;
     assert_eq!(r.fake.count("workflow_runs"), 2);
+}
+
+#[tokio::test]
+async fn when_the_tags_read_fails_no_second_round_read_is_made() {
+    let r = Rig::follow_named("follow_tags_fail").await;
+    let ok = r.get("?service=stg&fresh=1").await;
+    let status = ok.status;
+    assert_eq!(status, StatusCode::OK);
+    assert!(r.fake.count("compare") > 0);
+    // The same answer as a failed default head gives.
+    *r.fake.read_error.lock().unwrap() = true;
+    let by_head = r.get("?service=stg&fresh=1").await;
+    *r.fake.read_error.lock().unwrap() = false;
+    *r.fake.tags_fail.lock().unwrap() = true;
+    let before = r.fake.calls().len();
+    let by_tags = r.get("?service=stg&fresh=1").await;
+    assert_eq!(by_tags.status, by_head.status);
+    assert_ne!(by_tags.status, StatusCode::OK);
+    assert_eq!(by_tags.json(), by_head.json());
+    let second_round = [
+        "compare",
+        "check_runs",
+        "ref_statuses",
+        "file_at",
+        "commits_since",
+        "bump_file_at",
+    ];
+    for c in &r.fake.calls()[before..] {
+        assert!(!second_round.contains(&c.as_str()), "{c} was read");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_first_round_starts_no_follow_read() {
+    let r = Rig::follow_named("follow_first_fail").await;
+    let c = "c".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    // A run still going is not cached, so every preview reads it again.
+    running_run(&r, &c, None);
+    let f = r.follow("stg").await;
+    assert_eq!(st(&f, "build"), "running");
+    assert_eq!(r.fake.count("workflow_runs"), 1);
+    assert_eq!(r.fake.count("release_by_tag"), 1);
+    // The first round fails: a fresh preview makes neither follow read.
+    *r.fake.read_error.lock().unwrap() = true;
+    let failed = r.get("?service=stg&fresh=1").await;
+    assert_ne!(failed.status, StatusCode::OK);
+    assert_eq!(r.fake.count("workflow_runs"), 1);
+    assert_eq!(r.fake.count("release_by_tag"), 1);
 }

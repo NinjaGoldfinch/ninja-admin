@@ -1597,3 +1597,61 @@ test("a failed reload after a 202 does not end the follow, and the button stays 
 	expect(alphaBtn()?.disabled).toBe(true);
 	await expect.poll(alphaLine, { timeout: 3000 }).toContain("queued");
 });
+
+test("a later request from another client does not revive a finished attempt", async () => {
+	const published = (extra: Record<string, unknown> = {}) =>
+		ok(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					newest: { tag: "v0.4.1-alpha.3", commit: COMMIT },
+					latest_request: PRE_REQ("published", {
+						tag: "v0.4.1-alpha.3",
+						...extra,
+					}),
+				}),
+			}),
+		);
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				published(),
+				published({ request_id: "request-id-other-device", run_id: 888 }),
+			],
+		},
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	await expect.poll(alphaLine).toContain("The alpha is published.");
+	expect(alphaBtn()?.disabled).toBe(false);
+	expect(alphaAttempt()).toBe("");
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBe(3);
+	await wait(100);
+	expect(alphaAttempt()).toBe("");
+	expect(txt(card())).not.toContain("Alpha requested");
+	expect(alphaBtn()?.disabled).toBe(false);
+});
+
+test("with no request ever shown, giving up says so", async () => {
+	const h = hub(
+		{ "ninja-admin": [ok(pv("ninja-admin")), { status: 500 }] },
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 2 });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect
+		.poll(() => card()?.querySelector("[data-alpha-waiting]"), {
+			timeout: 5000,
+		})
+		.not.toBeNull();
+	expect(txt(card()?.querySelector("[data-alpha-waiting]"))).toBe(
+		ALPHA_WAITING_TEXT,
+	);
+});

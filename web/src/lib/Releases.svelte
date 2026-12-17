@@ -297,6 +297,15 @@ async function load(service: string, fresh = false): Promise<void> {
 	if (r.kind === "ok") {
 		readAt[service] = now();
 		cards[service] = { status: "ready", preview: r.preview, text: null };
+		// Once the preview shows the request, the attempt has done its job: a
+		// later request from another client must not revive it.
+		const done = alphaAttempts[service];
+		if (
+			done?.phase === "started" &&
+			r.preview.prerelease?.latestRequest?.requestId === done.requestId
+		) {
+			delete alphaAttempts[service];
+		}
 	} else if (r.kind === "refused" && r.error === "no_release") {
 		cards[service] = { status: "hidden", preview: null, text: null };
 	} else {
@@ -887,9 +896,9 @@ function shortSha(s: string): string {
 					{#if lr.runCommit !== null && lr.runCommit !== lr.commit}
 						<p class="mt-1 text-xs text-warn" data-alpha-built-other>{builtOtherText(pr.branch, lr.runCommit)}</p>
 					{/if}
-					{#if alphaGaveUp[s]}
-						<p class="mt-1 text-xs text-warn" data-alpha-waiting>{ALPHA_WAITING_TEXT}</p>
-					{/if}
+				{/if}
+				{#if pr !== null && alphaGaveUp[s]}
+					<p class="mt-1 text-xs text-warn" data-alpha-waiting>{ALPHA_WAITING_TEXT}</p>
 				{/if}
 
 				{#if a !== undefined && a.phase === "panel"}

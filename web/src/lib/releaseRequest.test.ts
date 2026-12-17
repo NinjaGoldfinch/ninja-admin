@@ -1,6 +1,8 @@
 import { expect, test } from "vitest";
 import {
+	bumpBody,
 	getPreview,
+	postBump,
 	postPrerelease,
 	postRelease,
 	prereleaseBody,
@@ -266,4 +268,106 @@ test("postRelease keeps reason for ref_refused only when exactly ruleset", async
 	expect(
 		await post(502, { error: "tag_not_verified", reason: "unknown_key" }),
 	).toMatchObject({ reason: "unknown_key" });
+});
+
+test("bumpBody has exactly four keys", () => {
+	expect(Object.keys(bumpBody("s", "1.2.4", SHA, "id")).sort()).toEqual([
+		"commit",
+		"request_id",
+		"service",
+		"version",
+	]);
+});
+
+test("postBump sends the given text to its path", async () => {
+	const seen: { path: string; init?: RequestInit }[] = [];
+	const body = bumpBody("s", "1.2.4", SHA, "id");
+	const text = JSON.stringify(body);
+	await postBump(
+		body,
+		async (path, init) => {
+			seen.push({ path, init });
+			return new Response("{}", { status: 500 });
+		},
+		text,
+	);
+	expect(seen[0]?.path).toBe("/api/releases/bump");
+	expect(seen[0]?.init?.method).toBe("POST");
+	expect(seen[0]?.init?.body).toBe(text);
+});
+
+const bump = (status: number, body?: unknown) =>
+	postBump(bumpBody("s", "1.2.4", SHA, "id"), reply(status, body));
+
+test("postBump reads pr_number from a 201 and ignores pr_url", async () => {
+	expect(
+		await bump(201, { pr_number: 7, pr_url: "https://evil.example/x" }),
+	).toEqual({ kind: "opened", prNumber: 7 });
+	for (const n of [0, -1, 1.5, "7", null]) {
+		expect(await bump(201, { pr_number: n }), String(n)).toEqual({
+			kind: "opened",
+			prNumber: null,
+		});
+	}
+	// An unreadable 201 is still opened.
+	expect(
+		await postBump(bumpBody("s", "1.2.4", SHA, "id"), async () => {
+			return new Response("not json", { status: 201 });
+		}),
+	).toEqual({ kind: "opened", prNumber: null });
+});
+
+test("postBump answers step-up, signed-out and no answer", async () => {
+	expect(await bump(403, { error: "step_up_required" })).toEqual({
+		kind: "step_up",
+	});
+	expect(await bump(401, {})).toEqual({ kind: "signed_out" });
+	expect(
+		await postBump(bumpBody("s", "1.2.4", SHA, "id"), async () => {
+			throw new Error("net");
+		}),
+	).toEqual({ kind: "no_answer" });
+	expect(await bump(502, { error: "Bad Name" })).toEqual({ kind: "no_answer" });
+	expect(await bump(502, "x")).toEqual({ kind: "no_answer" });
+});
+
+test("postBump keeps only the checked extras of a refusal", async () => {
+	expect(
+		await bump(409, { error: "branch_exists", branch: "release-bump/v1.2.4" }),
+	).toEqual({
+		kind: "refused",
+		error: "branch_exists",
+		branchLeft: false,
+		branch: "release-bump/v1.2.4",
+	});
+	expect(
+		await bump(502, { error: "branch_refused", reason: "ruleset" }),
+	).toMatchObject({ reason: "ruleset" });
+	expect(
+		await bump(502, { error: "branch_refused", reason: "Ruleset" }),
+	).not.toHaveProperty("reason");
+	expect(await bump(409, { error: "bump_open", pr_number: 5 })).toMatchObject({
+		prNumber: 5,
+	});
+	expect(
+		await bump(409, { error: "bump_open", pr_number: 0 }),
+	).not.toHaveProperty("prNumber");
+	expect(
+		await bump(422, { error: "bump_file", path: "uv.lock" }),
+	).toMatchObject({ path: "uv.lock" });
+	expect(
+		await bump(422, { error: "bump_file", path: "x".repeat(201) }),
+	).not.toHaveProperty("path");
+	// No step, branch left.
+	expect(
+		await bump(502, {
+			error: "bump_unknown",
+			message: "evil",
+			branch_left: true,
+		}),
+	).toEqual({
+		kind: "refused",
+		error: "bump_unknown",
+		branchLeft: true,
+	});
 });

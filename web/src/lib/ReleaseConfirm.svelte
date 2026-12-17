@@ -1,5 +1,5 @@
 <script lang="ts">
-import { alphaConfirmText } from "./releases";
+import { alphaConfirmText, bumpConfirmText } from "./releases";
 import { BUTTON_CLASS } from "./signin";
 
 // The confirmation for a release. It names the service, the version and the
@@ -23,7 +23,7 @@ let {
 	// The cleaned text that will be sent, or null for none.
 	notes: string | null;
 	// An alpha has no notes box and no version tag: CI names it.
-	kind?: "stable" | "alpha";
+	kind?: "stable" | "alpha" | "bump";
 	branch?: string;
 	// The newest alpha when it is already on this commit.
 	existing?: string | null;
@@ -32,7 +32,22 @@ let {
 } = $props();
 </script>
 
-{#if kind === "alpha"}
+{#if kind === "bump"}
+<div
+	class="mt-2 rounded-md border border-border-strong bg-raised p-3 text-sm text-text"
+	data-confirm
+	data-confirm-bump
+>
+	<p class="font-medium">{bumpConfirmText(service, version, branch, commit)}</p>
+	<p class="mt-2 text-2">
+		The hub makes one commit on a new branch and opens a pull request. Merging stays yours, on GitHub. A fresh passkey check is needed.
+	</p>
+	<div class="mt-3 flex gap-2">
+		<button type="button" class={BUTTON_CLASS} onclick={onconfirm}>Open pull request</button>
+		<button type="button" class={BUTTON_CLASS} onclick={oncancel}>Cancel</button>
+	</div>
+</div>
+{:else if kind === "alpha"}
 <div
 	class="mt-2 rounded-md border border-border-strong bg-raised p-3 text-sm text-text"
 	data-confirm

@@ -456,12 +456,12 @@ hub opens the bump pull request itself through its GitHub App, with no
 `release.bump_files` key and the bump token's request and check) is in
 `crates/hub/src/bump_edit.rs`. Part 2 (the route `POST /api/releases/bump`, the
 Git Data writes, migration 11, the preview's `bump` object and the follower) is
-in `crates/hub/src/bump.rs`. The page comes in the last task, so no box below is
-ticked yet.
+in `crates/hub/src/bump.rs`. Part 3 (the "Prepare next version" button and the
+bump section of the card) is on the Releases page, in `web/src/lib/Releases.svelte`.
 
-- [ ] The panel can start the version-bump pull request for a service and shows
+- [x] The panel can start the version-bump pull request for a service and shows
       its state.
-- [ ] The release page waits for that pull request to be merged and green.
+- [x] The release page waits for that pull request to be merged and green.
 
 ## P3-06 The factory hands releases over
 

@@ -1261,6 +1261,59 @@ own and so **Proposed**, as above.
   "GitHub refused to create the tag's reference. If the repository has a tag
   ruleset, add the hub's GitHub App to its bypass list." Neither is "no answer".
 
+- **The version bump section (Proposed).** Each card whose preview has a `bump`
+  object shows a "Version bump" section with a "Prepare next version" button. A
+  card without one (a hub older than part 2, or a malformed value) shows no
+  section. The page never reads the object's `message`.
+- **When the bump button is off (Proposed).** In this order, each with its reason
+  in words: the stream is not live; a request (stable, alpha or bump) is being
+  sent for this service; a bump request of the page is open; `latest.state` is
+  `opening` or `open`; `can_ask` is false (the text for `refusal`, or a fixed line
+  when `refusal` is null or a name the page does not know). The stable Release
+  button is not blocked while a bump is open.
+- **The offers and the confirm (Proposed).** The button shows three buttons,
+  `patch: X.Y.Z`, `minor: X.Y.Z` and `major: X.Y.Z`, from `offers`, then a confirm:
+  "Open a pull request that bumps <service> to X.Y.Z from <branch> at <12
+  characters of the commit>?", with a note that merging stays Sam's, on GitHub,
+  and that a fresh passkey check is needed. The page sends back the preview's
+  full `commit`.
+- **One id per attempt (Proposed).** `POST /api/releases/bump` takes exactly
+  `{service, version, commit, request_id}` through the step-up helper. The id and
+  the body text are made once, when the confirm is pressed. A retry after step-up
+  or after "Try again" sends the same text. A new press of the button makes a new
+  id.
+- **The bump texts (Proposed).** Fixed text keyed by every refusal and failure
+  name, state and check value. `message`, `pr_url`, `bump_commit` and `step` are
+  never read. A refusal ends the attempt and reloads the preview once, never with
+  `fresh`. `under_way` on a retry says the first request is being followed. A 201
+  reloads at once and then follows; its `pr_number` shows a link only when it is a
+  whole number above 0.
+- **The pull request link (Proposed).** `https://github.com/<repo>/pull/<n>` only
+  for a repository that passes the page's check and a number that is a whole
+  number above 0. The branch in a `branch_exists` or branch-left line is shown as
+  text, and only when it is `release-bump/vX.Y.Z`; otherwise the line says "the
+  bump branch". A `bump_file` path is shown only when it is one of the preview's
+  `bump.files` or its `version_file.path`.
+- **The latest bump row (Proposed).** The version, the state in words, the link,
+  the checks (`pending`, `passing` or `failing`; only while the state is `open`
+  and the checks are not null), a line when `head_changed`, and, when
+  `branch_left` is true and the state is `failed` or `lost`, a line that names the
+  branch and says to delete it on GitHub, or open the pull request from it by
+  hand, before trying again. A `merged` row says the version can be released from
+  the card once it shows as a choice; it does not say the release is allowed.
+- **The bump follow (Proposed).** While `latest.state` is `opening` or `open`, or
+  a request the hub accepted is not yet in the preview, the page reads the
+  preview again no faster than once a minute and never with `fresh=1`, up to 45
+  re-reads, then asks for Refresh. It shares one timer with the alpha follow at
+  the slower pace, each count rising only for reads at its own pace, and the
+  stable pace leads. Refresh resets the count. The page has no merge or close
+  button: merging stays Sam's, on GitHub.
+- **The file proposal (Proposed).** `proposals.file`, when the hub sends it and
+  it is a well formed tag, is a fourth release choice, "version file: <tag>", with
+  its own outcome and message like the other three. This is how a merged bump
+  becomes releasable. A malformed value is left out and the preview is kept. A
+  `file` choice that a later read no longer offers falls back to patch.
+
 ### Alpha builds from the panel
 
 `crates/hub/src/prerelease.rs` (a child module of `release.rs`). The hub half
@@ -1373,7 +1426,7 @@ GitHub App (DECISIONS O6), instead of a `release-prep.yml` in each repository.
 P3-05 comes in three parts. Part 1 is the pure edits, the config key and the
 token's request and check. Part 2 is the write path below: the route, the
 token's use, the table, the preview's `bump` object and the follower. It adds no
-page and changes nothing on the page. The page is part 3.
+page and changes nothing on the page. The page is part 3; its bullets are under "The release page (P3-03)" ("The version bump section" and the ones after it).
 
 **Config.** `release.bump_files` is an optional list of the other files a bump
 changes with the version file. Each entry is `{ path = "...", kind = "..." }`

@@ -3,8 +3,11 @@ import { type FetchLike, realFetch } from "./auth";
 import { deployRows } from "./deploys";
 import ReleaseConfirm from "./ReleaseConfirm.svelte";
 import {
+	type BumpBody,
+	bumpBody,
 	getPreview,
 	type PrereleaseBody,
+	postBump,
 	postPrerelease,
 	postRelease,
 	prereleaseBody,
@@ -17,9 +20,25 @@ import {
 	ALPHA_WAITING_TEXT,
 	alphaReasonText,
 	alphaTagLink,
+	BUMP_CHECKS_TEXT,
+	BUMP_FOLLOWING_TEXT,
+	BUMP_LIVE,
+	BUMP_NO_ANSWER_TEXT,
+	BUMP_OPENED_TEXT,
+	BUMP_REFUSAL_TEXT,
+	BUMP_STEP_UP_TEXT,
+	BUMP_WAITING_TEXT,
+	type Bump,
+	branchRefusedText,
 	builtOtherText,
+	bumpBranchLeftText,
+	bumpBranchName,
+	bumpConfirmText,
+	bumpReasonText,
+	bumpStateText,
 	cleanNotes,
 	FOLLOWING,
+	HEAD_CHANGED_TEXT,
 	lastReadText,
 	NOTES_MAX,
 	NOTES_REFUSED_TEXT,
@@ -30,6 +49,7 @@ import {
 	PUBLISHED_AGAIN_TEXT,
 	prereleaseStateText,
 	previewReasonText,
+	pullLink,
 	RELEASE_STEP_UP_TEXT,
 	refRefusedText,
 	releaseReasonText,
@@ -50,6 +70,7 @@ let {
 	newId = () => crypto.randomUUID(),
 	followMs = 30000,
 	alphaFollowMs = 60000,
+	bumpFollowMs = 60000,
 	now = () => new Date(),
 }: {
 	stream: Stream;
@@ -60,6 +81,8 @@ let {
 	followMs?: number;
 	// The hub's follower passes once a minute: no faster.
 	alphaFollowMs?: number;
+	// The bump follow keeps the alpha pace: no faster than once a minute.
+	bumpFollowMs?: number;
 	now?: () => Date;
 } = $props();
 
@@ -71,9 +94,16 @@ const FOLLOW_MAX = 20;
 // The alpha follow: 45 re-reads a minute apart is at least 45 minutes (the
 // publish runs took 9 to 24).
 const ALPHA_FOLLOW_MAX = 45;
+// The bump follow: the same, 45 re-reads a minute apart. Proposed.
+const BUMP_FOLLOW_MAX = 45;
 
-type Kind = "patch" | "minor" | "major";
+type Kind = "patch" | "minor" | "major" | "file";
 const KINDS: Kind[] = ["patch", "minor", "major"];
+
+// The choices this preview offers: `file` only when the hub gave it.
+function kindsOf(p: Preview): Kind[] {
+	return p.proposals.file === undefined ? KINDS : [...KINDS, "file"];
+}
 
 type Card = {
 	status: "loading" | "ready" | "hidden" | "failed";
@@ -119,6 +149,27 @@ type AlphaAttempt = {
 	note: string | null;
 };
 
+// The attempt for a bump, kept apart from the others. Its body is built once
+// when Confirm is pressed: every send uses the same request id and text.
+type BumpAttempt = {
+	service: string;
+	repo: string;
+	branch: string;
+	commit: string;
+	version: string;
+	phase: "choose" | "panel" | "sending" | "no_answer" | "opened" | "ended";
+	requestId: string | null;
+	body: BumpBody | null;
+	json: string | null;
+	retried: boolean;
+	prNumber: number | null;
+	note: string | null;
+	// A pull request the note points to, a number checked by pullLink.
+	noteLink: number | null;
+	// A line added to the note, shown as text.
+	noteBranchLeft: string | null;
+};
+
 const ALPHA_NO_ANSWER_TEXT =
 	"No answer from the hub. A run may or may not have started. Try again sends the same request.";
 const ALPHA_FOLLOWING_TEXT =
@@ -140,6 +191,8 @@ let alphaGaveUp = $state<Record<string, boolean>>({});
 let chosen = $state<Record<string, Kind>>({});
 let notes = $state<Record<string, string>>({});
 let gaveUp = $state<Record<string, boolean>>({});
+let bumpAttempts = $state<Record<string, BumpAttempt>>({});
+let bumpGaveUp = $state<Record<string, boolean>>({});
 // True for the life of each read of a service's preview.
 let checking = $state<Record<string, boolean>>({});
 // When each service's last good read finished.
@@ -148,6 +201,7 @@ let disposed = false;
 
 const follows = new Map<string, number>();
 const alphaFollows = new Map<string, number>();
+const bumpFollows = new Map<string, number>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const loading = new Set<string>();
 // A reload asked for while one is under way; true when it must skip the hub's
@@ -218,6 +272,24 @@ function startedPending(service: string): boolean {
 	);
 }
 
+// An opened bump the preview does not show yet.
+function bumpPending(service: string): boolean {
+	const a = bumpAttempts[service];
+	if (a?.phase !== "opened") return false;
+	return !bumpShown(a, cards[service]?.preview ?? null);
+}
+
+// The row has no request id, so it is matched on version and number.
+function bumpShown(a: BumpAttempt, p: Preview | null): boolean {
+	const l = p?.bump?.latest;
+	return (
+		l !== null &&
+		l !== undefined &&
+		l.version === a.version &&
+		(a.prNumber === null || l.prNumber === a.prNumber)
+	);
+}
+
 function plan(service: string) {
 	stopTimer(service);
 	if (disposed) return;
@@ -229,6 +301,9 @@ function plan(service: string) {
 	// live, so a failed reload does not end the follow.
 	const alphaLive =
 		(astate !== undefined && ALPHA_LIVE.has(astate)) || startedPending(service);
+	const bstate = p?.bump?.latest?.state;
+	const bumpLive =
+		(bstate !== undefined && BUMP_LIVE.has(bstate)) || bumpPending(service);
 	if (!stableLive) {
 		follows.delete(service);
 		gaveUp[service] = false;
@@ -236,6 +311,10 @@ function plan(service: string) {
 	if (!alphaLive) {
 		alphaFollows.delete(service);
 		alphaGaveUp[service] = false;
+	}
+	if (!bumpLive) {
+		bumpFollows.delete(service);
+		bumpGaveUp[service] = false;
 	}
 	let stableTick = false;
 	if (stableLive) {
@@ -250,8 +329,22 @@ function plan(service: string) {
 			alphaTick = true;
 		}
 	}
-	if (!stableTick && !alphaTick) return;
-	const ms = stableTick ? followMs : alphaFollowMs;
+	let bumpTick = false;
+	if (bumpLive) {
+		if ((bumpFollows.get(service) ?? 0) >= BUMP_FOLLOW_MAX) {
+			bumpGaveUp[service] = true;
+		} else {
+			bumpTick = true;
+		}
+	}
+	if (!stableTick && !alphaTick && !bumpTick) return;
+	// The stable pace leads. Alpha and bump ticks share one timer at the slower
+	// of their paces.
+	const slow = Math.max(
+		alphaTick ? alphaFollowMs : 0,
+		bumpTick ? bumpFollowMs : 0,
+	);
+	const ms = stableTick ? followMs : slow;
 	timers.set(
 		service,
 		setTimeout(() => {
@@ -260,6 +353,9 @@ function plan(service: string) {
 			if (stableTick) follows.set(service, (follows.get(service) ?? 0) + 1);
 			if (alphaTick && ms >= alphaFollowMs) {
 				alphaFollows.set(service, (alphaFollows.get(service) ?? 0) + 1);
+			}
+			if (bumpTick && ms >= bumpFollowMs) {
+				bumpFollows.set(service, (bumpFollows.get(service) ?? 0) + 1);
 			}
 			void load(service);
 		}, ms),
@@ -271,7 +367,8 @@ async function load(service: string, fresh = false): Promise<void> {
 	// Never while a request is being sent.
 	if (
 		attempts[service]?.phase === "sending" ||
-		alphaAttempts[service]?.phase === "sending"
+		alphaAttempts[service]?.phase === "sending" ||
+		bumpAttempts[service]?.phase === "sending"
 	) {
 		plan(service);
 		return;
@@ -306,6 +403,10 @@ async function load(service: string, fresh = false): Promise<void> {
 		) {
 			delete alphaAttempts[service];
 		}
+		const bdone = bumpAttempts[service];
+		if (bdone?.phase === "opened" && bumpShown(bdone, r.preview)) {
+			delete bumpAttempts[service];
+		}
 	} else if (r.kind === "refused" && r.error === "no_release") {
 		cards[service] = { status: "hidden", preview: null, text: null };
 	} else {
@@ -333,6 +434,8 @@ function refresh(service: string) {
 	gaveUp[service] = false;
 	alphaFollows.delete(service);
 	alphaGaveUp[service] = false;
+	bumpFollows.delete(service);
+	bumpGaveUp[service] = false;
 	void load(service, true);
 }
 
@@ -355,6 +458,14 @@ function choiceOf(service: string): Kind {
 	return chosen[service] ?? "patch";
 }
 
+// The chosen version. A `file` choice the preview no longer offers falls back
+// to patch rather than sending nothing.
+function versionOf(p: Preview): string {
+	const k = choiceOf(p.service);
+	if (k === "file") return p.proposals.file ?? p.proposals.patch;
+	return p.proposals[k];
+}
+
 function outcomeOf(p: Preview, version: string): string | null {
 	return p.results.find((x) => x.version === version)?.outcome ?? null;
 }
@@ -363,7 +474,7 @@ function outcomeOf(p: Preview, version: string): string | null {
 function blocked(p: Preview): string | null {
 	const s = p.service;
 	if (view.status !== "live") return NOT_LIVE_TEXT;
-	const version = p.proposals[choiceOf(s)];
+	const version = versionOf(p);
 	const outcome = outcomeOf(p, version);
 	if (outcome === null) return "The hub gave no answer for this version.";
 	if (outcome !== "allowed") return releaseReasonText(outcome);
@@ -383,7 +494,7 @@ function openConfirm(p: Preview) {
 	attempts[p.service] = {
 		service: p.service,
 		repo: p.repo,
-		version: p.proposals[choiceOf(p.service)],
+		version: versionOf(p),
 		commit: p.commit,
 		notes: c.text,
 		phase: "panel",
@@ -648,6 +759,206 @@ function dismissAlpha(service: string) {
 	}
 }
 
+const BUMP_SENDING_TEXT = "A request is being sent for this service.";
+const BUMP_OPEN_TEXT =
+	"A version bump pull request is open for this service. Merge or close it on GitHub first.";
+const BUMP_FALLBACK_TEXT =
+	"The hub does not offer a version bump for this service just now.";
+
+function bumpOpenAttempt(service: string): boolean {
+	const ph = bumpAttempts[service]?.phase;
+	return (
+		ph === "choose" || ph === "panel" || ph === "sending" || ph === "no_answer"
+	);
+}
+
+// The reason the Prepare next version button is off, or null when it is on.
+function bumpBlocked(p: Preview, b: Bump): string | null {
+	const s = p.service;
+	if (view.status !== "live") return NOT_LIVE_TEXT;
+	if (
+		attempts[s]?.phase === "sending" ||
+		alphaAttempts[s]?.phase === "sending" ||
+		bumpAttempts[s]?.phase === "sending"
+	) {
+		return BUMP_SENDING_TEXT;
+	}
+	if (bumpOpenAttempt(s)) return "A bump request is open for this service.";
+	const st = b.latest?.state;
+	if ((st !== undefined && BUMP_LIVE.has(st)) || bumpPending(s)) {
+		return BUMP_OPEN_TEXT;
+	}
+	if (!b.canAsk) {
+		return (
+			(b.refusal === null ? undefined : BUMP_REFUSAL_TEXT.get(b.refusal)) ??
+			BUMP_FALLBACK_TEXT
+		);
+	}
+	return null;
+}
+
+function openBump(p: Preview) {
+	const b = p.bump;
+	if (b === null || bumpBlocked(p, b) !== null) return;
+	bumpAttempts[p.service] = {
+		service: p.service,
+		repo: p.repo,
+		branch: p.defaultBranch,
+		commit: p.commit,
+		version: "",
+		phase: "choose",
+		requestId: null,
+		body: null,
+		json: null,
+		retried: false,
+		prNumber: null,
+		note: null,
+		noteLink: null,
+		noteBranchLeft: null,
+	};
+}
+
+function chooseBump(service: string, version: string) {
+	const a = bumpAttempts[service];
+	if (a?.phase !== "choose") return;
+	a.version = version;
+	a.phase = "panel";
+}
+
+function cancelBump(service: string) {
+	const ph = bumpAttempts[service]?.phase;
+	if (ph === "choose" || ph === "panel") delete bumpAttempts[service];
+}
+
+// Makes the one request id and body of this bump attempt, and sends.
+function confirmBump(service: string) {
+	const a = bumpAttempts[service];
+	if (a === undefined || a.phase !== "panel") return;
+	const id = newId();
+	const body = bumpBody(a.service, a.version, a.commit, id);
+	a.requestId = id;
+	a.body = body;
+	a.json = JSON.stringify(body);
+	a.phase = "sending";
+	void sendBump(service, id);
+}
+
+function endBump(
+	service: string,
+	note: string,
+	extra: { link?: number | null; branchLeft?: string | null } = {},
+) {
+	const a = bumpAttempts[service];
+	if (a === undefined) return;
+	a.phase = "ended";
+	a.body = null;
+	a.json = null;
+	a.note = note;
+	a.noteLink = extra.link ?? null;
+	a.noteBranchLeft = extra.branchLeft ?? null;
+	void load(service);
+}
+
+async function sendBump(service: string, id: string) {
+	const mine = () => !disposed && bumpAttempts[service]?.requestId === id;
+	const a0 = bumpAttempts[service];
+	const body = a0?.body;
+	const text = a0?.json;
+	if (!body || !text) return;
+	const out = await withStepUp(
+		() => postBump(body, fetcher, text),
+		(r) => r.kind === "step_up",
+		credentials,
+		fetcher,
+		mine,
+	);
+	if (!mine()) return;
+	const a = bumpAttempts[service];
+	if (a === undefined) return;
+	if (out.kind === "problem") {
+		if (out.problem === "signed_out") {
+			onsignedout();
+			return;
+		}
+		endBump(service, BUMP_STEP_UP_TEXT[out.problem]);
+		return;
+	}
+	const r = out.result;
+	if (r.kind === "signed_out") {
+		onsignedout();
+	} else if (r.kind === "opened") {
+		a.prNumber = r.prNumber;
+		a.phase = "opened";
+		a.body = null;
+		a.json = null;
+		a.note = null;
+		void load(service);
+	} else if (r.kind === "refused") {
+		const branchLeft = r.branchLeft ? bumpBranchLeftText(r.branch) : null;
+		if (r.error === "under_way") {
+			endBump(
+				service,
+				a.retried ? BUMP_FOLLOWING_TEXT : bumpReasonText(r.error),
+				{ branchLeft },
+			);
+		} else if (r.error === "branch_exists") {
+			const named = bumpBranchName(r.branch);
+			endBump(
+				service,
+				`${bumpReasonText(r.error)}${named === "the bump branch" ? "" : ` Branch: ${named}`}`,
+				{ branchLeft },
+			);
+		} else if (r.error === "bump_open") {
+			endBump(service, bumpReasonText(r.error), {
+				link: r.prNumber ?? null,
+				branchLeft,
+			});
+		} else if (r.error === "branch_refused") {
+			endBump(service, branchRefusedText(r.reason), { branchLeft });
+		} else if (r.error === "bump_file") {
+			const pv = cards[service]?.preview;
+			const known =
+				r.path !== undefined &&
+				pv !== null &&
+				pv !== undefined &&
+				(pv.versionFile.path === r.path ||
+					(pv.bump?.files ?? []).some((f) => f.path === r.path));
+			endBump(
+				service,
+				`${bumpReasonText(r.error)}${known ? ` File: ${r.path}` : ""}`,
+				{ branchLeft },
+			);
+		} else {
+			endBump(service, bumpReasonText(r.error), { branchLeft });
+		}
+	} else if (r.kind === "no_answer") {
+		a.phase = "no_answer";
+		a.note = BUMP_NO_ANSWER_TEXT;
+	} else {
+		endBump(service, BUMP_STEP_UP_TEXT.still_needed);
+	}
+}
+
+// Sends the same bump request again, with the same id and the same text.
+function tryAgainBump(service: string) {
+	const a = bumpAttempts[service];
+	if (a === undefined || a.phase !== "no_answer" || a.requestId === null) {
+		return;
+	}
+	a.phase = "sending";
+	a.retried = true;
+	a.note = null;
+	void sendBump(service, a.requestId);
+}
+
+function dismissBump(service: string) {
+	const a = bumpAttempts[service];
+	if (a?.phase === "no_answer") {
+		delete bumpAttempts[service];
+		void load(service);
+	}
+}
+
 function shortSha(s: string): string {
 	return s.slice(0, 7);
 }
@@ -669,6 +980,7 @@ function shortSha(s: string): string {
 		{@const p = card?.preview ?? null}
 		{@const a = attempts[s]}
 		{@const aa = alphaAttempts[s]}
+		{@const ba = bumpAttempts[s]}
 		<div class="mt-4 max-w-3xl rounded-md border border-border p-4 text-sm text-2" data-release={s}>
 			<div class="flex flex-wrap items-center gap-3">
 				<h2 class="text-base font-medium text-text">{s}</h2>
@@ -788,20 +1100,20 @@ function shortSha(s: string): string {
 				{:else}
 					<fieldset class="mt-3">
 						<legend class="text-13 font-medium text-text">Next version</legend>
-						{#each KINDS as k (k)}
-							{@const v = p.proposals[k]}
+						{#each kindsOf(p) as k (k)}
+							{@const v = k === "file" ? (p.proposals.file ?? p.proposals.patch) : p.proposals[k]}
 							{@const o = outcomeOf(p, v)}
 							<label class="mt-1 flex flex-wrap items-center gap-2" data-choice={k}>
 								<input
 									type="radio"
 									name="release-kind-{s}"
 									value={k}
-									checked={choiceOf(s) === k}
+									checked={choiceOf(s) === k || (k === "patch" && choiceOf(s) === "file" && p.proposals.file === undefined)}
 									onchange={() => {
 										chosen[s] = k;
 									}}
 								/>
-								<span class="text-text">{k}: {v}</span>
+								<span class="text-text">{k === "file" ? `version file: ${v}` : `${k}: ${v}`}</span>
 								<span class={o === "allowed" ? "text-ok" : "text-warn"} data-outcome>
 									{o === null ? "No answer for this version." : o === "allowed" ? "Allowed" : releaseReasonText(o)}
 								</span>
@@ -899,6 +1211,95 @@ function shortSha(s: string): string {
 				{/if}
 				{#if pr !== null && alphaGaveUp[s]}
 					<p class="mt-1 text-xs text-warn" data-alpha-waiting>{ALPHA_WAITING_TEXT}</p>
+				{/if}
+
+				{#if p.bump !== null}
+					{@const b = p.bump}
+					{@const boff = bumpBlocked(p, b)}
+					{@const bl = b.latest}
+					<h3 class="mt-3 text-13 font-medium text-text">Version bump</h3>
+					<div class="mt-1 flex flex-wrap items-center gap-3">
+						<button
+							type="button"
+							class={BUTTON_CLASS}
+							disabled={boff !== null}
+							onclick={() => openBump(p)}
+						>
+							Prepare next version
+						</button>
+						{#if boff !== null}
+							<span class="text-xs text-muted" data-bump-reason>{boff}</span>
+						{/if}
+					</div>
+					{#if ba !== undefined && ba.phase === "choose"}
+						<div class="mt-2 flex flex-wrap items-center gap-2" data-bump-offers>
+							{#each KINDS as k (k)}
+								<button type="button" class={BUTTON_CLASS} data-offer={k} onclick={() => chooseBump(s, b.offers[k as "patch" | "minor" | "major"])}>
+									{k}: {b.offers[k as "patch" | "minor" | "major"]}
+								</button>
+							{/each}
+							<button type="button" class={BUTTON_CLASS} onclick={() => cancelBump(s)}>Cancel</button>
+						</div>
+					{:else if ba !== undefined && ba.phase === "panel"}
+						<ReleaseConfirm
+							service={ba.service}
+							version={ba.version}
+							commit={ba.commit}
+							notes={null}
+							kind="bump"
+							branch={ba.branch}
+							onconfirm={() => confirmBump(s)}
+							oncancel={() => cancelBump(s)}
+						/>
+					{:else if ba !== undefined && ba.phase === "sending"}
+						<p class="mt-2 text-xs text-2" data-bump-attempt>Bump to {ba.version}: sending…</p>
+					{:else if ba !== undefined && ba.phase === "no_answer"}
+						<p class="mt-2 text-xs text-warn" role="alert" data-bump-attempt>{ba.note}</p>
+						<div class="mt-1 flex gap-2">
+							<button type="button" class={BUTTON_CLASS} onclick={() => tryAgainBump(s)}>Try again</button>
+							<button type="button" class={BUTTON_CLASS} onclick={() => dismissBump(s)}>Dismiss</button>
+						</div>
+					{:else if ba !== undefined && ba.phase === "ended"}
+						{@const nl = ba.noteLink !== null ? pullLink(ba.repo, ba.noteLink) : null}
+						<p class="mt-2 text-xs text-warn" role="alert" data-bump-attempt>
+							{ba.note}
+							{#if nl !== null}
+								<a class="text-text underline" href={nl} target="_blank" rel="noopener noreferrer">Open the pull request</a>
+							{/if}
+						</p>
+						{#if ba.noteBranchLeft !== null}
+							<p class="mt-1 text-xs text-warn" data-bump-attempt-branch-left>{ba.noteBranchLeft}</p>
+						{/if}
+					{:else if ba !== undefined && ba.phase === "opened" && bumpPending(s)}
+						{@const ol = pullLink(ba.repo, ba.prNumber)}
+						<p class="mt-2 text-xs text-ok" data-bump-attempt>
+							{ba.prNumber !== null ? `Pull request #${ba.prNumber} opened.` : BUMP_OPENED_TEXT}
+							{#if ol !== null}
+								<a class="text-text underline" href={ol} target="_blank" rel="noopener noreferrer">Open the pull request</a>
+							{/if}
+						</p>
+					{/if}
+					{#if bl !== null}
+						{@const bll = pullLink(p.repo, bl.prNumber)}
+						<p class="mt-2 text-xs {bl.state === 'merged' ? 'text-ok' : bl.state === 'failed' || bl.state === 'lost' || bl.state === 'closed' ? 'text-warn' : 'text-2'}" data-bump-latest>
+							Bump to {bl.version}: {bumpStateText(bl.state)}
+							{#if bll !== null}
+								<a class="text-text underline" href={bll} target="_blank" rel="noopener noreferrer">Open the pull request</a>
+							{/if}
+						</p>
+						{#if bl.state === "open" && bl.checks !== null}
+							<p class="mt-1 text-xs {bl.checks === 'failing' ? 'text-warn' : bl.checks === 'passing' ? 'text-ok' : 'text-2'}" data-bump-checks>{BUMP_CHECKS_TEXT.get(bl.checks) ?? bl.checks}</p>
+						{/if}
+						{#if bl.headChanged}
+							<p class="mt-1 text-xs text-warn" data-bump-head-changed>{HEAD_CHANGED_TEXT}</p>
+						{/if}
+						{#if bl.branchLeft && (bl.state === "failed" || bl.state === "lost")}
+							<p class="mt-1 text-xs text-warn" data-bump-branch-left>{bumpBranchLeftText(bl.branch)}</p>
+						{/if}
+					{/if}
+					{#if bumpGaveUp[s]}
+						<p class="mt-1 text-xs text-warn" data-bump-waiting>{BUMP_WAITING_TEXT}</p>
+					{/if}
 				{/if}
 
 				{#if a !== undefined && a.phase === "panel"}

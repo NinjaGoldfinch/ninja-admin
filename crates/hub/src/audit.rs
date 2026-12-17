@@ -171,6 +171,12 @@ impl Checked {
         .then(|| Checked(tag.to_string()))
     }
 
+    /// The branch of a version bump: `release-bump/v` and the version written
+    /// again from its three numbers.
+    pub fn bump_branch(version: &crate::release_rules::Version) -> Checked {
+        Checked(crate::sources::github_rest::bump_branch_name(version))
+    }
+
     /// A declared version, written again from its three numbers.
     pub fn declared(version: &crate::release_rules::Version) -> Checked {
         Checked(version.text())

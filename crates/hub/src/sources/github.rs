@@ -129,6 +129,33 @@ pub trait ReleaseReads {
         repo: &str,
         tag: &str,
     ) -> impl Future<Output = Result<Option<TagRef>, SourceError>> + Send;
+    /// A bump file at one commit: [`ReleaseReads::file_at`] with a cap of
+    /// [`crate::bump_edit::BUMP_FILE_MAX`] instead of [`FILE_MAX`].
+    fn bump_file_at(
+        &self,
+        repo: &str,
+        path: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<FileAt, SourceError>> + Send;
+    /// The tree of a commit (`GET /repos/{o}/{r}/git/commits/{commit}`).
+    fn commit_tree(
+        &self,
+        repo: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<CommitTree, SourceError>> + Send;
+    /// A branch (`GET /repos/{o}/{r}/git/ref/heads/{branch}`); a 404 is
+    /// `None`.
+    fn branch_ref(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> impl Future<Output = Result<Option<BranchRef>, SourceError>> + Send;
+    /// A pull request (`GET /repos/{o}/{r}/pulls/{number}`).
+    fn pull(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<PullState, SourceError>> + Send;
 }
 
 /// The most bytes of a file the hub reads: 64 KiB, decoded.
@@ -158,7 +185,9 @@ pub enum FileAt {
     Found(Vec<u8>),
     /// No such file (a 404, a directory, or something that is not a file).
     Missing,
-    /// The file is over [`FILE_MAX`], or GitHub did not send its content.
+    /// The file is over the cap it was read with ([`FILE_MAX`], or
+    /// [`crate::bump_edit::BUMP_FILE_MAX`] for a bump file), or GitHub did not
+    /// send its content.
     TooLarge,
 }
 
@@ -182,6 +211,11 @@ impl std::fmt::Debug for FileAt {
 /// `content` and nothing else, then it is decoded as base64 and its length must
 /// equal `size`. Every error is fixed text and holds nothing from the body.
 pub fn parse_file_contents(body: &[u8]) -> Result<FileAt, SourceError> {
+    parse_file_contents_max(body, FILE_MAX)
+}
+
+/// [`parse_file_contents`] with a cap of `max` bytes.
+pub fn parse_file_contents_max(body: &[u8], max: usize) -> Result<FileAt, SourceError> {
     let bad = || SourceError::Malformed("file contents".into());
     let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad())?;
     let object = match value {
@@ -200,7 +234,7 @@ pub fn parse_file_contents(body: &[u8]) -> Result<FileAt, SourceError> {
         .get("size")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(bad)?;
-    if size > FILE_MAX as u64 {
+    if size > max as u64 {
         return Ok(FileAt::TooLarge);
     }
     match object.get("encoding").and_then(serde_json::Value::as_str) {
@@ -989,5 +1023,105 @@ pub fn parse_tag_ref(body: &[u8]) -> Result<TagRef, SourceError> {
     Ok(TagRef {
         sha: text_field(object, "sha", "ref")?,
         kind: text_field(object, "type", "ref")?,
+    })
+}
+
+// ---- the reads of a bump (P3-05) ----
+
+/// The tree of a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitTree {
+    pub tree: String,
+}
+
+/// A branch and the commit it points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    pub sha: String,
+}
+
+/// A pull request as the follower and the checks need it. No text of it is
+/// kept but ids and names that were compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullState {
+    pub open: bool,
+    pub merged: bool,
+    pub head_sha: String,
+    pub head_ref: String,
+    pub base_ref: String,
+}
+
+/// Parses `GET /repos/{o}/{r}/git/commits/{commit}`: `sha` must be `commit`
+/// and `tree.sha` a full id of the same length.
+pub fn parse_commit_tree(body: &[u8], commit: &str) -> Result<CommitTree, SourceError> {
+    let bad = || SourceError::Malformed("commit".into());
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad())?;
+    let sha = v.get("sha").and_then(serde_json::Value::as_str);
+    let tree = v
+        .get("tree")
+        .and_then(|t| t.get("sha"))
+        .and_then(serde_json::Value::as_str);
+    match (sha, tree) {
+        (Some(s), Some(t)) if s == commit && is_full_commit_id(t) && t.len() == commit.len() => {
+            Ok(CommitTree {
+                tree: t.to_string(),
+            })
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Parses `GET /repos/{o}/{r}/git/ref/heads/{branch}`: `ref` must be exactly
+/// `refs/heads/{branch}`, `object.type` `commit` and `object.sha` a full id.
+pub fn parse_branch_ref(body: &[u8], branch: &str) -> Result<BranchRef, SourceError> {
+    let bad = || SourceError::Malformed("branch ref".into());
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad())?;
+    let named = v.get("ref").and_then(serde_json::Value::as_str);
+    let object = v.get("object");
+    let kind = object
+        .and_then(|o| o.get("type"))
+        .and_then(serde_json::Value::as_str);
+    let sha = object
+        .and_then(|o| o.get("sha"))
+        .and_then(serde_json::Value::as_str);
+    match (named, kind, sha) {
+        (Some(n), Some("commit"), Some(s))
+            if n.strip_prefix("refs/heads/") == Some(branch) && is_full_commit_id(s) =>
+        {
+            Ok(BranchRef { sha: s.to_string() })
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Parses `GET /repos/{o}/{r}/pulls/{number}`: `state` is `open` or `closed`,
+/// `merged` a boolean and `head.sha` a full id.
+pub fn parse_pull(body: &[u8]) -> Result<PullState, SourceError> {
+    let bad = || SourceError::Malformed("pull request".into());
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| bad())?;
+    let text =
+        |x: Option<&serde_json::Value>| x.and_then(serde_json::Value::as_str).map(str::to_string);
+    let open = match v.get("state").and_then(serde_json::Value::as_str) {
+        Some("open") => true,
+        Some("closed") => false,
+        _ => return Err(bad()),
+    };
+    let merged = v
+        .get("merged")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(bad)?;
+    let head = v.get("head");
+    let head_sha = text(head.and_then(|h| h.get("sha"))).ok_or_else(bad)?;
+    let head_ref = text(head.and_then(|h| h.get("ref"))).ok_or_else(bad)?;
+    let base_ref = text(v.get("base").and_then(|b| b.get("ref"))).ok_or_else(bad)?;
+    if !is_full_commit_id(&head_sha) {
+        return Err(bad());
+    }
+    Ok(PullState {
+        open,
+        merged,
+        head_sha,
+        head_ref,
+        base_ref,
     })
 }

@@ -196,6 +196,10 @@ The hub's own code sends only three requests with such a token (a tag object, a
 tag ref and a release body), and one function inside the transport refuses
 anything else. A ruleset on the default branches and on `v*` tags is the owner's
 way to narrow this; it is not set up by P3-03.
+- For a version bump (P3-05) the hub asks for a short-lived token with
+  `contents: write` and `pull_requests: write` on the one repository, uses it
+  for the commit, the branch and the pull request, and drops it. It never
+  merges. The bump token has its own allow-list of five writes and one read.
 - A service token that is more than a `read` token. The variable of each service
   holds that service's `read` token, in memory only: never in the config file,
   the database, a log line, an error or a `Debug` output. An `act` token is
@@ -1366,10 +1370,10 @@ does from the `gh` tool.
 All names here are **Proposed**, as elsewhere in this document. Sam chose on
 2026-12-17 that the hub opens the version-bump pull request itself through its
 GitHub App (DECISIONS O6), instead of a `release-prep.yml` in each repository.
-P3-05 comes in three parts. Part 1 (this one) is the pure edits, the config key
-and the token's request and check. It adds no route, no table and no page, and
-changes nothing the owner can see. The route, the table and the follower come
-in part 2, and the page in part 3.
+P3-05 comes in three parts. Part 1 is the pure edits, the config key and the
+token's request and check. Part 2 is the write path below: the route, the
+token's use, the table, the preview's `bump` object and the follower. It adds no
+page and changes nothing on the page. The page is part 3.
 
 **Config.** `release.bump_files` is an optional list of the other files a bump
 changes with the version file. Each entry is `{ path = "...", kind = "..." }`
@@ -1438,8 +1442,142 @@ field is a refusal. `BumpToken` has no `Clone`, `Debug`, `Display`, `Serialize`
 or `Deref`. The everyday token still asks for `pull_requests: read` and refuses
 anything above `read`.
 
-**Not yet built.** The Git Data calls, the table, `POST /api/releases/bump`, the
-preview and the follower are part 2.
+**The route.** `POST /api/releases/bump`, body exactly `{service, version,
+commit, request_id}` (4 KiB at most, no other key), a declared write: action
+`bump`, `StepUp::Required`, an audit row for every answer. `version` is plain
+`MAJOR.MINOR.PATCH` written the same way again, `commit` a full commit id. The
+first refusal wins, in this order:
+
+1. `400 bad_request`; `503 github_not_set`; `422 unknown_service`; `422
+   no_release`.
+2. A repeat of the `request_id` gives the stored answer, `409 under_way` while
+   it is being opened, or `409 request_id_reused` when service, version or
+   commit differ. No second token is made.
+3. Fresh reads on the read client: the default branch head and the tags, then
+   the version file and every bump file at the head, the head's tree and the
+   branch `release-bump/vX.Y.Z` (`502 github_unavailable` for any failure).
+4. `409 head_moved` when the head GitHub gave is not `commit`.
+5. `422 version` or `422 bump_file` (with the configured path) when part 1's
+   edits refuse. The edits are run here, in memory, before anything is written.
+   A bump file that is missing or over 1 MiB is `bump_file`.
+6. `409 bump_open` (with `pr_number`) when the table has a bump of this service
+   that is being opened or open.
+7. `422 not_offered` unless `version` is the next patch, minor or major after
+   the higher of the version file's version and the latest stable tag.
+8. `409 branch_exists` when the branch is there. Nothing is reused or deleted:
+   delete the branch on GitHub, or open the pull request from it by hand.
+9. `429 rate_limited` from the write-token window shared with tags, notes and
+   alphas (`ATTEMPTS_PER_MINUTE`). The attempt is given back when the insert
+   finds a repeat or a live row.
+10. The row is inserted, and the writes run in a task that outlives the request,
+    as the alpha POST does.
+
+**The token and its allow-list.** One token for the whole job, made inside the
+write transport (`HttpsTransport::open_bump`) with part 1's request body and
+accepted only by part 1's check. It is never stored or logged, never touches the
+read token cache, the sign-in cooldown or the `ETag` store, is dropped when the
+job ends, and a 401 is not retried. Nothing is sent twice. A separate
+allow-list, `bump_route_allowed`, lets a request that carries it go only to the
+one repository, with no query: `POST git/blobs`, `git/trees`, `git/commits`,
+`git/refs` and `pulls`, and `GET compare/{full id}...{full id}` (two ids of one
+length). No PUT, PATCH or DELETE, and no `force` key in any body. The allow-list
+for the contents token (`contents_route_allowed`) does not grow. The branch name
+is made in one place from the parsed version (`bump_branch_name`); the base
+branch is the name the default-head read gave; tree paths come only from the
+config.
+
+**The six steps.**
+
+1. `POST git/blobs`, once per changed file: `{content, encoding}` (base64). A
+   201 with a full id.
+2. `POST git/trees`: `{base_tree, tree}` with each entry `{path, mode
+   "100644", type "blob", sha}`. `base_tree` is the head's tree; without it
+   GitHub makes a tree of those files only, which would delete everything else.
+   The mode of a changed file becomes 100644.
+3. `POST git/commits`: `{message "Bump to X.Y.Z", tree, parents [commit]}` and
+   nothing else. An author, committer or signature would stop GitHub signing an
+   App's commit. A 201 is accepted only when its `sha` is a full id, its
+   `tree.sha` and single parent are the ones sent and `verification.verified` is
+   true with `reason` `valid`. Otherwise `502 commit_not_verified` and no branch;
+   the commit object is left with no ref.
+4. `POST git/refs`: `{ref "refs/heads/release-bump/vX.Y.Z", sha}`. A 201 whose
+   `ref` and `object.sha` are the ones sent. 422 "Reference already exists" is
+   `409 branch_exists`. Another 4xx is `502 branch_refused` (with
+   `reason: "ruleset"` when the body names a repository rule). A 5xx or no
+   answer is `502 bump_unknown`: the branch may exist.
+5. `GET compare/{commit}...{new commit}` with the same token. It must say
+   `ahead`, ahead by 1, behind by 0, one commit, and its `files` must be exactly
+   the files sent, each `modified`, with additions and deletions both equal to
+   the lines the edit changed. Otherwise `502 bump_mismatch` (or `bump_unknown`
+   when it cannot be read) and no pull request; the branch is left.
+6. `POST pulls`: `{title, head, base, body}`. A 201 whose `number` is above 0,
+   whose `head.sha` is the commit and whose `base.ref` is the default branch.
+   The body is fixed text with no name, host or request id. A 4xx is
+   `502 pr_refused`; no answer or a 5xx is `502 bump_unknown`. Both leave the
+   branch.
+
+Failures before the branch also answer `503 app_cannot_bump` (the token request
+was 403, 404 or 422), `502 token_refused` (a wider token), `502 bump_refused`
+(a 4xx on a blob, tree or commit) and `502 github_unavailable`. Every answer
+names the `step` and `branch_left`, and the `branch` when it is left or may
+exist. Nothing is ever deleted and nothing is merged. `pr_url` is built from the
+checked repository name and the number.
+
+**The table.** Migration 11, `bumps`: one row per `request_id` with service,
+version, `commit_id`, branch, state (`opening`, `open`, `merged`, `closed`,
+`failed`, `lost`), `pr_number`, `bump_commit_id`, the step that failed,
+`branch_left`, the last `checks` judgement, `head_changed`, `misses`, who (the
+passkey id), the stored answer and times. A partial unique index allows one row
+per service that is `opening` or `open`. A row left `opening` by a stop becomes
+`lost` at start, with a stored answer that says the branch or the pull request
+may exist. Old final rows are pruned as the other tables are (90 days, 1000
+rows).
+
+**The preview.** `GET /api/releases` gains a `bump` object: the configured bump
+files (`path`, `kind`), `from` (the version the offers start from), the three
+`offers`, `can_ask` and, when not, `refusal` (`version`, `bump_file` or
+`bump_open`, in that order, tried with the patch offer) with a fixed `message`,
+and `latest`: the service's newest row (`version`, `branch`, `state`, `checks`,
+`head_changed`, `pr_number`, `branch_left`). The bump files are read in the
+second round, in parallel, only when the service has `bump_files`. It holds no
+text of any file. `proposals.file` is the tag of the version file's own version
+when it is plain, above the latest stable tag and not one of the three, so that
+a merged bump can always be released from the card.
+
+**The follower.** In the release follower loop (60 s) each `open` row has its
+pull request read: merged is `merged`; closed and not merged is `closed`; a
+`head.sha` that is no longer the hub's commit sets `head_changed`. While it is
+open the check runs and statuses of the pull request's current head are read and
+judged with no required names: any failed run or status is `failing`; else any
+unfinished is `pending`; else none at all is `pending`; else `passing`. The
+service's `required_checks` are not used: they name the checks of a push to
+main, and some never appear on a pull request. Three refused reads in a row, or
+35 days, is `lost`. A rate limit pauses the pass. With no `open` row the pass
+makes no call, and a final row is never read again. Every change empties the
+service's cached previews.
+
+**Audit.** The summary holds service, version (from the parsed version), commit,
+branch, step, GitHub's status code, `pr_number` and flags (`repeat`,
+`branch_left`, `ruleset`). No GitHub text, no token and no file content.
+
+**Proved and not proved against GitHub.**
+
+- Proved from GitHub's documentation (REST "Git commits: Create a commit",
+  "Git references: Create a reference", "Pulls: Create a pull request",
+  "Commits: Compare two commits", and "About commit signature verification"): a
+  commit made by an App with no author, committer or signature is signed by
+  GitHub, and "Create a commit" answers with `verification`. A pull request
+  opened with an installation token starts `pull_request` workflows (seen in
+  Sam's repositories for the factory's App).
+- Seen on 2026-12-17 on real answers: compare with two full ids and no query
+  answers `status`, `ahead_by`, `behind_by`, `total_commits` and `files` with
+  `filename`, `status`, `additions` and `deletions`; `git/ref/heads/{branch}`
+  answers `ref` and `object`, and a name that is only a prefix is a 404.
+- Not proved until Sam's first bump: that the commit comes back verified in a
+  SHA-256 repository. If it does not, the hub stops at step 3 with
+  `commit_not_verified` and leaves only a commit object with no ref.
+- Not proved: the text of GitHub's answer when a ruleset refuses a branch (the
+  hub compares only the start of the message, as for the tag path).
 
 ### Dispatch and follow (P2-03)
 

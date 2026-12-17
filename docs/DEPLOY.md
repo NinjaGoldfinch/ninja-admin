@@ -470,6 +470,43 @@ Limits of alphas, said plainly:
   `waiting`); and that a boolean input takes the string "true" from an App
   token as it does from the `gh` tool.
 
+Version bump pull requests. The hub can open the pull request that bumps the
+version itself (`POST /api/releases/bump`, P3-05); merging stays yours, on
+GitHub. Never POST this route by hand: it opens a real pull request. It uses
+the GitHub App with a token made for that one job (one repository, Contents
+write and Pull requests write), which it drops at the end. The page for it is a
+later task, so nothing changes on the Releases page yet.
+
+1. In the GitHub App's settings give **Pull requests: Read and write** (Sam set
+   this on 2026-12-17). Accept a pending permission request on the installation
+   if GitHub shows one. Until then the hub answers `app_cannot_bump` ("the
+   GitHub App cannot write contents and pull requests yet") and makes nothing.
+2. This version adds a table (migration 11). Copy the database first:
+   `systemctl stop ninja-admin-hub && cp -a /var/lib/ninja-admin/hub.sqlite3* /root/ && systemctl start ninja-admin-hub`,
+   then deploy.
+3. After the deploy add the `bump_files` key inside the service's existing
+   `release` table in `/etc/ninja-admin/hub.toml` (not a second `release =`
+   line), and restart the hub. An older hub refuses the key, so remove it
+   before you roll back:
+
+   - `ninja-admin`: `release = { required_checks = ["check"], bump_files = [{ path = "Cargo.lock", kind = "cargo-lock" }] }`
+   - `kage-api`: `release = { required_checks = ["check"], version_file = { path = "pyproject.toml", kind = "pyproject" }, bump_files = [{ path = "uv.lock", kind = "uv-lock" }, { path = "openapi.json", kind = "openapi" }] }`
+   - `kage-recorder`: none (only its version file changes).
+
+Things to know about bumps:
+
+- The checks the panel will show for a bump pull request are all the checks on
+  its head commit; the service's `required_checks` are not used for it.
+- A branch left after a failure (`branch_left`) is deleted by hand on GitHub.
+  The hub never deletes, updates or merges anything. While it exists the next
+  bump of that version answers `branch_exists`.
+- The default branch may move after the hub read it. The pull request is then
+  behind; update or rebase it on GitHub.
+- The mode of a changed file becomes 100644.
+- Not proved until the first bump: that GitHub marks the hub's commit Verified
+  in a SHA-256 repository. If it does not, the hub stops with
+  `commit_not_verified` and makes no branch.
+
 Things to know. The panel makes stable versions, and (with the `prerelease` config key above, not the signing key) asks
 for alphas. `kage-recorder`'s stable
 release is the panel's signed tag: its CI publishes a release when a pushed

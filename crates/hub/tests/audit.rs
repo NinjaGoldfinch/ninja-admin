@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use hub::audit::{Audit, NewRow, Outcome, Reason, Routes, StepUp, Summary};
+use hub::audit::{Audit, Checked, NewRow, Outcome, Reason, Routes, StepUp, Summary};
 use hub::config::Config;
 use hub::secrets::Secrets;
 use rusqlite::Connection;
@@ -1861,4 +1861,16 @@ async fn no_secret_or_request_text_reaches_an_audit_row() {
 
 fn marker_challenge() -> String {
     b64(M_CHALLENGE.as_bytes())
+}
+
+#[test]
+fn the_bump_branch_is_made_from_the_parsed_version_alone() {
+    let v = hub::release_rules::parse_version("1.20.3").unwrap();
+    let s = Summary::new()
+        .checked("branch", Checked::bump_branch(&v))
+        .checked("version", Checked::declared(&v));
+    assert_eq!(
+        serde_json::from_str::<Value>(&s.to_json()).unwrap(),
+        json!({"branch": "release-bump/v1.20.3", "version": "1.20.3"})
+    );
 }

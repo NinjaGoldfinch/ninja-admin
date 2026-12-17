@@ -21,8 +21,9 @@ use contract::{Manifest, Metrics, Status};
 use super::SourceError;
 use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
 use super::github::{
-    BranchHead, CommitsSince, GhRelease, TagRef, parse_branch_commit, parse_commits_since,
-    parse_default_branch, parse_gh_release, parse_tag_ref,
+    BranchHead, BranchRef, CommitTree, CommitsSince, GhRelease, PullState, TagRef,
+    parse_branch_commit, parse_branch_ref, parse_commit_tree, parse_commits_since,
+    parse_default_branch, parse_file_contents_max, parse_gh_release, parse_pull, parse_tag_ref,
 };
 use super::github::{
     CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
@@ -288,6 +289,53 @@ impl ReleaseReads for FakeGitHub {
             Some(body) => parse_tag_ref(&body).map(Some),
             None => Ok(None),
         }
+    }
+
+    async fn bump_file_at(
+        &self,
+        repo: &str,
+        path: &str,
+        commit: &str,
+    ) -> Result<FileAt, SourceError> {
+        check_repo(repo)?;
+        if !is_repo_path(path) || !is_full_commit_id(commit) {
+            return Err(SourceError::Refused("bad name".into()));
+        }
+        let rel = format!("repos/{repo}/contents/{commit}/{path}.json");
+        match self.source.body(&rel)? {
+            Some(body) => parse_file_contents_max(&body, crate::bump_edit::BUMP_FILE_MAX),
+            None => Ok(FileAt::Missing),
+        }
+    }
+
+    async fn commit_tree(&self, repo: &str, commit: &str) -> Result<CommitTree, SourceError> {
+        check_repo(repo)?;
+        if !is_full_commit_id(commit) {
+            return Err(SourceError::Refused("bad name".into()));
+        }
+        let rel = format!("repos/{repo}/git/commits/{commit}.json");
+        parse_commit_tree(&self.source.required(&rel)?, commit)
+    }
+
+    async fn branch_ref(&self, repo: &str, branch: &str) -> Result<Option<BranchRef>, SourceError> {
+        check_repo(repo)?;
+        check_ref(branch)?;
+        match self
+            .source
+            .body(&format!("repos/{repo}/git/ref/heads/{branch}.json"))?
+        {
+            Some(body) => parse_branch_ref(&body, branch).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn pull(&self, repo: &str, number: u64) -> Result<PullState, SourceError> {
+        check_repo(repo)?;
+        parse_pull(
+            &self
+                .source
+                .required(&format!("repos/{repo}/pulls/{number}.json"))?,
+        )
     }
 }
 

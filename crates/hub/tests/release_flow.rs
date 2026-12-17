@@ -298,6 +298,43 @@ impl Backend for Fake {
         ));
         ready(*self.dispatch_answer.lock().unwrap())
     }
+    // The bump reads and writes are tested in `tests/bump.rs`.
+    fn bump_file_at<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<FileAt, SourceError>> {
+        ready(Ok(FileAt::Missing))
+    }
+    fn commit_tree<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<hub::sources::github::CommitTree, SourceError>> {
+        ready(Err(SourceError::Unavailable("not used".into())))
+    }
+    fn branch_ref<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<Option<hub::sources::github::BranchRef>, SourceError>> {
+        ready(Ok(None))
+    }
+    fn pull<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+    ) -> Fut<'a, Result<hub::sources::github::PullState, SourceError>> {
+        ready(Err(SourceError::Unavailable("not used".into())))
+    }
+    fn open_bump<'a>(
+        &'a self,
+        _: &'a hub::sources::github_rest::BumpWrite<'a>,
+    ) -> Fut<'a, Result<hub::sources::github_rest::BumpOpened, hub::sources::github_rest::BumpError>>
+    {
+        panic!("a bump is not opened in this test file")
+    }
 }
 
 struct Rig {

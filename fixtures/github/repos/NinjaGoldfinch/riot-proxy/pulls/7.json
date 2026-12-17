@@ -1,0 +1,7 @@
+{
+  "number": 7,
+  "state": "open",
+  "merged": false,
+  "head": { "ref": "release-bump/v0.2.0", "sha": "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5" },
+  "base": { "ref": "main" }
+}

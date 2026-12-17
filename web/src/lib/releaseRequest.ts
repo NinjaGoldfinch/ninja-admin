@@ -40,7 +40,8 @@ export type ReleaseAnswer =
 	| {
 			kind: "refused";
 			error: string;
-			// Only for tag_not_verified, and only a fixed-looking name.
+			// Only for tag_not_verified (a fixed-looking name) and ref_refused
+			// (exactly `ruleset`).
 			reason?: string;
 			maybeCreated: boolean;
 	  }
@@ -101,13 +102,86 @@ export async function postRelease(
 	return {
 		kind: "refused",
 		error,
-		...(error === "tag_not_verified" &&
-		typeof reason === "string" &&
-		ERROR_NAME.test(reason)
-			? { reason }
+		...((error === "tag_not_verified" &&
+			typeof reason === "string" &&
+			ERROR_NAME.test(reason)) ||
+		(error === "ref_refused" && reason === "ruleset")
+			? { reason: reason as string }
 			: {}),
 		maybeCreated: o?.maybe_created === true,
 	};
+}
+
+// Exactly these keys.
+export type PrereleaseBody = {
+	service: string;
+	commit: string;
+	request_id: string;
+};
+
+export function prereleaseBody(
+	service: string,
+	commit: string,
+	requestId: string,
+): PrereleaseBody {
+	return { service, commit, request_id: requestId };
+}
+
+export type PrereleaseAnswer =
+	| { kind: "started"; runId: number | null }
+	| { kind: "step_up" }
+	| { kind: "signed_out" }
+	// maybeStarted: the hub says a run may have started.
+	| { kind: "refused"; error: string; maybeStarted: boolean }
+	| { kind: "no_answer" };
+
+// POST /api/releases/prerelease. The answer's `run_url` and `message` are never
+// read.
+export async function postPrerelease(
+	body: PrereleaseBody,
+	f: FetchLike = realFetch,
+	// The exact text to send. A retry sends the same text, byte for byte.
+	text: string = JSON.stringify(body),
+): Promise<PrereleaseAnswer> {
+	let res: Response;
+	try {
+		res = await f("/api/releases/prerelease", {
+			method: "POST",
+			credentials: "same-origin",
+			headers: { "Content-Type": "application/json" },
+			body: text,
+		});
+	} catch {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 401) return { kind: "signed_out" };
+	let parsed: unknown;
+	try {
+		parsed = await res.json();
+	} catch {
+		return res.status === 202
+			? { kind: "started", runId: null }
+			: { kind: "no_answer" };
+	}
+	const o = rec(parsed);
+	if (res.status === 202) {
+		const id = o?.run_id;
+		return {
+			kind: "started",
+			runId:
+				typeof id === "number" && Number.isSafeInteger(id) && id > 0
+					? id
+					: null,
+		};
+	}
+	const error = o?.error;
+	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 403 && error === "step_up_required") {
+		return { kind: "step_up" };
+	}
+	return { kind: "refused", error, maybeStarted: o?.maybe_started === true };
 }
 
 export type PreviewAnswer =

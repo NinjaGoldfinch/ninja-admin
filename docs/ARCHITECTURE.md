@@ -1204,11 +1204,64 @@ own and so **Proposed**, as above.
   `tag_url` is never used.
 - **Style.** Classes only, no `style` attribute and no form that can submit, as
   the page's policy needs.
+- **Two rows (Proposed).** The card shows `Stable:` with the latest stable tag or
+  "No stable tag yet", and `Alpha:` with the newest alpha of the declared version
+  and its short commit, or "No alpha yet". A preview with no `prerelease` object
+  (or a malformed one, which the parser reads as none) shows "The hub sent no
+  alpha details."; `configured` false shows the `no_prerelease` text. Neither
+  shows a button, and neither touches the stable card.
+- **The Publish alpha button (Proposed).** It sits beside the stable controls
+  and does not depend on the signing key. It is off, with the reason in words,
+  while the stream is not live, while a request is being sent, while an alpha
+  attempt is open, while the latest alpha request is live (`dispatching`,
+  `queued`, `waiting`, `running`) and when the preview's `outcome` is not
+  `allowed`. `already_released` reads "Declare the next version to publish
+  alphas."
+- **The alpha confirm (Proposed).** "Publish an alpha of 0.1.0 from main at
+  1a2b3c4d5e6f?" (12 characters of the commit the preview gave), then that CI
+  names and publishes it and that a fresh passkey check is needed. When the
+  newest alpha is already on that commit it adds "This commit already has
+  v0.1.0-alpha.23. CI builds it again and replaces that alpha's files." There is
+  no notes box. The attempt is kept apart from the stable one: one request id,
+  made when the confirm is pressed, and a retry after no answer sends the same
+  text.
+- **The alpha follow (Proposed).** While the latest alpha request is live the
+  page reads the preview again, no faster than once a minute (the hub's follower
+  passes once a minute) and never with `fresh=1`, up to 45 re-reads (at least 45
+  minutes; the first publish runs took 9 to 24), then asks for Refresh. A 429, a
+  5xx or a lost connection waits for the next read. When a stable follow is also
+  live its pace leads, and only alpha-paced reads count towards the 45. Refresh
+  resets both counts.
+- **The run and release links (Proposed).** `https://github.com/<repo>/actions/runs/<id>`
+  only for a repository that passes the page's check and a run id that is a whole
+  number above 0. The release link is built for an alpha tag by its own rule: the
+  prefix, `MAJOR.MINOR.PATCH`, a dash, a label of letters, a dot and a number, at
+  most 64 characters. The preview has no tag pattern, so the prefix is the stable
+  grammar's (0 to 32 letters, digits, `-` and `_`). The stable link refuses alpha
+  tags and the alpha link refuses stable ones. The hub's `run_url` and `tag_url`
+  are never used.
+- **The alpha state line (Proposed).** Fixed text keyed by state, with the run
+  link while the request is live and for `failed`, `not_published` and `lost`
+  when a run id exists, and the release link when `published`. `published` with
+  `republished` says the run finished and the commit already had this alpha, so
+  it was built again or nothing new was published. A run that built another
+  commit adds "main moved before the run started; CI built <12 characters>".
+  `failed` says to re-run its failed jobs on GitHub or land a commit, as until
+  then the commit's checks count as failed. `lost` and `dispatch_unknown` say a
+  run may have started; "No run was started." is said only for names the hub
+  never sends with `maybe_started`. The hub's `message` and `workflow` are never
+  read.
+- **The tag ruleset texts (Proposed).** A stable `ref_refused` with `reason`
+  exactly `ruleset` says "GitHub refused the tag: a ruleset blocks it. Add the
+  hub's GitHub App to the ruleset's bypass list." Without it the text is
+  "GitHub refused to create the tag's reference. If the repository has a tag
+  ruleset, add the hub's GitHub App to its bypass list." Neither is "no answer".
 
 ### Alpha builds from the panel
 
 `crates/hub/src/prerelease.rs` (a child module of `release.rs`). The hub half
-only: the page and its button come in a later task. Every name, state, limit and
+only; the page and its button are described in "The release page (P3-03)"
+above. Every name, state, limit and
 text here is the hub's own and **Proposed**. There is no `releases` stream topic
 in the merged code, so the state reaches the page through the preview's
 `prerelease.latest_request` and its re-read.

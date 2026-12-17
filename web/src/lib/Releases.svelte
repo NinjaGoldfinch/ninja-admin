@@ -4,11 +4,20 @@ import { deployRows } from "./deploys";
 import ReleaseConfirm from "./ReleaseConfirm.svelte";
 import {
 	getPreview,
+	type PrereleaseBody,
+	postPrerelease,
 	postRelease,
+	prereleaseBody,
 	type ReleaseBody,
 	releaseBody,
 } from "./releaseRequest";
 import {
+	ALPHA_LIVE,
+	ALPHA_STEP_UP_TEXT,
+	ALPHA_WAITING_TEXT,
+	alphaReasonText,
+	alphaTagLink,
+	builtOtherText,
 	cleanNotes,
 	FOLLOWING,
 	lastReadText,
@@ -16,11 +25,16 @@ import {
 	NOTES_REFUSED_TEXT,
 	notesStateText,
 	notVerifiedText,
+	type Prerelease,
 	type Preview,
+	PUBLISHED_AGAIN_TEXT,
+	prereleaseStateText,
 	previewReasonText,
 	RELEASE_STEP_UP_TEXT,
+	refRefusedText,
 	releaseReasonText,
 	requestStateText,
+	runLink,
 	SIGNING_NOT_SET_TEXT,
 	tagLink,
 } from "./releases";
@@ -35,6 +49,7 @@ let {
 	onsignedout = () => {},
 	newId = () => crypto.randomUUID(),
 	followMs = 30000,
+	alphaFollowMs = 60000,
 	now = () => new Date(),
 }: {
 	stream: Stream;
@@ -43,6 +58,8 @@ let {
 	onsignedout?: () => void;
 	newId?: () => string;
 	followMs?: number;
+	// The hub's follower passes once a minute: no faster.
+	alphaFollowMs?: number;
 	now?: () => Date;
 } = $props();
 
@@ -51,6 +68,9 @@ const LOADS_AT_ONCE = 4;
 
 // How many re-reads the follow makes before it asks for a Refresh.
 const FOLLOW_MAX = 20;
+// The alpha follow: 45 re-reads a minute apart is at least 45 minutes (the
+// publish runs took 9 to 24).
+const ALPHA_FOLLOW_MAX = 45;
 
 type Kind = "patch" | "minor" | "major";
 const KINDS: Kind[] = ["patch", "minor", "major"];
@@ -80,6 +100,31 @@ type Attempt = {
 	note: string | null;
 };
 
+// The attempt for an alpha, kept apart from the stable one. Its body is built
+// once: every send uses the same request id and the same text.
+type AlphaAttempt = {
+	service: string;
+	repo: string;
+	version: string;
+	branch: string;
+	commit: string;
+	// The newest alpha's tag when it is already on this commit.
+	existing: string | null;
+	phase: "panel" | "sending" | "no_answer" | "started" | "ended";
+	requestId: string | null;
+	body: PrereleaseBody | null;
+	json: string | null;
+	retried: boolean;
+	runId: number | null;
+	note: string | null;
+};
+
+const ALPHA_NO_ANSWER_TEXT =
+	"No answer from the hub. A run may or may not have started. Try again sends the same request.";
+const ALPHA_FOLLOWING_TEXT =
+	"The first request is still under way. The page is following it.";
+const ALPHA_STARTED_TEXT = "Alpha requested. The page is following the run.";
+
 const NO_ANSWER_TEXT =
 	"No answer from the hub. The tag may or may not have been made. Try again sends the same request.";
 const FOLLOWING_TEXT =
@@ -90,6 +135,8 @@ const NOT_LIVE_TEXT = "Waiting for the connection to the hub.";
 let view = $state<StreamState>({ status: "connecting", items: new Map() });
 let cards = $state<Record<string, Card>>({});
 let attempts = $state<Record<string, Attempt>>({});
+let alphaAttempts = $state<Record<string, AlphaAttempt>>({});
+let alphaGaveUp = $state<Record<string, boolean>>({});
 let chosen = $state<Record<string, Kind>>({});
 let notes = $state<Record<string, string>>({});
 let gaveUp = $state<Record<string, boolean>>({});
@@ -100,6 +147,7 @@ const readAt: Record<string, Date> = {};
 let disposed = false;
 
 const follows = new Map<string, number>();
+const alphaFollows = new Map<string, number>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const loading = new Set<string>();
 // A reload asked for while one is under way; true when it must skip the hub's
@@ -156,37 +204,63 @@ function stopTimer(service: string) {
 	timers.delete(service);
 }
 
-// Looks at the service's latest request: while it is tagging or unconfirmed
-// the preview is read again every `followMs`, up to FOLLOW_MAX times.
+// Looks at the service's latest requests. While a stable one is tagging or
+// unconfirmed the preview is read again every `followMs`, up to FOLLOW_MAX
+// times. While an alpha one is live it is read again every `alphaFollowMs`, up
+// to ALPHA_FOLLOW_MAX times, and only reads at that pace count. The stable pace
+// leads when both are live. No re-read is ever fresh.
 function plan(service: string) {
 	stopTimer(service);
 	if (disposed) return;
-	const state = cards[service]?.preview?.latestRequest?.state;
-	if (state === undefined || !FOLLOWING.has(state)) {
+	const p = cards[service]?.preview;
+	const state = p?.latestRequest?.state;
+	const stableLive = state !== undefined && FOLLOWING.has(state);
+	const astate = p?.prerelease?.latestRequest?.state;
+	const alphaLive = astate !== undefined && ALPHA_LIVE.has(astate);
+	if (!stableLive) {
 		follows.delete(service);
 		gaveUp[service] = false;
-		return;
 	}
-	const n = follows.get(service) ?? 0;
-	if (n >= FOLLOW_MAX) {
-		gaveUp[service] = true;
-		return;
+	if (!alphaLive) {
+		alphaFollows.delete(service);
+		alphaGaveUp[service] = false;
 	}
+	let stableTick = false;
+	if (stableLive) {
+		if ((follows.get(service) ?? 0) >= FOLLOW_MAX) gaveUp[service] = true;
+		else stableTick = true;
+	}
+	let alphaTick = false;
+	if (alphaLive) {
+		if ((alphaFollows.get(service) ?? 0) >= ALPHA_FOLLOW_MAX) {
+			alphaGaveUp[service] = true;
+		} else {
+			alphaTick = true;
+		}
+	}
+	if (!stableTick && !alphaTick) return;
+	const ms = stableTick ? followMs : alphaFollowMs;
 	timers.set(
 		service,
 		setTimeout(() => {
 			timers.delete(service);
 			if (disposed) return;
-			follows.set(service, (follows.get(service) ?? 0) + 1);
+			if (stableTick) follows.set(service, (follows.get(service) ?? 0) + 1);
+			if (alphaTick && ms >= alphaFollowMs) {
+				alphaFollows.set(service, (alphaFollows.get(service) ?? 0) + 1);
+			}
 			void load(service);
-		}, followMs),
+		}, ms),
 	);
 }
 
 async function load(service: string, fresh = false): Promise<void> {
 	if (disposed) return;
 	// Never while a request is being sent.
-	if (attempts[service]?.phase === "sending") {
+	if (
+		attempts[service]?.phase === "sending" ||
+		alphaAttempts[service]?.phase === "sending"
+	) {
 		plan(service);
 		return;
 	}
@@ -236,6 +310,8 @@ async function load(service: string, fresh = false): Promise<void> {
 function refresh(service: string) {
 	follows.delete(service);
 	gaveUp[service] = false;
+	alphaFollows.delete(service);
+	alphaGaveUp[service] = false;
 	void load(service, true);
 }
 
@@ -366,6 +442,8 @@ async function send(service: string, id: string) {
 			end(service, a.retried ? FOLLOWING_TEXT : releaseReasonText(r.error));
 		} else if (r.error === "tag_not_verified") {
 			end(service, notVerifiedText(r.reason));
+		} else if (r.error === "ref_refused" && !r.maybeCreated) {
+			end(service, refRefusedText(r.reason));
 		} else {
 			end(service, releaseReasonText(r.maybeCreated ? "ref_unknown" : r.error));
 		}
@@ -397,6 +475,153 @@ function dismiss(service: string) {
 	}
 }
 
+function alphaBusy(service: string): boolean {
+	const p = alphaAttempts[service]?.phase;
+	return p === "panel" || p === "sending" || p === "no_answer";
+}
+
+// The reason the Publish alpha button is off, or null when it is on.
+function alphaBlocked(p: Preview, pr: Prerelease): string | null {
+	const s = p.service;
+	if (view.status !== "live") return NOT_LIVE_TEXT;
+	if (
+		attempts[s]?.phase === "sending" ||
+		alphaAttempts[s]?.phase === "sending"
+	) {
+		return "A request is being sent for this service.";
+	}
+	if (alphaBusy(s)) return "An alpha request is open for this service.";
+	const st = pr.latestRequest?.state;
+	if (st !== undefined && ALPHA_LIVE.has(st)) {
+		return "An alpha run is under way for this service.";
+	}
+	if (pr.outcome !== "allowed") return alphaReasonText(pr.outcome);
+	return null;
+}
+
+function openAlpha(p: Preview) {
+	const pr = p.prerelease;
+	if (pr === null || !pr.configured || alphaBlocked(p, pr) !== null) return;
+	alphaAttempts[p.service] = {
+		service: p.service,
+		repo: p.repo,
+		version: pr.declared ?? "",
+		branch: pr.branch,
+		commit: p.commit,
+		existing:
+			pr.newest !== null && pr.newest.commit === p.commit
+				? pr.newest.tag
+				: null,
+		phase: "panel",
+		requestId: null,
+		body: null,
+		json: null,
+		retried: false,
+		runId: null,
+		note: null,
+	};
+}
+
+function cancelAlpha(service: string) {
+	if (alphaAttempts[service]?.phase === "panel") delete alphaAttempts[service];
+}
+
+// Makes the one request id and body of this alpha attempt, and sends.
+function confirmAlpha(service: string) {
+	const a = alphaAttempts[service];
+	if (a === undefined || a.phase !== "panel") return;
+	const id = newId();
+	const body = prereleaseBody(a.service, a.commit, id);
+	a.requestId = id;
+	a.body = body;
+	a.json = JSON.stringify(body);
+	a.phase = "sending";
+	void sendAlpha(service, id);
+}
+
+function endAlpha(service: string, note: string) {
+	const a = alphaAttempts[service];
+	if (a === undefined) return;
+	a.phase = "ended";
+	a.body = null;
+	a.json = null;
+	a.note = note;
+	void load(service);
+}
+
+async function sendAlpha(service: string, id: string) {
+	const mine = () => !disposed && alphaAttempts[service]?.requestId === id;
+	const a0 = alphaAttempts[service];
+	const body = a0?.body;
+	const text = a0?.json;
+	if (!body || !text) return;
+	const out = await withStepUp(
+		() => postPrerelease(body, fetcher, text),
+		(r) => r.kind === "step_up",
+		credentials,
+		fetcher,
+		mine,
+	);
+	if (!mine()) return;
+	const a = alphaAttempts[service];
+	if (a === undefined) return;
+	if (out.kind === "problem") {
+		if (out.problem === "signed_out") {
+			onsignedout();
+			return;
+		}
+		endAlpha(service, ALPHA_STEP_UP_TEXT[out.problem]);
+		return;
+	}
+	const r = out.result;
+	if (r.kind === "signed_out") {
+		onsignedout();
+	} else if (r.kind === "started") {
+		a.runId = r.runId;
+		a.phase = "started";
+		a.body = null;
+		a.json = null;
+		a.note = null;
+		void load(service);
+	} else if (r.kind === "refused") {
+		if (r.maybeStarted) {
+			endAlpha(service, alphaReasonText("dispatch_unknown"));
+		} else if (r.error === "under_way") {
+			endAlpha(
+				service,
+				a.retried ? ALPHA_FOLLOWING_TEXT : alphaReasonText(r.error),
+			);
+		} else {
+			endAlpha(service, alphaReasonText(r.error));
+		}
+	} else if (r.kind === "no_answer") {
+		a.phase = "no_answer";
+		a.note = ALPHA_NO_ANSWER_TEXT;
+	} else {
+		endAlpha(service, ALPHA_STEP_UP_TEXT.still_needed);
+	}
+}
+
+// Sends the same alpha request again, with the same id and the same text.
+function tryAgainAlpha(service: string) {
+	const a = alphaAttempts[service];
+	if (a === undefined || a.phase !== "no_answer" || a.requestId === null) {
+		return;
+	}
+	a.phase = "sending";
+	a.retried = true;
+	a.note = null;
+	void sendAlpha(service, a.requestId);
+}
+
+function dismissAlpha(service: string) {
+	const a = alphaAttempts[service];
+	if (a?.phase === "no_answer" || a?.phase === "ended") {
+		delete alphaAttempts[service];
+		void load(service);
+	}
+}
+
 function shortSha(s: string): string {
 	return s.slice(0, 7);
 }
@@ -417,6 +642,7 @@ function shortSha(s: string): string {
 		{@const card = cards[s]}
 		{@const p = card?.preview ?? null}
 		{@const a = attempts[s]}
+		{@const aa = alphaAttempts[s]}
 		<div class="mt-4 max-w-3xl rounded-md border border-border p-4 text-sm text-2" data-release={s}>
 			<div class="flex flex-wrap items-center gap-3">
 				<h2 class="text-base font-medium text-text">{s}</h2>
@@ -448,12 +674,43 @@ function shortSha(s: string): string {
 
 			{#if p !== null}
 				{@const off = blocked(p)}
+				{@const pr = p.prerelease}
+				{@const aoff = pr !== null && pr.configured ? alphaBlocked(p, pr) : null}
 				{@const link = p.latestRequest ? tagLink(p.repo, p.latestRequest.tag) : null}
+				{#snippet alphaControls()}
+					{#if pr !== null && pr.configured}
+						<button
+							type="button"
+							class={BUTTON_CLASS}
+							disabled={aoff !== null}
+							onclick={() => openAlpha(p)}
+						>
+							Publish alpha
+						</button>
+						{#if aoff !== null}
+							<span class="text-xs text-muted" data-alpha-reason>{aoff}</span>
+						{/if}
+					{/if}
+				{/snippet}
 				<p class="mt-2" data-head>
 					{p.repo}, branch {p.defaultBranch}, head <span class="text-text">{p.commit}</span>
 				</p>
 				<p class="mt-1" data-latest-stable>
-					Latest stable tag: <span class="text-text">{p.latestStable ?? "No stable tag yet"}</span>
+					Stable: <span class="text-text">{p.latestStable ?? "No stable tag yet"}</span>
+				</p>
+				<p class="mt-1" data-alpha>
+					Alpha:
+					<span class="text-text">
+						{#if pr === null}
+							The hub sent no alpha details.
+						{:else if !pr.configured}
+							{alphaReasonText("no_prerelease")}
+						{:else if pr.newest !== null}
+							{pr.newest.tag} at {pr.newest.commit.slice(0, 12)}
+						{:else}
+							No alpha yet
+						{/if}
+					</span>
 				</p>
 
 				<h3 class="mt-3 text-13 font-medium text-text">Commits since the last stable tag</h3>
@@ -555,7 +812,67 @@ function shortSha(s: string): string {
 						{#if off !== null}
 							<span class="text-xs text-muted" data-reason>{off}</span>
 						{/if}
+						{@render alphaControls()}
 					</div>
+				{/if}
+				{#if !p.signingSet && pr !== null && pr.configured}
+					<div class="mt-3 flex flex-wrap items-center gap-3">
+						{@render alphaControls()}
+					</div>
+				{/if}
+
+				{#if aa !== undefined && aa.phase === "panel"}
+					<ReleaseConfirm
+						service={aa.service}
+						version={aa.version}
+						commit={aa.commit}
+						notes={null}
+						kind="alpha"
+						branch={aa.branch}
+						existing={aa.existing}
+						onconfirm={() => confirmAlpha(s)}
+						oncancel={() => cancelAlpha(s)}
+					/>
+				{:else if aa !== undefined && aa.phase === "sending"}
+					<p class="mt-2 text-xs text-2" data-alpha-attempt>Alpha of {aa.version}: sending…</p>
+				{:else if aa !== undefined && aa.phase === "no_answer"}
+					<p class="mt-2 text-xs text-warn" role="alert" data-alpha-attempt>{aa.note}</p>
+					<div class="mt-1 flex gap-2">
+						<button type="button" class={BUTTON_CLASS} onclick={() => tryAgainAlpha(s)}>Try again</button>
+						<button type="button" class={BUTTON_CLASS} onclick={() => dismissAlpha(s)}>Dismiss</button>
+					</div>
+				{:else if aa !== undefined && aa.phase === "ended"}
+					<p class="mt-2 text-xs text-warn" role="alert" data-alpha-attempt>{aa.note}</p>
+				{:else if aa !== undefined && aa.phase === "started" && pr?.latestRequest?.requestId !== aa.requestId}
+					{@const rl = aa.runId !== null ? runLink(aa.repo, aa.runId) : null}
+					<p class="mt-2 text-xs text-2" data-alpha-attempt>
+						{ALPHA_STARTED_TEXT}
+						{#if rl !== null}
+							<a class="text-text underline" href={rl} target="_blank" rel="noopener noreferrer">Open the run</a>
+						{/if}
+					</p>
+				{/if}
+
+				{#if pr !== null && pr.latestRequest !== null}
+					{@const lr = pr.latestRequest}
+					{@const runHref = lr.runId !== null && lr.state !== "published" ? runLink(p.repo, lr.runId) : null}
+					{@const relHref = lr.state === "published" && lr.tag !== null ? alphaTagLink(p.repo, lr.tag) : null}
+					<p class="mt-2 text-xs {lr.state === 'published' ? 'text-ok' : lr.state === 'failed' || lr.state === 'lost' || lr.state === 'refused' || lr.state === 'not_published' ? 'text-warn' : 'text-2'}" data-alpha-request>
+						{lr.tag ?? `Alpha of ${lr.version}`}:
+						{lr.state === "published" && lr.republished ? PUBLISHED_AGAIN_TEXT : prereleaseStateText(lr.state)}
+						{#if runHref !== null}
+							<a class="text-text underline" href={runHref} target="_blank" rel="noopener noreferrer">Open the run</a>
+						{/if}
+						{#if relHref !== null}
+							<a class="text-text underline" href={relHref} target="_blank" rel="noopener noreferrer">View release on GitHub</a>
+						{/if}
+					</p>
+					{#if lr.runCommit !== null && lr.runCommit !== lr.commit}
+						<p class="mt-1 text-xs text-warn" data-alpha-built-other>{builtOtherText(pr.branch, lr.runCommit)}</p>
+					{/if}
+					{#if alphaGaveUp[s]}
+						<p class="mt-1 text-xs text-warn" data-alpha-waiting>{ALPHA_WAITING_TEXT}</p>
+					{/if}
 				{/if}
 
 				{#if a !== undefined && a.phase === "panel"}

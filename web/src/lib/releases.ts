@@ -27,6 +27,27 @@ export type LatestRequest = {
 	notesState: string;
 };
 
+export type PrereleaseRequest = {
+	requestId: string;
+	commit: string;
+	// The commit the run built, once known.
+	runCommit: string | null;
+	version: string;
+	state: string;
+	runId: number | null;
+	tag: string | null;
+	republished: boolean;
+};
+
+export type Prerelease = {
+	configured: boolean;
+	branch: string;
+	declared: string | null;
+	outcome: string;
+	newest: { tag: string; commit: string } | null;
+	latestRequest: PrereleaseRequest | null;
+};
+
 export type Preview = {
 	service: string;
 	repo: string;
@@ -49,6 +70,9 @@ export type Preview = {
 	proposals: { patch: string; minor: string; major: string };
 	results: Outcome[];
 	latestRequest: LatestRequest | null;
+	// Null when the hub sent none or a malformed one. Never a reason to drop
+	// the stable card.
+	prerelease: Prerelease | null;
 };
 
 const NAME = /^[a-z][a-z0-9_]{0,39}$/;
@@ -131,6 +155,88 @@ function parseLatest(v: unknown): LatestRequest | null {
 	return { requestId, tag, state, notesState };
 }
 
+const fullCommit = (v: unknown): string | null =>
+	typeof v === "string" && COMMIT.test(v) ? v : null;
+
+function parseNewest(v: unknown): Prerelease["newest"] {
+	const o = rec(v);
+	const tag = str(o?.tag);
+	const commit = fullCommit(o?.commit);
+	if (tag === null || commit === null || !ALPHA_TAG.test(tag)) return null;
+	if (tag.length > 64) return null;
+	return { tag, commit };
+}
+
+function parsePrereleaseRequest(v: unknown): PrereleaseRequest | null {
+	const o = rec(v);
+	if (o === null) return null;
+	const requestId = str(o.request_id);
+	const commit = fullCommit(o.commit);
+	const runCommit = o.run_commit === null ? null : fullCommit(o.run_commit);
+	const version = tagStr(o.version);
+	const state = str(o.state);
+	const runId = o.run_id;
+	const tag = o.tag === null ? null : tagStr(o.tag);
+	const rep = o.republished;
+	if (
+		requestId === null ||
+		commit === null ||
+		(o.run_commit !== null && runCommit === null) ||
+		version === null ||
+		state === null ||
+		!NAME.test(state) ||
+		(runId !== null &&
+			!(
+				typeof runId === "number" &&
+				Number.isSafeInteger(runId) &&
+				runId > 0
+			)) ||
+		(o.tag !== null && tag === null) ||
+		(rep !== undefined && typeof rep !== "boolean")
+	) {
+		return null;
+	}
+	return {
+		requestId,
+		commit,
+		runCommit,
+		version,
+		state,
+		runId: runId === null || runId === undefined ? null : (runId as number),
+		tag,
+		republished: rep === true,
+	};
+}
+
+// The preview's `prerelease` object. The hub's `message` and `workflow` are
+// never read. A malformed `newest` or `latest_request` becomes null on its own.
+export function parsePrerelease(v: unknown): Prerelease | null {
+	const o = rec(v);
+	if (o === null) return null;
+	const branch = str(o.branch);
+	const outcome = str(o.outcome);
+	const declared = o.declared;
+	if (
+		typeof o.configured !== "boolean" ||
+		branch === null ||
+		outcome === null ||
+		!NAME.test(outcome) ||
+		(declared !== null &&
+			declared !== undefined &&
+			(typeof declared !== "string" || declared.length > 64))
+	) {
+		return null;
+	}
+	return {
+		configured: o.configured,
+		branch,
+		declared: declared ?? null,
+		outcome,
+		newest: parseNewest(o.newest),
+		latestRequest: parsePrereleaseRequest(o.latest_request),
+	};
+}
+
 // The hub's preview, checked field by field. A malformed top level gives null,
 // and a malformed entry in a list is dropped.
 export function parsePreview(raw: unknown): Preview | null {
@@ -199,6 +305,7 @@ export function parsePreview(raw: unknown): Preview | null {
 		proposals: { patch, minor, major },
 		results: parseResults(o.results),
 		latestRequest: parseLatest(o.latest_request),
+		prerelease: parsePrerelease(o.prerelease),
 	};
 }
 
@@ -280,7 +387,10 @@ export const RELEASE_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
 		"tag_not_verified",
 		"GitHub did not verify the tag's signature. No tag was made.",
 	],
-	["ref_refused", "GitHub refused to create the tag's reference."],
+	[
+		"ref_refused",
+		"GitHub refused to create the tag's reference. If the repository has a tag ruleset, add the hub's GitHub App to its bypass list.",
+	],
 	[
 		"ref_unknown",
 		"GitHub did not say whether the tag was made. The hub is looking.",
@@ -288,6 +398,16 @@ export const RELEASE_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
 	["tag_lost", "No tag was found on GitHub for this request."],
 	["unavailable", "The hub's database is not available. Try again."],
 ]);
+
+export const REF_REFUSED_RULESET_TEXT =
+	"GitHub refused the tag: a ruleset blocks it. Add the hub's GitHub App to the ruleset's bypass list.";
+
+// The text for a ref_refused answer: the ruleset one only for exactly `ruleset`.
+export function refRefusedText(reason: string | undefined): string {
+	return reason === "ruleset"
+		? REF_REFUSED_RULESET_TEXT
+		: releaseReasonText("ref_refused");
+}
 
 // A name the page does not know shows as itself, as text.
 export function releaseReasonText(name: string): string {
@@ -393,13 +513,43 @@ const REPO = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const TAG =
 	/^[A-Za-z0-9_-]{0,32}(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 
+const ALPHA_TAG =
+	/^[A-Za-z0-9_-]{0,32}(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-[A-Za-z]{1,20}\.(?:0|[1-9][0-9]*)$/;
+
 // The link to a tag, built for this repository only. The hub's own `tag_url`
 // is never used.
+function goodRepo(repo: string | null): repo is string {
+	if (repo === null || !REPO.test(repo)) return false;
+	return !repo.split("/").some((p) => p === "." || p === "..");
+}
+
 export function tagLink(repo: string | null, tag: string): string | null {
-	if (repo === null || !REPO.test(repo)) return null;
-	if (repo.split("/").some((p) => p === "." || p === "..")) return null;
+	if (!goodRepo(repo)) return null;
 	if (tag.length < 1 || tag.length > 64 || !TAG.test(tag)) return null;
 	return `https://github.com/${repo}/releases/tag/${tag}`;
+}
+
+// The link to a run: a whole run id above 0 only.
+export function runLink(repo: string | null, runId: number): string | null {
+	if (!goodRepo(repo)) return null;
+	if (!Number.isSafeInteger(runId) || runId <= 0) return null;
+	return `https://github.com/${repo}/actions/runs/${runId}`;
+}
+
+// The link to an alpha's release: the prefix, MAJOR.MINOR.PATCH, a dash, a
+// label of letters, a dot and a number. Stable tags have their own link.
+export function alphaTagLink(repo: string | null, tag: string): string | null {
+	if (!goodRepo(repo)) return null;
+	if (tag.length < 1 || tag.length > 64 || !ALPHA_TAG.test(tag)) return null;
+	return `https://github.com/${repo}/releases/tag/${tag}`;
+}
+
+export function alphaConfirmText(
+	version: string,
+	branch: string,
+	commit: string,
+): string {
+	return `alpha of ${version} from ${branch} at ${commit.slice(0, 12)}`;
 }
 
 export type CleanNotes = {
@@ -426,3 +576,119 @@ export function cleanNotes(raw: string): CleanNotes {
 
 export const NOTES_REFUSED_TEXT =
 	"The notes hold a control character other than a line feed or a tab, or are over 8000 characters.";
+
+// ---- alpha builds from the panel (crates/hub/src/prerelease.rs) ----
+
+const NO_RUN = "No run was started.";
+
+// What the alpha POST and the preview's `outcome` can say, by name.
+export const PRERELEASE_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
+	[
+		"no_prerelease",
+		"This service is not switched on for alpha builds from the panel.",
+	],
+	[
+		"version",
+		"The declared version is not three plain numbers, such as 0.1.0.",
+	],
+	["already_released", "Declare the next version to publish alphas."],
+	[
+		"commit",
+		"The head of the default branch is not the commit the checks are for.",
+	],
+	["head_moved", `The default branch moved. ${NO_RUN} Refresh and try again.`],
+	["checks_failed", "A check on the commit has failed."],
+	["checks_pending", "A check on the commit has not finished."],
+	["checks_missing", "A required check has not reported, or no check has run."],
+	["version_file_missing", releaseReasonText("version_file_missing")],
+	["version_file_too_large", releaseReasonText("version_file_too_large")],
+	["version_file_not_utf8", releaseReasonText("version_file_not_utf8")],
+	["version_file_unparseable", releaseReasonText("version_file_unparseable")],
+	["version_file_no_version", releaseReasonText("version_file_no_version")],
+	["version_file_ambiguous", releaseReasonText("version_file_ambiguous")],
+	["bad_request", `The hub did not accept the request. ${NO_RUN}`],
+	["step_up_required", `The hub asks for a fresh passkey check. ${NO_RUN}`],
+	[
+		"request_id_reused",
+		`That request id was used for a different alpha. ${NO_RUN}`,
+	],
+	[
+		"under_way",
+		"The first request for this alpha is still under way on GitHub.",
+	],
+	[
+		"rate_limited",
+		`The hub is asking GitHub too often. ${NO_RUN} Wait a minute and try again.`,
+	],
+	["github_not_set", `The hub has no GitHub access set up. ${NO_RUN}`],
+	["unknown_service", `The hub does not know this service. ${NO_RUN}`],
+	["github_unavailable", `GitHub did not answer. ${NO_RUN}`],
+	["unavailable", `The hub's database is not available. ${NO_RUN} Try again.`],
+	[
+		"app_cannot_dispatch",
+		`The hub's GitHub App cannot start workflows yet. ${NO_RUN}`,
+	],
+	["token_refused", `GitHub refused the hub's short-lived token. ${NO_RUN}`],
+	[
+		"dispatch_refused",
+		`GitHub refused to start the workflow. ${NO_RUN} Nothing was retried.`,
+	],
+	[
+		"dispatch_unknown",
+		"GitHub did not say whether the run was started. A run may have started: look at the Actions page.",
+	],
+]);
+
+export function alphaReasonText(name: string): string {
+	return PRERELEASE_REFUSAL_TEXT.get(name) ?? name;
+}
+
+// The same keys as STEP_UP_TEXT, for an alpha.
+export const ALPHA_STEP_UP_TEXT = {
+	refused: `The passkey check was refused. ${NO_RUN}`,
+	cancelled: `The passkey request was cancelled or timed out. ${NO_RUN}`,
+	limited: `Too many attempts. Wait a few minutes and try again. ${NO_RUN}`,
+	failed: `The passkey check failed. ${NO_RUN}`,
+	still_needed: `The hub still asks for a passkey check. ${NO_RUN}`,
+} as const;
+
+export const PRERELEASE_STATE_TEXT: ReadonlyMap<string, string> = new Map([
+	["dispatching", "The hub is asking GitHub to start the run."],
+	["queued", "The run is queued on GitHub."],
+	["waiting", "The run is waiting for an approval on GitHub."],
+	["running", "The run is running on GitHub."],
+	["published", "The alpha is published."],
+	[
+		"not_published",
+		"The run finished without publishing an alpha. Open the run.",
+	],
+	[
+		"failed",
+		"The run failed. Re-run its failed jobs on GitHub, or land a commit: until then this commit's checks count as failed.",
+	],
+	["refused", `The alpha was refused. ${NO_RUN}`],
+	[
+		"lost",
+		"The hub lost track of the run. A run may have started: look at the Actions page.",
+	],
+]);
+
+export const prereleaseStateText = (state: string): string =>
+	PRERELEASE_STATE_TEXT.get(state) ?? state;
+
+export const ALPHA_LIVE = new Set([
+	"dispatching",
+	"queued",
+	"waiting",
+	"running",
+]);
+
+export const PUBLISHED_AGAIN_TEXT =
+	"The run finished and this commit already had this alpha, so it was built again or nothing new was published (main has not changed).";
+
+export function builtOtherText(branch: string, runCommit: string): string {
+	return `${branch} moved before the run started; CI built ${runCommit.slice(0, 12)}`;
+}
+
+export const ALPHA_WAITING_TEXT =
+	"Still waiting for the run. Press Refresh to look again.";

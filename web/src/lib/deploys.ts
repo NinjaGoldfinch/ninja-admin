@@ -2,6 +2,7 @@
 // (source `board`, key `deploys/<service>`) into one row per service. Pure
 // functions: no Date, Intl or locale call, so the output never depends on the
 // time zone. Anything missing or malformed shows as "—", never as a mark.
+import type { DeployBody } from "./deployRequest";
 import type { StreamItem } from "./stream";
 
 export type Tone = "ok" | "warn" | "loss" | "muted" | "plain";
@@ -407,3 +408,24 @@ export function checkReason(raw: string): string | null {
 	}
 	return t;
 }
+
+// One attempt for each service and environment. It holds the version the
+// button or panel showed, and the body built once for that attempt: every send
+// of the attempt uses the same body and the same request id.
+export type DeployAttempt = {
+	service: string;
+	env: Offer["environment"];
+	repo: string | null;
+	version: string;
+	breakGlass: boolean;
+	// An earlier version chosen from the list. It is fixed when the panel opens.
+	rollback: boolean;
+	// The version live in that environment when the panel opened, if known.
+	live: string | null;
+	phase: "panel" | "sending" | "started" | "no_answer" | "ended";
+	reason: string;
+	requestId: string | null;
+	body: DeployBody | null;
+	runUrl: string | null;
+	note: string | null;
+};

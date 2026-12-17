@@ -273,7 +273,7 @@ gate.
 - [x] A service whose contract `status` reports a version that differs from
       GitHub's deployment history against any configured environment is marked
       "mismatch". A service with no contract yet is never marked.
-- [x] The Deploys screen shows the board and has no buttons yet.
+- [x] The Release and deploy page shows the board and has no buttons yet.
 
 ## P1-06 Hosts
 
@@ -457,7 +457,8 @@ hub opens the bump pull request itself through its GitHub App, with no
 `crates/hub/src/bump_edit.rs`. Part 2 (the route `POST /api/releases/bump`, the
 Git Data writes, migration 11, the preview's `bump` object and the follower) is
 in `crates/hub/src/bump.rs`. Part 3 (the "Prepare next version" button and the
-bump section of the card) is on the Releases page, in `web/src/lib/Releases.svelte`.
+bump section of the release panel) is on the Release and deploy page, in
+`web/src/lib/ReleasePanel.svelte`.
 
 - [x] The panel can start the version-bump pull request for a service and shows
       its state.

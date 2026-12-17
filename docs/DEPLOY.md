@@ -275,7 +275,7 @@ hub makes no lines.
 
    The line holds `Discord webhook set`. A value that is not a Discord
    webhook URL stops the hub at start and the error names the variable only.
-5. To test, deploy a service to staging from the Deploys screen. One line
+5. To test, deploy a service to staging from the Release and deploy page. One line
    appears in the channel when the run goes live, and only one.
    `journalctl -u ninja-admin-hub -n 50` shows "Discord lines are on" and no
    URL.
@@ -372,7 +372,7 @@ before are not filled in.
 
 The hub can make a release tag itself (P3-03): it signs the tag with its own
 signing-only SSH key and creates it through GitHub. It cannot push code. The
-page that uses this is the Releases screen in the panel; these steps get the hub
+page that uses this is the Release and deploy page in the panel; these steps get the hub
 ready for it. Do them in this order.
 
 1. Deploy the version that has this change, as `docs/DEPLOY.md` section 8 and
@@ -443,7 +443,7 @@ for that one dispatch (one repository, Actions write; the GitHub App already
 has Actions read and write from P2), and follows the run. The workflow names the
 alpha and makes its tag and release. The hub can start an alpha and follow it
 now (`POST /api/releases/prerelease`). The "Publish alpha" button is on the
-Releases page, on the service's card, beside the stable controls; it does not
+Release and deploy page, in the service's release panel, beside the stable controls; it does not
 need the release signing key, only the `prerelease` key above. This version
 adds a table (migration 10): copy the database first, as step 1 says. An older
 hub refuses the `prerelease` key, so remove it before you roll back.
@@ -475,7 +475,7 @@ version itself (`POST /api/releases/bump`, P3-05); merging stays yours, on
 GitHub. Never POST this route by hand: it opens a real pull request. It uses
 the GitHub App with a token made for that one job (one repository, Contents
 write and Pull requests write), which it drops at the end. The page for it is a
-later task, so nothing changes on the Releases page yet.
+later task, so nothing changes on the Release and deploy page yet.
 
 1. In the GitHub App's settings give **Pull requests: Read and write** (Sam set
    this on 2026-12-17). Accept a pending permission request on the installation

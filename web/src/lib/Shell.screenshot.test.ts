@@ -6,7 +6,7 @@ import { SIGN_OUT_FAILED } from "./auth";
 import { SECTIONS } from "./nav";
 import Shell from "./Shell.svelte";
 
-test("the shell renders with the bundled font and eight section links", async () => {
+test("the shell renders with the bundled font and seven section links", async () => {
 	await document.fonts.load('400 14px "IBM Plex Sans"');
 	await document.fonts.load('500 14px "IBM Plex Sans"');
 	await document.fonts.ready;
@@ -36,8 +36,16 @@ test("the shell renders with the bundled font and eight section links", async ()
 		null,
 		null,
 		null,
-		null,
 	]);
+	// No label wraps or runs past the bar at 960 px.
+	for (const a of links) {
+		expect(a.getClientRects().length).toBe(1);
+		expect(a.scrollWidth).toBeLessThanOrEqual(a.clientWidth + 1);
+	}
+	const bar = document.querySelector('nav[aria-label="Sections"]');
+	expect(bar?.scrollWidth ?? 0).toBeLessThanOrEqual(
+		(bar?.clientWidth ?? 0) + 1,
+	);
 
 	const header = document.querySelector("header");
 	expect(

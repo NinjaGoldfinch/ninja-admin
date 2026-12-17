@@ -536,8 +536,8 @@ closed and sign-in shows; on failure it shows a fixed text and checks the
 session again. There is no "sign out everywhere" button yet. A sign-in opens a
 new stream. A first-run registration is followed at once by a sign-in, because
 registering does not sign in. The setup code goes only in POST bodies. The
-Deploys screen shows, under each service, one block for each of the hub's
-`offers`: a "Deploy to staging" or "Deploy to production" button, the version it
+Release and deploy page shows, under each service, one block for each of the
+hub's `offers`: a "Deploy to staging" or "Deploy to production" button, the version it
 would deploy, and the reason in fixed text when it is off (see "The deploy
 button (P2-04)"). The Audit screen reads `GET /api/audit` over HTTP when it
 opens and on Refresh (it is not on the stream), lists the rows newest first with
@@ -984,7 +984,8 @@ differences listed below.
 
 `crates/hub/src/release.rs` (the routes, the table and the follower) and
 `crates/hub/src/signing.rs` (the key and the tag signature). The page that uses
-the routes is the Releases screen (see "The release page (P3-03)" below), and no
+the routes is the Release and deploy page (see "Release and deploy page"
+below), and no
 real tag has been made by the hub yet. All names, limits and states below are
 the hub's own and **Proposed**.
 
@@ -1159,7 +1160,8 @@ points to. The fixtures for the create answers are hand-written.
 
 ### The release page (P3-03)
 
-`web/src/lib/Releases.svelte` (the screen), `ReleaseConfirm.svelte` (the
+`web/src/lib/ReleasePanel.svelte` (one service's release panel, on the Release
+and deploy page, see "Release and deploy page"), `ReleaseConfirm.svelte` (the
 confirm), `releases.ts` (the preview parser, the fixed texts, the link rule and
 the notes rule) and `releaseRequest.ts` (the two requests). It adds no route and
 no dependency, and it changes nothing under `crates/`. Every name is the hub's
@@ -1167,8 +1169,9 @@ own and so **Proposed**, as above.
 
 - **Which services.** The hub has no list of the services that have a `release`
   table. The page takes the services of the deploy board and asks for one
-  preview each, up to 4 at once (`LOADS_AT_ONCE`, **Proposed**). A service that answers `no_release` is left out
-  and named in one muted line.
+  preview each, up to 4 at once (`LOADS_AT_ONCE`, **Proposed**). A service that
+  answers `no_release` shows "Not released from the panel." in place of its
+  panel (see "Release and deploy page").
 - **What it shows.** The commits since the last stable tag, the checks that are
   not green by name, the version file's path and value, the three proposed
   versions each with `Allowed` or a fixed text, and a notes field. The texts are
@@ -1632,6 +1635,79 @@ branch, step, GitHub's status code, `pr_number` and flags (`repeat`,
 - Not proved: the text of GitHub's answer when a ruleset refuses a branch (the
   hub compares only the start of the message, as for the tag path).
 
+### Release and deploy page (Proposed)
+
+One page, `#/ship`, replaces the Deploys and Releases screens. For Sam, releasing
+and deploying are one flow. It is a move and a re-layout: no hub route, no
+button and no refusal is new, and every text keeps the name and wording it had.
+Everything here is **Proposed**.
+
+- **Route.** The section id is `ship` and its label "Release and deploy", in the
+  place Deploys had (seven sections). `#/ship` opens it with the first service
+  chosen. `#/ship/<service>` opens it with that service chosen, when the name
+  matches the hub's rule for a service name (`valid_name` in
+  `crates/hub/src/registry.rs`): a lowercase letter, then lowercase letters,
+  digits and dashes, at most 63 characters. `web/src/lib/nav.ts` keeps its own
+  copy, and a test reads `registry.rs` and fails if the rule there changes. The
+  old `#/deploys` and `#/releases` open the same section, so bookmarks keep
+  working, and the address is not rewritten. Any other hash, including a bad
+  service name, is Repositories. The page title is "Release and deploy ·
+  ninja-admin".
+- **The list.** A narrow column on the left with one entry for each service on
+  the deploy board, in the board's order. The hub has no list of services that
+  have release rules, so a service with rules but no board row cannot be shown
+  without a hub change; the list is the board's services. Each entry is a link
+  to `#/ship/<service>`, with `aria-current` on the chosen one, inside a `nav`
+  named "Services". It shows the name (with "(stale)"), the staging and
+  production versions (a dash where there is none), the board's marks in their
+  tone (behind, mismatch), "deploying" while a deploy run of that service is
+  live, and one status line. The status line is the first that applies: "Loading…"
+  until the preview is read; "Not released from the panel." for a service with
+  no release rules; the fixed text of a failed read; "<version> can be released"
+  for the first of patch, minor, major or file that the preview allows, when the
+  signing key is set; "Bump pull request open: <version>"; "Newest alpha: <tag>";
+  and "No release ready.". The texts are fixed and keyed by name, and the hub's
+  `message` and URLs are never shown. Long texts wrap inside the column.
+- **The detail.** On the right: the service's name and repository as text, then
+  the Release panel (`ReleasePanel.svelte`), then the Environments panel
+  (`EnvironmentsPanel.svelte`). The Release panel is the card the Releases screen
+  showed: the stable and alpha rows, head, CI, version file, commits, the next
+  version choice, notes and Release, Publish alpha, and Prepare next version with
+  its pull request, with every refusal and state text, and Refresh with its
+  last-read time. A service with no release rules says "Not released from the
+  panel." in its place. The Environments panel shows, for each environment of the
+  board row in the board's order, the live version and smoke result, the run
+  state, the Deploy button with its offer and reason, the break-glass flow, and
+  the rollback select and button. A service with no environments says "No
+  environments: this service is released only." A name in the address that is not
+  on the board says "No service with this name.", with the list still usable,
+  once the board has rows.
+- **State survives a switch.** All the state of every service lives in
+  `ReleaseDeploy.svelte`, keyed by service as before, and the two panels hold none:
+  they read it and call handlers of the page. App keeps the page mounted while
+  the stream is open and hides it with a `hidden` class on other sections. So a
+  change of service, or leaving the section and coming back, drops no attempt in
+  any phase, no request id or body, no follow or timer, no typed notes or
+  break-glass reason, no picked version or bump kind, and no step-up in progress.
+  A send that is under way finishes into its own service. The page is unmounted
+  only when App drops the stream (sign-out, a 401 or the stream's `signed_out`).
+- **Reads.** No preview is read before the section is first opened. After that
+  the queue reads each service on the board once, up to 4 at once, and a service
+  that appears later is read in turn. Follows keep reading for every service with
+  a live attempt, whichever service or section is shown. A switch of service
+  makes no read. A return to the section no longer re-reads the previews, which
+  the old Releases screen did on every mount: Refresh, with its last-read time, is
+  how to read again.
+- **Narrow windows.** Below Tailwind's `md` width the list sits above the detail.
+  From `md` up it is a fixed 14rem column beside the detail.
+- **Rules of the page.** Classes only, no inline style, no form element, no
+  `{@html}`; the stream's closed and connecting texts appear once, at the top.
+  Links are built from the repository with the existing checks. The files are
+  `ReleaseDeploy.svelte` (the page, which owns the list), `ReleasePanel.svelte`,
+  `EnvironmentsPanel.svelte` and `releaseDeploy.ts` (the list's entries, order and
+  status lines), with the parsing and texts staying in `releases.ts` and
+  `deploys.ts`.
+
 ### Dispatch and follow (P2-03)
 
 `crates/hub/src/dispatch.rs`. The handler checks in this order, all before any
@@ -1813,7 +1889,8 @@ or in the UI.
 
 ### The deploy button (P2-04)
 
-`web/src/lib/Deploys.svelte`, `DeployConfirm.svelte`, `deployRequest.ts`,
+`web/src/lib/EnvironmentsPanel.svelte` (on the Release and deploy page, see
+"Release and deploy page"), `DeployConfirm.svelte`, `deployRequest.ts`,
 `stepup.ts` and `deploys.ts`. The UI never works out the rules: the hub says in
 `offers` (see "The deploy board") whether a deploy of the latest release is
 allowed, and the POST stays the real check.

@@ -6,7 +6,17 @@ import {
 	alphaConfirmText,
 	alphaReasonText,
 	alphaTagLink,
+	BRANCH_REFUSED_RULESET_TEXT,
+	BUMP_CHECKS_TEXT,
+	BUMP_LIVE,
+	BUMP_REFUSAL_TEXT,
+	BUMP_STATE_TEXT,
+	BUMP_STEP_UP_TEXT,
+	branchRefusedText,
 	builtOtherText,
+	bumpBranchLeftText,
+	bumpConfirmText,
+	bumpReasonText,
 	cleanNotes,
 	clockTime,
 	FOLLOWING,
@@ -16,8 +26,10 @@ import {
 	notVerifiedText,
 	PRERELEASE_REFUSAL_TEXT,
 	PRERELEASE_STATE_TEXT,
+	parseBump,
 	parsePreview,
 	previewReasonText,
+	pullLink,
 	RELEASE_REFUSAL_TEXT,
 	RELEASE_STEP_UP_TEXT,
 	refRefusedText,
@@ -753,5 +765,289 @@ test("ref_refused has two texts, and only exactly 'ruleset' picks the first", ()
 		expect(refRefusedText(r), String(r)).toBe(
 			"GitHub refused to create the tag's reference. If the repository has a tag ruleset, add the hub's GitHub App to its bypass list.",
 		);
+	}
+});
+
+// ---- the version bump (crates/hub/src/bump.rs) ----
+
+// Every name the bump code can send, read from bump.rs.
+function bumpNames(src: { bump: string; release: string }): Set<string> {
+	const names = new Set<string>();
+	const add = (re: RegExp, text: string) => {
+		for (const m of text.matchAll(re)) names.add(m[1] as string);
+	};
+	if (src.bump === "") return names;
+	add(new RegExp(`"error":\\s*"(${NAMED})"`, "g"), src.bump);
+	add(
+		new RegExp(
+			`check_failed\\(\\s*(?:StatusCode::[A-Z_]+,\\s*)?"(${NAMED})"`,
+			"g",
+		),
+		src.bump,
+	);
+	// BumpRefusal::name(): Variant => "name",
+	const fn = /pub fn name\(self\) -> &'static str \{([\s\S]*?)\n {4}\}/.exec(
+		src.bump,
+	);
+	add(new RegExp(`=>\\s*"(${NAMED})",`, "g"), fn?.[1] ?? "");
+	// The job's failures sit in tuples in failure_answer, and only there.
+	const start = src.bump.indexOf("fn failure_answer(");
+	if (start >= 0) {
+		const end = src.bump.indexOf("\n}\n", start);
+		const body = src.bump.slice(start, end < 0 ? undefined : end);
+		add(new RegExp(`StatusCode::[A-Z_]+,\\s*"(${NAMED})"`, "g"), body);
+	}
+	if (
+		/\bbad_request\(\)/.test(src.bump) &&
+		/"error": "bad_request"/.test(src.release)
+	) {
+		names.add("bad_request");
+	}
+	if (
+		/\bdatabase_unavailable\(/.test(src.bump) &&
+		/"error": "unavailable"/.test(src.release)
+	) {
+		names.add("unavailable");
+	}
+	return names;
+}
+
+function bumpStates(bump: string): Set<string> {
+	return alphaStates(bump);
+}
+
+function bumpChecks(bump: string): Set<string> {
+	const out = new Set<string>();
+	const fn = /fn judge_checks\([\s\S]*?\n}\n/.exec(bump);
+	for (const m of (fn?.[0] ?? "").matchAll(
+		/return "([a-z]+)";|\n\s*"([a-z]+)"\n/g,
+	)) {
+		out.add((m[1] ?? m[2]) as string);
+	}
+	return out;
+}
+
+const bumpSource = () => ({
+	bump: read("bump.rs"),
+	release: read("release.rs"),
+});
+
+test("the bump scan finds the names, states and checks it should", () => {
+	const names = bumpNames(bumpSource());
+	for (const n of [
+		"app_cannot_bump",
+		"token_refused",
+		"bump_refused",
+		"commit_not_verified",
+		"branch_exists",
+		"branch_refused",
+		"bump_unknown",
+		"bump_mismatch",
+		"pr_refused",
+		"github_unavailable",
+		"github_not_set",
+		"unknown_service",
+		"no_release",
+		"under_way",
+		"request_id_reused",
+		"head_moved",
+		"version",
+		"bump_file",
+		"bump_open",
+		"not_offered",
+		"rate_limited",
+		"bad_request",
+		"unavailable",
+	]) {
+		expect(names.has(n), n).toBe(true);
+	}
+	const states = bumpStates(bumpSource().bump);
+	for (const st of ["opening", "open", "merged", "closed", "failed", "lost"]) {
+		expect(states.has(st), st).toBe(true);
+	}
+	const checks = bumpChecks(bumpSource().bump);
+	for (const c of ["pending", "passing", "failing"]) {
+		expect(checks.has(c), c).toBe(true);
+	}
+	// A scan that reads nothing finds nothing.
+	expect(bumpNames({ bump: "", release: "" }).size).toBe(0);
+	expect(bumpStates("").size).toBe(0);
+	expect(bumpChecks("").size).toBe(0);
+});
+
+test("every bump name, state and check value has a fixed text", () => {
+	const names = [...bumpNames(bumpSource())];
+	expect(names.filter((n) => !BUMP_REFUSAL_TEXT.has(n))).toEqual([]);
+	const states = [...bumpStates(bumpSource().bump)];
+	expect(states.filter((n) => !BUMP_STATE_TEXT.has(n))).toEqual([]);
+	for (const st of BUMP_LIVE) expect(states).toContain(st);
+	const checks = [...bumpChecks(bumpSource().bump)];
+	expect(checks.filter((n) => !BUMP_CHECKS_TEXT.has(n))).toEqual([]);
+	// Only names the hub sends, bar the step-up one.
+	const extra = [...BUMP_REFUSAL_TEXT.keys()].filter(
+		(n) => !names.includes(n) && n !== "step_up_required",
+	);
+	expect(extra).toEqual([]);
+	expect(Object.keys(BUMP_STEP_UP_TEXT).sort()).toEqual(
+		Object.keys(STEP_UP_TEXT).sort(),
+	);
+	expect(bumpReasonText("__proto__")).toBe("__proto__");
+});
+
+test("the texts say what was or was not made", () => {
+	expect(bumpReasonText("app_cannot_bump")).toContain("Applications");
+	expect(bumpReasonText("commit_not_verified")).toContain("planning thread");
+	expect(bumpReasonText("bump_unknown")).toContain("may exist");
+	expect(bumpReasonText("branch_exists")).toContain("Delete it on GitHub");
+	expect(branchRefusedText("ruleset")).toBe(BRANCH_REFUSED_RULESET_TEXT);
+	expect(branchRefusedText("Ruleset")).toBe(bumpReasonText("branch_refused"));
+	expect(branchRefusedText(undefined)).toBe(bumpReasonText("branch_refused"));
+});
+
+const goodBump = () => ({
+	files: [{ path: "Cargo.lock", kind: "cargo-lock" }],
+	from: "0.5.0",
+	offers: { patch: "0.5.1", minor: "0.6.0", major: "1.0.0" },
+	can_ask: true,
+	refusal: null,
+	message: "evil",
+	latest: {
+		version: "0.5.1",
+		branch: "release-bump/v0.5.1",
+		state: "open",
+		checks: "passing",
+		head_changed: false,
+		pr_number: 12,
+		branch_left: false,
+	},
+});
+
+test("parseBump reads a good object and never the message", () => {
+	const b = parseBump(goodBump());
+	expect(b).toEqual({
+		files: [{ path: "Cargo.lock", kind: "cargo-lock" }],
+		from: "0.5.0",
+		offers: { patch: "0.5.1", minor: "0.6.0", major: "1.0.0" },
+		canAsk: true,
+		refusal: null,
+		latest: {
+			version: "0.5.1",
+			branch: "release-bump/v0.5.1",
+			state: "open",
+			checks: "passing",
+			headChanged: false,
+			prNumber: 12,
+			branchLeft: false,
+		},
+	});
+	expect(JSON.stringify(b)).not.toContain("evil");
+});
+
+test("parseBump gives null for a missing or malformed object", () => {
+	expect(parseBump(undefined)).toBeNull();
+	expect(parseBump(null)).toBeNull();
+	expect(parseBump([])).toBeNull();
+	for (const m of [
+		(o: Record<string, unknown>) => {
+			o.from = "v0.5.0";
+		},
+		(o: Record<string, unknown>) => {
+			o.from = "01.5.0";
+		},
+		(o: Record<string, unknown>) => {
+			o.offers = { patch: "0.5.1", minor: "x", major: "1.0.0" };
+		},
+		(o: Record<string, unknown>) => {
+			o.can_ask = "yes";
+		},
+		(o: Record<string, unknown>) => {
+			o.refusal = "Bad Name";
+		},
+	]) {
+		const o = goodBump() as Record<string, unknown>;
+		m(o);
+		expect(parseBump(o)).toBeNull();
+	}
+});
+
+test("parseBump drops bad files and a bad latest on their own", () => {
+	const o = goodBump() as Record<string, unknown>;
+	o.files = [{ path: "a" }, { path: "uv.lock", kind: "uv-lock" }, 5];
+	o.latest = { ...goodBump().latest, state: "Bad State" };
+	expect(parseBump(o)).toMatchObject({
+		files: [{ path: "uv.lock", kind: "uv-lock" }],
+		latest: null,
+	});
+	for (const bad of [
+		{ checks: "green" },
+		{ pr_number: 0 },
+		{ pr_number: 1.5 },
+		{ head_changed: "no" },
+		{ branch_left: 1 },
+		{ branch: "x".repeat(101) },
+	]) {
+		const p = goodBump() as Record<string, unknown>;
+		p.latest = { ...goodBump().latest, ...bad };
+		expect(parseBump(p)?.latest, JSON.stringify(bad)).toBeNull();
+	}
+	const n = goodBump() as Record<string, unknown>;
+	n.latest = { ...goodBump().latest, checks: null, pr_number: null };
+	expect(parseBump(n)?.latest).toMatchObject({ checks: null, prNumber: null });
+});
+
+test("a preview takes bump and proposals.file, and drops a malformed file", () => {
+	const raw = good() as Record<string, unknown>;
+	raw.bump = goodBump();
+	raw.proposals = {
+		patch: "v0.4.1",
+		minor: "v0.5.0",
+		major: "v1.0.0",
+		file: "v0.5.2",
+	};
+	const p = parsePreview(raw);
+	expect(p?.bump?.from).toBe("0.5.0");
+	expect(p?.proposals.file).toBe("v0.5.2");
+	raw.proposals = {
+		patch: "v0.4.1",
+		minor: "v0.5.0",
+		major: "v1.0.0",
+		file: 5,
+	};
+	const q = parsePreview(raw);
+	expect(q).not.toBeNull();
+	expect(q?.proposals).toEqual({
+		patch: "v0.4.1",
+		minor: "v0.5.0",
+		major: "v1.0.0",
+	});
+	expect(parsePreview(good())?.bump).toBeNull();
+	raw.bump = { from: 1 };
+	expect(parsePreview(raw)?.bump).toBeNull();
+});
+
+test("pullLink needs a good repository and a whole number above 0", () => {
+	expect(pullLink("o/r", 7)).toBe("https://github.com/o/r/pull/7");
+	for (const n of [0, -1, 1.5, Number.NaN, null, 2 ** 60]) {
+		expect(pullLink("o/r", n), String(n)).toBeNull();
+	}
+	for (const r of ["..", "a/..", "o r/x", "o/r/x", "", null, "o/r?x"]) {
+		expect(pullLink(r, 7), String(r)).toBeNull();
+	}
+});
+
+test("the confirm text and the branch-left text", () => {
+	expect(bumpConfirmText("ninja-admin", "0.5.4", "main", `${SHA}ffff`)).toBe(
+		`Open a pull request that bumps ninja-admin to 0.5.4 from main at ${SHA.slice(0, 12)}?`,
+	);
+	expect(bumpBranchLeftText("release-bump/v0.5.4")).toContain(
+		"release-bump/v0.5.4",
+	);
+	for (const b of [
+		"evil",
+		"release-bump/v1.2",
+		"x release-bump/v1.2.3",
+		undefined,
+	]) {
+		expect(bumpBranchLeftText(b), String(b)).toContain("the bump branch");
 	}
 });

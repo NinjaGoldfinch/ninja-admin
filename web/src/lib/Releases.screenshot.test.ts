@@ -8,7 +8,16 @@ import {
 	ALPHA_STEP_UP_TEXT,
 	ALPHA_WAITING_TEXT,
 	alphaReasonText,
+	BRANCH_REFUSED_RULESET_TEXT,
+	BUMP_CHECKS_TEXT,
+	BUMP_STATE_TEXT,
+	BUMP_STEP_UP_TEXT,
+	BUMP_WAITING_TEXT,
 	builtOtherText,
+	bumpBranchLeftText,
+	bumpConfirmText,
+	bumpReasonText,
+	HEAD_CHANGED_TEXT,
 	NOTES_REFUSED_TEXT,
 	PRERELEASE_STATE_TEXT,
 	PUBLISHED_AGAIN_TEXT,
@@ -161,11 +170,13 @@ function hub(
 	previews: Record<string, Reply[]>,
 	posts: Reply[] = [{ status: 500 }],
 	alphaPosts: Reply[] = [{ status: 500 }],
+	bumpPostList: Reply[] = [{ status: 500 }],
 ) {
 	const calls: { path: string; body: string }[] = [];
 	const seen: Record<string, number> = {};
 	let n = 0;
 	let na = 0;
+	let nb = 0;
 	const f = async (path: string, init: RequestInit = {}) => {
 		calls.push({ path, body: String(init.body ?? "") });
 		let r: Reply = { status: 500 };
@@ -176,6 +187,10 @@ function hub(
 			r = posts[Math.min(n++, posts.length - 1)] ?? { status: 500 };
 		} else if (path === "/api/releases/prerelease") {
 			r = alphaPosts[Math.min(na++, alphaPosts.length - 1)] ?? { status: 500 };
+		} else if (path === "/api/releases/bump") {
+			r = bumpPostList[Math.min(nb++, bumpPostList.length - 1)] ?? {
+				status: 500,
+			};
 		} else if (path.startsWith("/api/releases?service=")) {
 			const s = serviceOf();
 			const list = previews[s] ?? [NO_RELEASE];
@@ -197,6 +212,7 @@ function hub(
 		posts: () => calls.filter((c) => c.path === "/api/releases"),
 		alphaPosts: () =>
 			calls.filter((c) => c.path === "/api/releases/prerelease"),
+		bumpPosts: () => calls.filter((c) => c.path === "/api/releases/bump"),
 		gets: (s?: string) =>
 			calls.filter(
 				(c) =>
@@ -251,6 +267,7 @@ type Opts = {
 	open?: boolean;
 	followMs?: number;
 	alphaFollowMs?: number;
+	bumpFollowMs?: number;
 	ready?: boolean;
 	now?: () => Date;
 };
@@ -277,6 +294,7 @@ async function setup(
 			onsignedout: opts.onsignedout ?? (() => {}),
 			followMs: opts.followMs ?? 60000,
 			alphaFollowMs: opts.alphaFollowMs ?? 60000,
+			bumpFollowMs: opts.bumpFollowMs ?? 60000,
 			...(opts.now ? { now: opts.now } : {}),
 		},
 	});
@@ -1654,4 +1672,638 @@ test("with no request ever shown, giving up says so", async () => {
 	expect(txt(card()?.querySelector("[data-alpha-waiting]"))).toBe(
 		ALPHA_WAITING_TEXT,
 	);
+});
+
+// ---- the version bump ----
+
+const BUMP = (extra: Record<string, unknown> = {}) => ({
+	files: [{ path: "Cargo.lock", kind: "cargo-lock" }],
+	from: "0.4.1",
+	offers: { patch: "0.4.2", minor: "0.5.0", major: "1.0.0" },
+	can_ask: true,
+	refusal: null,
+	message: "BUMPMESSAGE",
+	latest: null,
+	...extra,
+});
+
+const BUMP_LATEST = (extra: Record<string, unknown> = {}) => ({
+	version: "0.4.2",
+	branch: "release-bump/v0.4.2",
+	state: "open",
+	checks: "pending",
+	head_changed: false,
+	pr_number: 12,
+	branch_left: false,
+	...extra,
+});
+
+const withBump = (extra: Record<string, unknown> = {}, more = {}) =>
+	pv("ninja-admin", { bump: BUMP(extra), ...more });
+
+const bumpBtn = () =>
+	button(card(), "Prepare next version") as HTMLButtonElement | undefined;
+const bumpReason = () => txt(card()?.querySelector("[data-bump-reason]"));
+const bumpAttempt = () => txt(card()?.querySelector("[data-bump-attempt]"));
+const bumpEnded = () =>
+	["[data-bump-attempt]", "[data-bump-attempt-branch-left]"]
+		.map((q) => txt(card()?.querySelector(q)))
+		.filter((t) => t !== "")
+		.join(" ");
+const bumpLatest = () => txt(card()?.querySelector("[data-bump-latest]"));
+const bumpConfirm = () => card()?.querySelector("[data-confirm-bump]") ?? null;
+
+async function openBump(kind = "patch") {
+	bumpBtn()?.click();
+	await expect
+		.poll(() => card()?.querySelector("[data-bump-offers]"))
+		.not.toBeNull();
+	card()?.querySelector<HTMLButtonElement>(`[data-offer="${kind}"]`)?.click();
+	await expect.poll(bumpConfirm).not.toBeNull();
+}
+
+const bumpHub = (p: unknown, posts: Reply[]) =>
+	hub({ "ninja-admin": [ok(p)] }, [], [], posts);
+
+const BUMPED = (extra: Record<string, unknown> = {}): Reply => ({
+	status: 201,
+	body: {
+		request_id: "x",
+		service: "ninja-admin",
+		version: "0.4.2",
+		commit: COMMIT,
+		branch: "release-bump/v0.4.2",
+		state: "open",
+		pr_number: 12,
+		pr_url: "https://evil.example/pull/12",
+		bump_commit: OTHER,
+		...extra,
+	},
+});
+
+function reset() {
+	cleanup?.();
+	cleanup = undefined;
+	document.body.innerHTML = "";
+}
+
+test("a card with no bump object shows no bump section", async () => {
+	await setup(only(pv("ninja-admin")).f, { services: ["ninja-admin"] });
+	expect(bumpBtn()).toBeUndefined();
+	expect(txt(card())).not.toContain("Version bump");
+	reset();
+	// A malformed one is the same.
+	await setup(only(pv("ninja-admin", { bump: { from: 5 } })).f, {
+		services: ["ninja-admin"],
+	});
+	expect(bumpBtn()).toBeUndefined();
+	expect(txt(card())).not.toContain("Version bump");
+});
+
+test("the bump button is on when the hub allows it, with no merge button, form or style", async () => {
+	await setup(only(withBump()).f, { services: ["ninja-admin"] });
+	expect(bumpBtn()?.disabled).toBe(false);
+	expect(bumpReason()).toBe("");
+	expect(
+		[...(card()?.querySelectorAll("button") ?? [])].filter((b) =>
+			/merge|close/i.test(b.textContent ?? ""),
+		),
+	).toEqual([]);
+	expect(document.querySelector("form")).toBeNull();
+	expect(document.querySelector("[style]")).toBeNull();
+	expect(txt(card())).not.toContain("BUMPMESSAGE");
+});
+
+test("the bump button is off, with its reason, while the stream is not live", async () => {
+	await setup(only(withBump()).f, { services: ["ninja-admin"], open: false });
+	expect(bumpBtn()?.disabled).toBe(true);
+	expect(bumpReason()).toBe("Waiting for the connection to the hub.");
+});
+
+test("the bump button is off while the latest bump is opening or open", async () => {
+	for (const state of ["opening", "open"]) {
+		await setup(only(withBump({ latest: BUMP_LATEST({ state }) })).f, {
+			services: ["ninja-admin"],
+		});
+		expect(bumpBtn()?.disabled, state).toBe(true);
+		expect(bumpReason(), state).toContain("pull request is open");
+		reset();
+	}
+});
+
+test("the bump button is off with the refusal's text, or a fixed one for none or an unknown name", async () => {
+	for (const refusal of ["version", "bump_file", "bump_open"]) {
+		await setup(only(withBump({ can_ask: false, refusal })).f, {
+			services: ["ninja-admin"],
+		});
+		expect(bumpBtn()?.disabled, refusal).toBe(true);
+		expect(bumpReason(), refusal).toBe(bumpReasonText(refusal));
+		reset();
+	}
+	for (const refusal of [null, "surprise"]) {
+		await setup(only(withBump({ can_ask: false, refusal })).f, {
+			services: ["ninja-admin"],
+		});
+		expect(bumpBtn()?.disabled, String(refusal)).toBe(true);
+		expect(bumpReason(), String(refusal)).toBe(
+			"The hub does not offer a version bump for this service just now.",
+		);
+		reset();
+	}
+});
+
+test("the bump button is off while a request is in flight", async () => {
+	let release!: () => void;
+	const held = new Promise<void>((r) => {
+		release = r;
+	});
+	const h = bumpHub(withBump(), [
+		async () => {
+			await held;
+			return BUMPED();
+		},
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openBump();
+	button(bumpConfirm(), "Open pull request")?.click();
+	await expect.poll(() => h.bumpPosts().length).toBe(1);
+	expect(bumpBtn()?.disabled).toBe(true);
+	expect(bumpReason()).toBe("A request is being sent for this service.");
+	release();
+	await expect.poll(bumpAttempt).toContain("Pull request #12 opened.");
+});
+
+test("the bump button is off while a stable or alpha request is in flight", async () => {
+	let release!: () => void;
+	const held = new Promise<void>((r) => {
+		release = r;
+	});
+	const h = hub({ "ninja-admin": [ok(withBump())] }, [
+		async () => {
+			await held;
+			return { status: 500 };
+		},
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(bumpBtn()?.disabled).toBe(true);
+	expect(bumpReason()).toBe("A request is being sent for this service.");
+	release();
+});
+
+test("the offers and the confirm name the service, version, branch and 12 characters", async () => {
+	await setup(only(withBump()).f, { services: ["ninja-admin"] });
+	bumpBtn()?.click();
+	await expect
+		.poll(() => card()?.querySelector("[data-bump-offers]"))
+		.not.toBeNull();
+	expect(
+		[...(card()?.querySelectorAll("[data-bump-offers] button") ?? [])].map(
+			(b) => txt(b),
+		),
+	).toEqual(["patch: 0.4.2", "minor: 0.5.0", "major: 1.0.0", "Cancel"]);
+	card()?.querySelector<HTMLButtonElement>('[data-offer="minor"]')?.click();
+	await expect.poll(bumpConfirm).not.toBeNull();
+	expect(txt(bumpConfirm())).toContain(
+		bumpConfirmText("ninja-admin", "0.5.0", "main", COMMIT),
+	);
+	expect(txt(bumpConfirm())).toContain(
+		"Open a pull request that bumps ninja-admin to 0.5.0 from main at 0123456789ab?",
+	);
+	expect(txt(bumpConfirm())).toContain("Merging stays yours, on GitHub");
+	button(bumpConfirm(), "Cancel")?.click();
+	await expect.poll(bumpConfirm).toBeNull();
+	expect(bumpBtn()?.disabled).toBe(false);
+});
+
+test("a bump steps up once and sends exactly four keys with one id", async () => {
+	const h = bumpHub(withBump(), [STEP, BUMPED()]);
+	const ids = makeIds();
+	const creds = fakeCreds();
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		newId: ids.newId,
+		credentials: creds.c,
+	});
+	await openBump("minor");
+	button(bumpConfirm(), "Open pull request")?.click();
+	await expect.poll(bumpAttempt).toContain("Pull request #12 opened.");
+	expect(creds.k.gets).toBe(1);
+	expect(ids.used).toEqual(["request-id-0000000001"]);
+	const sent = h.bumpPosts();
+	expect(sent).toHaveLength(2);
+	expect(sent[1]?.body).toBe(sent[0]?.body);
+	expect(JSON.parse(sent[0]?.body ?? "")).toEqual({
+		service: "ninja-admin",
+		version: "0.5.0",
+		commit: COMMIT,
+		request_id: "request-id-0000000001",
+	});
+	expect(
+		card()?.querySelector<HTMLAnchorElement>("[data-bump-attempt] a")?.href,
+	).toBe("https://github.com/o/ninja-admin/pull/12");
+	expect(txt(card())).not.toContain("evil");
+	expect(card()?.querySelector('a[href*="evil"]')).toBeNull();
+	expect(h.posts()).toHaveLength(0);
+	expect(h.alphaPosts()).toHaveLength(0);
+});
+
+test("two separate bump attempts use different ids", async () => {
+	const h = bumpHub(withBump(), [
+		{ status: 409, body: { error: "head_moved" } },
+	]);
+	const ids = makeIds();
+	await setup(h.f, { services: ["ninja-admin"], newId: ids.newId });
+	for (let i = 1; i <= 2; i++) {
+		await openBump();
+		button(bumpConfirm(), "Open pull request")?.click();
+		await expect.poll(() => h.bumpPosts().length).toBe(i);
+		await expect.poll(bumpAttempt).toBe(bumpReasonText("head_moved"));
+		await expect.poll(() => bumpBtn()?.disabled).toBe(false);
+	}
+	expect(ids.used).toHaveLength(2);
+	expect(ids.used[0]).not.toBe(ids.used[1]);
+});
+
+test("with no answer, Try again sends the same id and the same text", async () => {
+	const h = bumpHub(withBump(), ["network", BUMPED()]);
+	const ids = makeIds();
+	await setup(h.f, { services: ["ninja-admin"], newId: ids.newId });
+	await openBump();
+	button(bumpConfirm(), "Open pull request")?.click();
+	await expect.poll(bumpAttempt).toContain("No answer from the hub");
+	expect(bumpBtn()?.disabled).toBe(true);
+	button(card(), "Try again")?.click();
+	await expect.poll(() => h.bumpPosts().length).toBe(2);
+	expect(h.bumpPosts()[1]?.body).toBe(h.bumpPosts()[0]?.body);
+	expect(ids.used).toHaveLength(1);
+});
+
+test("a 201 with no usable pr_number says so with no link", async () => {
+	for (const n of [undefined, 0, -3, 1.5, "7"]) {
+		const h = bumpHub(withBump(), [BUMPED({ pr_number: n })]);
+		await setup(h.f, { services: ["ninja-admin"] });
+		await openBump();
+		button(bumpConfirm(), "Open pull request")?.click();
+		await expect.poll(bumpAttempt).toBe("Pull request opened.");
+		expect(
+			card()?.querySelector("[data-bump-attempt] a"),
+			String(n),
+		).toBeNull();
+		reset();
+	}
+});
+
+test("a failed passkey check sends nothing more and says no pull request was opened", async () => {
+	const h = bumpHub(withBump(), [STEP]);
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		credentials: fakeCreds(true).c,
+	});
+	await openBump();
+	button(bumpConfirm(), "Open pull request")?.click();
+	await expect.poll(bumpAttempt).toBe(BUMP_STEP_UP_TEXT.cancelled);
+	expect(h.bumpPosts()).toHaveLength(1);
+});
+
+const BRANCH = "release-bump/v0.4.2";
+
+test("a refusal shows its fixed text, never the hub's message, and reloads once without fresh", async () => {
+	const cases: [Reply, string][] = [
+		[
+			{ status: 409, body: { error: "head_moved", message: "HUBTEXT" } },
+			bumpReasonText("head_moved"),
+		],
+		[
+			{ status: 503, body: { error: "app_cannot_bump", message: "HUBTEXT" } },
+			bumpReasonText("app_cannot_bump"),
+		],
+		[
+			{
+				status: 502,
+				body: {
+					error: "commit_not_verified",
+					message: "HUBTEXT",
+					step: "commit",
+				},
+			},
+			bumpReasonText("commit_not_verified"),
+		],
+		[
+			{
+				status: 502,
+				body: { error: "branch_refused", reason: "ruleset", step: "branch" },
+			},
+			BRANCH_REFUSED_RULESET_TEXT,
+		],
+		[
+			{
+				status: 502,
+				body: { error: "pr_refused", branch_left: true, branch: BRANCH },
+			},
+			`${bumpReasonText("pr_refused")} ${bumpBranchLeftText(BRANCH)}`,
+		],
+		[
+			{ status: 502, body: { error: "bump_unknown", branch_left: true } },
+			`${bumpReasonText("bump_unknown")} ${bumpBranchLeftText(undefined)}`,
+		],
+		[
+			{ status: 409, body: { error: "branch_exists", branch: BRANCH } },
+			`${bumpReasonText("branch_exists")} Branch: ${BRANCH}`,
+		],
+		[
+			{ status: 409, body: { error: "branch_exists", branch: "evil branch" } },
+			bumpReasonText("branch_exists"),
+		],
+		[
+			{ status: 422, body: { error: "bump_file", path: "Cargo.lock" } },
+			`${bumpReasonText("bump_file")} File: Cargo.lock`,
+		],
+		[
+			{ status: 422, body: { error: "bump_file", path: "/etc/passwd" } },
+			bumpReasonText("bump_file"),
+		],
+		[
+			{ status: 409, body: { error: "under_way" } },
+			bumpReasonText("under_way"),
+		],
+		[
+			{ status: 422, body: { error: "not_offered" } },
+			bumpReasonText("not_offered"),
+		],
+	];
+	for (const [reply, text] of cases) {
+		const h = bumpHub(withBump(), [reply]);
+		await setup(h.f, { services: ["ninja-admin"] });
+		await openBump();
+		button(bumpConfirm(), "Open pull request")?.click();
+		await expect.poll(bumpEnded).toBe(text);
+		expect(txt(card())).not.toContain("HUBTEXT");
+		await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+		await wait(20);
+		expect(h.gets("ninja-admin")).toBe(2);
+		expect(previewPaths(h).every((x) => !qs(x).has("fresh"))).toBe(true);
+		expect(bumpBtn()?.disabled, text).toBe(false);
+		reset();
+	}
+});
+
+test("bump_open links the pull request from the repository and the number", async () => {
+	const h = bumpHub(withBump(), [
+		{ status: 409, body: { error: "bump_open", pr_number: 5 } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openBump();
+	button(bumpConfirm(), "Open pull request")?.click();
+	await expect
+		.poll(
+			() =>
+				card()?.querySelector<HTMLAnchorElement>("[data-bump-attempt] a")?.href,
+		)
+		.toBe("https://github.com/o/ninja-admin/pull/5");
+});
+
+test("under_way on a retry says the first request is being followed", async () => {
+	const h = bumpHub(withBump(), [
+		"network",
+		{ status: 409, body: { error: "under_way" } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openBump();
+	button(bumpConfirm(), "Open pull request")?.click();
+	await expect.poll(bumpAttempt).toContain("No answer");
+	button(card(), "Try again")?.click();
+	await expect
+		.poll(bumpAttempt)
+		.toBe("The first request is still under way. The page is following it.");
+});
+
+test("the latest row shows the state, link, checks, head change and branch left", async () => {
+	const row = async (extra: Record<string, unknown>) => {
+		reset();
+		await setup(only(withBump({ latest: BUMP_LATEST(extra) })).f, {
+			services: ["ninja-admin"],
+		});
+	};
+	await row({ checks: "failing", head_changed: true });
+	expect(bumpLatest()).toContain("Bump to 0.4.2:");
+	expect(bumpLatest()).toContain(BUMP_STATE_TEXT.get("open"));
+	expect(hrefIn("[data-bump-latest]")).toBe(
+		"https://github.com/o/ninja-admin/pull/12",
+	);
+	expect(txt(card()?.querySelector("[data-bump-checks]"))).toBe(
+		BUMP_CHECKS_TEXT.get("failing"),
+	);
+	expect(txt(card()?.querySelector("[data-bump-head-changed]"))).toBe(
+		HEAD_CHANGED_TEXT,
+	);
+	expect(card()?.querySelector("[data-bump-branch-left]")).toBeNull();
+
+	await row({ state: "merged", checks: "passing" });
+	expect(bumpLatest()).toContain(BUMP_STATE_TEXT.get("merged"));
+	expect(card()?.querySelector("[data-bump-checks]")).toBeNull();
+	expect(card()?.querySelector("[data-bump-head-changed]")).toBeNull();
+	expect(bumpBtn()?.disabled).toBe(false);
+
+	await row({ state: "open", checks: null, pr_number: null });
+	expect(card()?.querySelector("[data-bump-checks]")).toBeNull();
+	expect(card()?.querySelector("[data-bump-latest] a")).toBeNull();
+
+	for (const state of ["failed", "lost"]) {
+		await row({ state, branch_left: true, pr_number: null });
+		expect(txt(card()?.querySelector("[data-bump-branch-left]")), state).toBe(
+			bumpBranchLeftText(BRANCH),
+		);
+		expect(bumpBtn()?.disabled, state).toBe(false);
+	}
+	await row({ state: "failed", branch_left: true, branch: "evil/branch" });
+	expect(txt(card()?.querySelector("[data-bump-branch-left]"))).toBe(
+		bumpBranchLeftText(undefined),
+	);
+	await row({ state: "closed", branch_left: true });
+	expect(card()?.querySelector("[data-bump-branch-left]")).toBeNull();
+});
+
+test("the bump follow reads at its own pace, never fresh, and stops when merged", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(withBump({ latest: BUMP_LATEST({ state: "open" }) })),
+			ok(
+				withBump({
+					latest: BUMP_LATEST({ state: "open", checks: "passing" }),
+				}),
+			),
+			ok(withBump({ latest: BUMP_LATEST({ state: "merged" }) })),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"], bumpFollowMs: 5 });
+	await expect.poll(() => h.gets("ninja-admin")).toBe(3);
+	await expect.poll(bumpLatest).toContain(BUMP_STATE_TEXT.get("merged") ?? "");
+	await wait(60);
+	expect(h.gets("ninja-admin")).toBe(3);
+	expect(previewPaths(h).every((x) => !qs(x).has("fresh"))).toBe(true);
+});
+
+test("a bump follow at the default pace does not re-read soon", async () => {
+	const h = only(withBump({ latest: BUMP_LATEST() }));
+	await setup(h.f, { services: ["ninja-admin"] });
+	await wait(80);
+	expect(h.gets("ninja-admin")).toBe(1);
+});
+
+test("the bump follow asks for Refresh after 45 re-reads, and Refresh starts it again", async () => {
+	const h = only(withBump({ latest: BUMP_LATEST() }));
+	await setup(h.f, { services: ["ninja-admin"], bumpFollowMs: 2 });
+	await expect
+		.poll(() => card()?.querySelector("[data-bump-waiting]"), {
+			timeout: 5000,
+		})
+		.not.toBeNull();
+	expect(txt(card()?.querySelector("[data-bump-waiting]"))).toBe(
+		BUMP_WAITING_TEXT,
+	);
+	expect(h.gets("ninja-admin")).toBe(46);
+	await wait(60);
+	expect(h.gets("ninja-admin")).toBe(46);
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBeGreaterThan(47);
+	await expect.poll(() => h.gets("ninja-admin"), { timeout: 5000 }).toBe(92);
+});
+
+test("an alpha follow and a bump follow on one card keep their own counts", async () => {
+	const both = (n: number) =>
+		Array.from({ length: n }, () =>
+			ok(
+				withBump(
+					{ latest: BUMP_LATEST() },
+					{ prerelease: PRE({ latest_request: PRE_REQ("running") }) },
+				),
+			),
+		);
+	// The alpha ends after 10 reads; the bump stays open.
+	const h = hub({
+		"ninja-admin": [...both(10), ok(withBump({ latest: BUMP_LATEST() }))],
+	});
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		alphaFollowMs: 2,
+		bumpFollowMs: 2,
+	});
+	await expect
+		.poll(() => card()?.querySelector("[data-bump-waiting]"), {
+			timeout: 5000,
+		})
+		.not.toBeNull();
+	expect(card()?.querySelector("[data-alpha-waiting]")).toBeNull();
+	expect(h.gets("ninja-admin")).toBe(46);
+	reset();
+
+	// The bump ends after 10 reads; the alpha stays live.
+	const g = hub({
+		"ninja-admin": [
+			...both(10),
+			ok(
+				withBump(
+					{ latest: BUMP_LATEST({ state: "merged" }) },
+					{ prerelease: PRE({ latest_request: PRE_REQ("running") }) },
+				),
+			),
+		],
+	});
+	await setup(g.f, {
+		services: ["ninja-admin"],
+		alphaFollowMs: 2,
+		bumpFollowMs: 2,
+	});
+	await expect
+		.poll(() => card()?.querySelector("[data-alpha-waiting]"), {
+			timeout: 5000,
+		})
+		.not.toBeNull();
+	expect(card()?.querySelector("[data-bump-waiting]")).toBeNull();
+	expect(g.gets("ninja-admin")).toBe(46);
+});
+
+const FILE_PROPOSALS = {
+	patch: "v0.4.1",
+	minor: "v0.5.0",
+	major: "v1.0.0",
+	file: "v0.4.7",
+};
+
+test("proposals.file is offered beside the other three and sent", async () => {
+	const withFile = pv("ninja-admin", {
+		proposals: FILE_PROPOSALS,
+		results: [
+			...ALLOWED,
+			{ version: "v0.4.7", outcome: "allowed", file_matches: true },
+		],
+	});
+	const h = hub({ "ninja-admin": [ok(withFile)] }, [
+		{ status: 201, body: { tag: "v0.4.7", commit: COMMIT } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	const choice = card()?.querySelector('[data-choice="file"]');
+	expect(txt(choice)).toContain("version file: v0.4.7");
+	expect(txt(choice)).toContain("Allowed");
+	choice?.querySelector("input")?.click();
+	await confirmRelease();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(JSON.parse(h.posts()[0]?.body ?? "").version).toBe("v0.4.7");
+});
+
+test("a refused file proposal shows its outcome and keeps Release off", async () => {
+	const withFile = pv("ninja-admin", {
+		proposals: FILE_PROPOSALS,
+		results: [
+			...ALLOWED,
+			{ version: "v0.4.7", outcome: "checks_pending", file_matches: true },
+		],
+	});
+	await setup(only(withFile).f, { services: ["ninja-admin"] });
+	const choice = card()?.querySelector('[data-choice="file"]');
+	expect(txt(choice)).toContain(releaseReasonText("checks_pending"));
+	choice?.querySelector("input")?.click();
+	await expect.poll(() => release()?.disabled).toBe(true);
+});
+
+test("a stale file choice falls back to patch after a re-read without it", async () => {
+	const withFile = pv("ninja-admin", { proposals: FILE_PROPOSALS });
+	const h = hub({ "ninja-admin": [ok(withFile), ok(pv("ninja-admin"))] }, [
+		{ status: 500, body: { error: "unavailable" } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	card()
+		?.querySelector<HTMLInputElement>('[data-choice="file"] input')
+		?.click();
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	await expect
+		.poll(() => card()?.querySelector('[data-choice="file"]'))
+		.toBeNull();
+	await confirmRelease();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(JSON.parse(h.posts()[0]?.body ?? "").version).toBe("v0.4.1");
+});
+
+test("the bump confirm looks right", async () => {
+	await setup(only(withBump()).f, { services: ["ninja-admin"] });
+	await openBump();
+	await shot("releases-bump-confirm", 1100);
+});
+
+test("an open bump with passing checks looks right", async () => {
+	await setup(
+		only(
+			withBump({
+				can_ask: false,
+				refusal: "bump_open",
+				latest: BUMP_LATEST({ checks: "passing", head_changed: true }),
+			}),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(bumpLatest()).toContain(BUMP_STATE_TEXT.get("open"));
+	await shot("releases-bump-open", 1000);
 });

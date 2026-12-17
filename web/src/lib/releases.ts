@@ -67,12 +67,38 @@ export type Preview = {
 		valueCut: boolean;
 		refusal: string | null;
 	};
-	proposals: { patch: string; minor: string; major: string };
+	// `file` is the tag of the version file's own version, when the hub offers
+	// it as a fourth choice.
+	proposals: { patch: string; minor: string; major: string; file?: string };
 	results: Outcome[];
 	latestRequest: LatestRequest | null;
 	// Null when the hub sent none or a malformed one. Never a reason to drop
 	// the stable card.
 	prerelease: Prerelease | null;
+	// Null when the hub sent none or a malformed one (a hub older than the bump
+	// write path): the card then shows no bump section.
+	bump: Bump | null;
+};
+
+export type BumpFile = { path: string; kind: string };
+
+export type BumpLatest = {
+	version: string;
+	branch: string;
+	state: string;
+	checks: "pending" | "passing" | "failing" | null;
+	headChanged: boolean;
+	prNumber: number | null;
+	branchLeft: boolean;
+};
+
+export type Bump = {
+	files: BumpFile[];
+	from: string;
+	offers: { patch: string; minor: string; major: string };
+	canAsk: boolean;
+	refusal: string | null;
+	latest: BumpLatest | null;
 };
 
 const NAME = /^[a-z][a-z0-9_]{0,39}$/;
@@ -237,6 +263,98 @@ export function parsePrerelease(v: unknown): Prerelease | null {
 	};
 }
 
+const PLAIN = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const plain = (v: unknown): string | null =>
+	typeof v === "string" && v.length <= 40 && PLAIN.test(v) ? v : null;
+const BUMP_CHECKS = new Set(["pending", "passing", "failing"]);
+
+function parseBumpLatest(v: unknown): BumpLatest | null {
+	const o = rec(v);
+	if (o === null) return null;
+	const version = plain(o.version);
+	const branch = str(o.branch);
+	const state = str(o.state);
+	const checks = o.checks;
+	const pr = o.pr_number;
+	if (
+		version === null ||
+		branch === null ||
+		branch.length > 100 ||
+		state === null ||
+		!NAME.test(state) ||
+		!(
+			checks === null ||
+			(typeof checks === "string" && BUMP_CHECKS.has(checks))
+		) ||
+		!(
+			pr === null ||
+			(typeof pr === "number" && Number.isSafeInteger(pr) && pr > 0)
+		) ||
+		typeof o.head_changed !== "boolean" ||
+		typeof o.branch_left !== "boolean"
+	) {
+		return null;
+	}
+	return {
+		version,
+		branch,
+		state,
+		checks: checks as BumpLatest["checks"],
+		headChanged: o.head_changed,
+		prNumber: pr,
+		branchLeft: o.branch_left,
+	};
+}
+
+// The preview's `bump` object. `message` is never read. Malformed `files`
+// entries are dropped, and a malformed `latest` becomes null on its own.
+export function parseBump(v: unknown): Bump | null {
+	const o = rec(v);
+	if (o === null) return null;
+	const from = plain(o.from);
+	const offers = rec(o.offers);
+	const patch = plain(offers?.patch);
+	const minor = plain(offers?.minor);
+	const major = plain(offers?.major);
+	const refusal = o.refusal;
+	if (
+		from === null ||
+		patch === null ||
+		minor === null ||
+		major === null ||
+		typeof o.can_ask !== "boolean" ||
+		!(refusal === null || (typeof refusal === "string" && NAME.test(refusal)))
+	) {
+		return null;
+	}
+	const files: BumpFile[] = [];
+	if (Array.isArray(o.files)) {
+		for (const e of o.files) {
+			const f = rec(e);
+			const path = str(f?.path);
+			const kind = str(f?.kind);
+			if (
+				path !== null &&
+				path.length <= 200 &&
+				kind !== null &&
+				NAME_KIND.test(kind)
+			) {
+				files.push({ path, kind });
+			}
+		}
+	}
+	return {
+		files,
+		from,
+		offers: { patch, minor, major },
+		canAsk: o.can_ask,
+		refusal: refusal as string | null,
+		latest: parseBumpLatest(o.latest),
+	};
+}
+
+const NAME_KIND = /^[a-z][a-z0-9_-]{0,39}$/;
+
 // The hub's preview, checked field by field. A malformed top level gives null,
 // and a malformed entry in a list is dropped.
 export function parsePreview(raw: unknown): Preview | null {
@@ -269,6 +387,8 @@ export function parsePreview(raw: unknown): Preview | null {
 	const patch = tagStr(props.patch);
 	const minor = tagStr(props.minor);
 	const major = tagStr(props.major);
+	// A malformed `file` is left out; the preview is kept.
+	const file = tagStr(props.file);
 	if (
 		path === null ||
 		kind === null ||
@@ -302,10 +422,12 @@ export function parsePreview(raw: unknown): Preview | null {
 			valueCut: vf.value_cut === true,
 			refusal,
 		},
-		proposals: { patch, minor, major },
+		proposals:
+			file === null ? { patch, minor, major } : { patch, minor, major, file },
 		results: parseResults(o.results),
 		latestRequest: parseLatest(o.latest_request),
 		prerelease: parsePrerelease(o.prerelease),
+		bump: parseBump(o.bump),
 	};
 }
 
@@ -544,6 +666,14 @@ export function alphaTagLink(repo: string | null, tag: string): string | null {
 	return `https://github.com/${repo}/releases/tag/${tag}`;
 }
 
+// The link to a pull request: a whole number above 0 only, never text GitHub
+// sent.
+export function pullLink(repo: string | null, n: number | null): string | null {
+	if (!goodRepo(repo)) return null;
+	if (n === null || !Number.isSafeInteger(n) || n <= 0) return null;
+	return `https://github.com/${repo}/pull/${n}`;
+}
+
 export function alphaConfirmText(
 	version: string,
 	branch: string,
@@ -692,3 +822,155 @@ export function builtOtherText(branch: string, runCommit: string): string {
 
 export const ALPHA_WAITING_TEXT =
 	"Still waiting for the run. Press Refresh to look again.";
+
+// ---- the version bump pull request (crates/hub/src/bump.rs) ----
+
+const NO_BUMP = "No pull request was opened.";
+
+// What the bump POST and the preview's `refusal` can say, by name.
+export const BUMP_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
+	["bad_request", `The hub did not accept the request. ${NO_BUMP}`],
+	["step_up_required", `The hub asks for a fresh passkey check. ${NO_BUMP}`],
+	["github_not_set", `The hub has no GitHub access set up. ${NO_BUMP}`],
+	["unknown_service", `The hub does not know this service. ${NO_BUMP}`],
+	[
+		"no_release",
+		`This service is not switched on for releases from the panel. ${NO_BUMP}`,
+	],
+	[
+		"under_way",
+		`A bump request for this service is already under way. ${NO_BUMP}`,
+	],
+	[
+		"request_id_reused",
+		`That request id was used for a different bump. ${NO_BUMP}`,
+	],
+	["github_unavailable", `GitHub did not answer. ${NO_BUMP}`],
+	["head_moved", `The default branch moved. ${NO_BUMP} Refresh and try again.`],
+	[
+		"version",
+		"The version file cannot be edited to a higher plain version, so no bump can be asked for.",
+	],
+	[
+		"bump_file",
+		"A bump file is missing, too large or cannot be edited, so no bump can be asked for.",
+	],
+	[
+		"bump_open",
+		"A version bump pull request is already open for this service. Merge or close it on GitHub first.",
+	],
+	["not_offered", `That version is not one of the offers. ${NO_BUMP}`],
+	[
+		"branch_exists",
+		"The bump branch already exists on GitHub. Delete it on GitHub, or open the pull request from it by hand, before trying again.",
+	],
+	[
+		"rate_limited",
+		`The hub is asking GitHub too often. ${NO_BUMP} Wait a minute and try again.`,
+	],
+	["unavailable", `The hub's database is not available. ${NO_BUMP} Try again.`],
+	[
+		"app_cannot_bump",
+		`The hub's GitHub App cannot write contents and pull requests yet. ${NO_BUMP} Accept the pending permission request on the App's installation (GitHub, Settings, Applications).`,
+	],
+	["token_refused", `GitHub refused the hub's short-lived token. ${NO_BUMP}`],
+	["bump_refused", `GitHub refused a write. No branch was made.`],
+	[
+		"commit_not_verified",
+		"GitHub did not verify the commit, or it was not as sent. Nothing was made. Tell the planning thread.",
+	],
+	["branch_refused", "GitHub refused to make the branch. Nothing was retried."],
+	[
+		"bump_unknown",
+		"GitHub did not say whether the branch or pull request was made. It may exist: look on GitHub.",
+	],
+	[
+		"bump_mismatch",
+		"The commit is not what was sent. No pull request was opened.",
+	],
+	["pr_refused", "GitHub refused the pull request. The branch is left."],
+]);
+
+export function bumpReasonText(name: string): string {
+	return BUMP_REFUSAL_TEXT.get(name) ?? name;
+}
+
+export const BRANCH_REFUSED_RULESET_TEXT =
+	"GitHub refused the branch: a ruleset blocks it. Add the hub's GitHub App to the ruleset's bypass list.";
+
+// The ruleset text only for exactly `ruleset`.
+export function branchRefusedText(reason: string | undefined): string {
+	return reason === "ruleset"
+		? BRANCH_REFUSED_RULESET_TEXT
+		: bumpReasonText("branch_refused");
+}
+
+export const BUMP_STATE_TEXT: ReadonlyMap<string, string> = new Map([
+	["opening", "The hub is opening the pull request."],
+	["open", "The pull request is open. Merge it on GitHub."],
+	[
+		"merged",
+		"The pull request was merged. The version can be released from this card once it shows as a choice.",
+	],
+	["closed", "The pull request was closed without merging."],
+	["failed", "The bump failed. No pull request was opened."],
+	[
+		"lost",
+		"The hub lost track of this bump. A branch or pull request may exist: look on GitHub.",
+	],
+]);
+
+export const bumpStateText = (state: string): string =>
+	BUMP_STATE_TEXT.get(state) ?? state;
+
+export const BUMP_CHECKS_TEXT: ReadonlyMap<string, string> = new Map([
+	["pending", "Checks: pending"],
+	["passing", "Checks: passing"],
+	["failing", "Checks: failing"],
+]);
+
+// The same keys as STEP_UP_TEXT, for a bump.
+export const BUMP_STEP_UP_TEXT = {
+	refused: `The passkey check was refused. ${NO_BUMP}`,
+	cancelled: `The passkey request was cancelled or timed out. ${NO_BUMP}`,
+	limited: `Too many attempts. Wait a few minutes and try again. ${NO_BUMP}`,
+	failed: `The passkey check failed. ${NO_BUMP}`,
+	still_needed: `The hub still asks for a passkey check. ${NO_BUMP}`,
+} as const;
+
+export const BUMP_LIVE = new Set(["opening", "open"]);
+
+export const HEAD_CHANGED_TEXT =
+	"The pull request's head is no longer the hub's commit: someone pushed or pressed Update branch.";
+
+export const BUMP_WAITING_TEXT =
+	"Still waiting for the pull request. Press Refresh to look again.";
+
+export const BUMP_NO_ANSWER_TEXT =
+	"No answer from the hub. A pull request may or may not have been opened. Try again sends the same request.";
+export const BUMP_FOLLOWING_TEXT =
+	"The first request is still under way. The page is following it.";
+export const BUMP_OPENED_TEXT = "Pull request opened.";
+
+const BUMP_BRANCH = /^release-bump\/v[0-9]+\.[0-9]+\.[0-9]+$/;
+
+// The branch is named only when it has the hub's own shape; otherwise the line
+// says "the bump branch".
+export function bumpBranchName(branch: string | null | undefined): string {
+	return typeof branch === "string" && BUMP_BRANCH.test(branch)
+		? branch
+		: "the bump branch";
+}
+
+export function bumpBranchLeftText(branch: string | null | undefined): string {
+	return `The branch ${bumpBranchName(branch)} is left on GitHub. Delete it on GitHub, or open the pull request from it by hand, before trying again.`;
+}
+
+export function bumpConfirmText(
+	service: string,
+	version: string,
+	branch: string,
+	commit: string,
+): string {
+	return `Open a pull request that bumps ${service} to ${version} from ${branch} at ${commit.slice(0, 12)}?`;
+}

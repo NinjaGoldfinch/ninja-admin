@@ -184,6 +184,100 @@ export async function postPrerelease(
 	return { kind: "refused", error, maybeStarted: o?.maybe_started === true };
 }
 
+// Exactly these keys.
+export type BumpBody = {
+	service: string;
+	version: string;
+	commit: string;
+	request_id: string;
+};
+
+export function bumpBody(
+	service: string,
+	version: string,
+	commit: string,
+	requestId: string,
+): BumpBody {
+	return { service, version, commit, request_id: requestId };
+}
+
+export type BumpAnswer =
+	| { kind: "opened"; prNumber: number | null }
+	| { kind: "step_up" }
+	| { kind: "signed_out" }
+	| {
+			kind: "refused";
+			error: string;
+			branchLeft: boolean;
+			branch?: string;
+			// Only exactly "ruleset".
+			reason?: string;
+			// Only for bump_open, a whole number above 0.
+			prNumber?: number;
+			// Only for bump_file, at most 200 characters.
+			path?: string;
+	  }
+	| { kind: "no_answer" };
+
+const wholeNumber = (v: unknown): v is number =>
+	typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+
+// POST /api/releases/bump. The answer's pr_url, message, bump_commit and step
+// are never read.
+export async function postBump(
+	body: BumpBody,
+	f: FetchLike = realFetch,
+	// The exact text to send. A retry sends the same text, byte for byte.
+	text: string = JSON.stringify(body),
+): Promise<BumpAnswer> {
+	let res: Response;
+	try {
+		res = await f("/api/releases/bump", {
+			method: "POST",
+			credentials: "same-origin",
+			headers: { "Content-Type": "application/json" },
+			body: text,
+		});
+	} catch {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 401) return { kind: "signed_out" };
+	let parsed: unknown;
+	try {
+		parsed = await res.json();
+	} catch {
+		return res.status === 201
+			? { kind: "opened", prNumber: null }
+			: { kind: "no_answer" };
+	}
+	const o = rec(parsed);
+	if (res.status === 201) {
+		const n = o?.pr_number;
+		return { kind: "opened", prNumber: wholeNumber(n) ? n : null };
+	}
+	const error = o?.error;
+	if (typeof error !== "string" || !ERROR_NAME.test(error)) {
+		return { kind: "no_answer" };
+	}
+	if (res.status === 403 && error === "step_up_required") {
+		return { kind: "step_up" };
+	}
+	const branch = o?.branch;
+	const pr = o?.pr_number;
+	const path = o?.path;
+	return {
+		kind: "refused",
+		error,
+		branchLeft: o?.branch_left === true,
+		...(typeof branch === "string" && branch.length <= 100 ? { branch } : {}),
+		...(o?.reason === "ruleset" ? { reason: "ruleset" } : {}),
+		...(error === "bump_open" && wholeNumber(pr) ? { prNumber: pr } : {}),
+		...(error === "bump_file" && typeof path === "string" && path.length <= 200
+			? { path }
+			: {}),
+	};
+}
+
 export type PreviewAnswer =
 	| { kind: "ok"; preview: Preview }
 	| { kind: "signed_out" }

@@ -6,6 +6,7 @@ import { FakeSource, item } from "./fakeSource";
 import Releases from "./Releases.svelte";
 import {
 	NOTES_REFUSED_TEXT,
+	previewReasonText,
 	RELEASE_STEP_UP_TEXT,
 	releaseReasonText,
 	SIGNING_NOT_SET_TEXT,
@@ -86,7 +87,11 @@ afterEach(async () => {
 
 const buf = (...n: number[]) => new Uint8Array(n).buffer;
 
-type Reply = { status: number; body?: unknown } | "network";
+type Reply =
+	| { status: number; body?: unknown }
+	| "network"
+	// An answer held back until the test lets it go.
+	| (() => Promise<Reply>);
 
 const STEP: Reply = { status: 403, body: { error: "step_up_required" } };
 const TAGGED = (extra: Record<string, unknown> = {}): Reply => ({
@@ -128,10 +133,13 @@ function hub(
 	const f = async (path: string, init: RequestInit = {}) => {
 		calls.push({ path, body: String(init.body ?? "") });
 		let r: Reply = { status: 500 };
+		const serviceOf = () =>
+			new URLSearchParams(path.slice(path.indexOf("?") + 1)).get("service") ??
+			"";
 		if (path === "/api/releases") {
 			r = posts[Math.min(n++, posts.length - 1)] ?? { status: 500 };
 		} else if (path.startsWith("/api/releases?service=")) {
-			const s = decodeURIComponent(path.split("=")[1] ?? "");
+			const s = serviceOf();
 			const list = previews[s] ?? [NO_RELEASE];
 			const i = seen[s] ?? 0;
 			seen[s] = i + 1;
@@ -139,6 +147,7 @@ function hub(
 		} else {
 			r = STEP_ROUTES[path] ?? { status: 500 };
 		}
+		while (typeof r === "function") r = await r();
 		if (r === "network") throw new TypeError("down");
 		return new Response(r.body === undefined ? null : JSON.stringify(r.body), {
 			status: r.status,
@@ -149,10 +158,11 @@ function hub(
 		calls,
 		posts: () => calls.filter((c) => c.path === "/api/releases"),
 		gets: (s?: string) =>
-			calls.filter((c) =>
-				s === undefined
-					? c.path.startsWith("/api/releases?")
-					: c.path === `/api/releases?service=${encodeURIComponent(s)}`,
+			calls.filter(
+				(c) =>
+					c.path.startsWith("/api/releases?") &&
+					(s === undefined ||
+						new URLSearchParams(c.path.split("?")[1]).get("service") === s),
 			).length,
 		paths: () => calls.map((c) => c.path),
 	};
@@ -201,6 +211,7 @@ type Opts = {
 	open?: boolean;
 	followMs?: number;
 	ready?: boolean;
+	now?: () => Date;
 };
 
 async function setup(
@@ -224,6 +235,7 @@ async function setup(
 			newId: opts.newId ?? makeIds().newId,
 			onsignedout: opts.onsignedout ?? (() => {}),
 			followMs: opts.followMs ?? 60000,
+			...(opts.now ? { now: opts.now } : {}),
 		},
 	});
 	let gone = false;
@@ -765,10 +777,86 @@ test("a read that failed shows fixed text and Refresh reads again", async () => 
 	await setup(h.f, { services: ["ninja-admin"], ready: false });
 	await expect
 		.poll(() => txt(card()?.querySelector("[data-read-error]")))
-		.toBe(releaseReasonText("rate_limited"));
+		.toBe(previewReasonText("rate_limited"));
 	button(card(), "Refresh")?.click();
 	await expect.poll(() => card()?.querySelector("[data-head]")).not.toBeNull();
 	expect(card()?.querySelector("[data-read-error]")).toBeNull();
+});
+
+test("four previews are in flight at once", async () => {
+	const names = ["a", "b", "c", "d", "e", "f"];
+	const letGo: Record<string, () => void> = {};
+	const previews: Record<string, Reply[]> = {};
+	for (const n of names) {
+		previews[n] = [
+			() =>
+				new Promise<Reply>((resolve) => {
+					letGo[n] = () => resolve(ok(pv(n)));
+				}),
+		];
+	}
+	const h = hub(previews);
+	await setup(h.f, { services: names, ready: false });
+	await expect.poll(() => h.gets()).toBe(4);
+	await wait(100);
+	expect(h.gets()).toBe(4);
+	letGo.a?.();
+	await expect.poll(() => h.gets()).toBe(5);
+	for (const n of names) {
+		await expect.poll(() => letGo[n] !== undefined || n === "f").toBe(true);
+	}
+	for (const n of names) letGo[n]?.();
+	await expect.poll(() => h.gets()).toBe(6);
+});
+
+test("Refresh shows Checking… and keeps the data", async () => {
+	let letGo: () => void = () => {};
+	const h = hub({
+		"ninja-admin": [
+			ok(pv("ninja-admin")),
+			() =>
+				new Promise<Reply>((resolve) => {
+					letGo = () => resolve(ok(pv("ninja-admin", { commit: OTHER })));
+				}),
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"] });
+	const refresh = () => button(card(), "Refresh") as HTMLButtonElement;
+	expect(card()?.querySelector("[data-checking]")).toBeNull();
+	expect(refresh().disabled).toBe(false);
+	refresh().click();
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-checking]")))
+		.toBe("Checking…");
+	expect(card()?.querySelector("[data-head]")).not.toBeNull();
+	expect(txt(card())).not.toContain("Loading…");
+	expect(refresh().disabled).toBe(true);
+	letGo();
+	await expect.poll(() => card()?.querySelector("[data-checking]")).toBeNull();
+	expect(refresh().disabled).toBe(false);
+	expect(txt(card()?.querySelector("[data-head]"))).toContain(OTHER);
+	expect(h.paths().filter((p) => p.endsWith("&fresh=1"))).toEqual([
+		"/api/releases?service=ninja-admin&fresh=1",
+	]);
+	expect(h.paths()[0]).toBe("/api/releases?service=ninja-admin");
+});
+
+test("a failed re-read keeps the data and says when it was last read", async () => {
+	const h = hub({
+		"ninja-admin": [
+			ok(pv("ninja-admin")),
+			{ status: 502, body: { error: "github_unavailable" } },
+		],
+	});
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		now: () => new Date(2026, 11, 14, 12, 3, 41),
+	});
+	button(card(), "Refresh")?.click();
+	await expect
+		.poll(() => txt(card()?.querySelector("[data-read-error]")))
+		.toBe("Last read 12:03:41. GitHub did not answer in time. Try Refresh.");
+	expect(card()?.querySelector("[data-head]")).not.toBeNull();
 });
 
 test("a 401 on a preview signs out", async () => {

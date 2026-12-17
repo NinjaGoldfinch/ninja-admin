@@ -119,13 +119,19 @@ export type PreviewAnswer =
 export async function getPreview(
 	service: string,
 	f: FetchLike = realFetch,
+	opts: { fresh?: boolean } = {},
 ): Promise<PreviewAnswer> {
 	let res: Response;
 	try {
-		res = await f(`/api/releases?service=${encodeURIComponent(service)}`, {
-			credentials: "same-origin",
-			headers: { Accept: "application/json" },
-		});
+		// `fresh=1` skips the hub's short cache: only a Refresh asks for it.
+		const fresh = opts.fresh === true ? "&fresh=1" : "";
+		res = await f(
+			`/api/releases?service=${encodeURIComponent(service)}${fresh}`,
+			{
+				credentials: "same-origin",
+				headers: { Accept: "application/json" },
+			},
+		);
 	} catch {
 		return { kind: "no_answer" };
 	}

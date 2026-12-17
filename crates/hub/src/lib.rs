@@ -47,7 +47,7 @@ use crate::sources::ingest_http::HttpIngest;
 use crate::sources::service::ContractTarget;
 
 /// The collector `startup` builds when the GitHub App is set.
-type RealCollector = GitHubCollector<RestGitHub<HttpsTransport>>;
+type RealCollector = GitHubCollector<RestGitHub<Arc<HttpsTransport>>>;
 
 /// The poller `startup` builds when the config has a service.
 type RealPoller = ContractPoller<HttpContractService>;
@@ -204,10 +204,13 @@ pub fn startup_with(
     startup_with_backend(config, secrets, clock, random, backend)
 }
 
-fn real_release_backend(secrets: &Secrets) -> Option<Arc<dyn release::Backend>> {
+/// The one read transport of the hub's GitHub App: the collector and the
+/// release preview share it, so they share the installation token and the ETag
+/// store. Write tokens never go through it.
+fn github_transport(secrets: &Secrets) -> Option<Arc<HttpsTransport>> {
     secrets
         .github_app()
-        .map(|app| Arc::new(release::RealBackend::new(app.clone())) as Arc<dyn release::Backend>)
+        .map(|app| Arc::new(HttpsTransport::new(app.clone())))
 }
 
 /// [`startup_with`] with the GitHub backend of the dispatcher given (`None`
@@ -220,8 +223,19 @@ pub fn startup_with_backend(
     random: Arc<dyn auth::random::Random>,
     backend: Option<Arc<dyn dispatch::Backend>>,
 ) -> Result<Hub, String> {
-    let release_backend = real_release_backend(secrets);
-    startup_with_backends(config, secrets, clock, random, backend, release_backend)
+    let transport = github_transport(secrets);
+    let release_backend = secrets.github_app().zip(transport.clone()).map(|(app, t)| {
+        Arc::new(release::RealBackend::new(t, app.clone())) as Arc<dyn release::Backend>
+    });
+    build(
+        config,
+        secrets,
+        clock,
+        random,
+        backend,
+        release_backend,
+        transport,
+    )
 }
 
 /// [`startup_with_backend`] with the release backend given too.
@@ -232,6 +246,27 @@ pub fn startup_with_backends(
     random: Arc<dyn auth::random::Random>,
     backend: Option<Arc<dyn dispatch::Backend>>,
     release_backend: Option<Arc<dyn release::Backend>>,
+) -> Result<Hub, String> {
+    let transport = github_transport(secrets);
+    build(
+        config,
+        secrets,
+        clock,
+        random,
+        backend,
+        release_backend,
+        transport,
+    )
+}
+
+fn build(
+    config: &Config,
+    secrets: &Secrets,
+    clock: Arc<dyn stream::Clock>,
+    random: Arc<dyn auth::random::Random>,
+    backend: Option<Arc<dyn dispatch::Backend>>,
+    release_backend: Option<Arc<dyn release::Backend>>,
+    transport: Option<Arc<HttpsTransport>>,
 ) -> Result<Hub, String> {
     let db = Db::open(&config.storage.database)?;
     let schema = db.schema_version()?;
@@ -251,11 +286,11 @@ pub fn startup_with_backends(
         tracing::warn!("{READ_TOKEN_VAR} is not set: every admin request will be refused");
     }
     let entries = entries(&config.services, secrets)?;
-    let github = match secrets.github_app() {
-        Some(app) => {
+    let github = match transport {
+        Some(t) => {
             tracing::info!("the GitHub App is set: the GitHub collector runs");
             Some(GitHubCollector::new(
-                RestGitHub::new(HttpsTransport::new(app.clone())),
+                RestGitHub::new(t),
                 db.clone(),
                 registry::service_repos(&config.services),
             ))

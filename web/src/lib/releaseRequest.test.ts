@@ -113,6 +113,12 @@ test("the preview url encodes the service", async () => {
 	};
 	await getPreview("a b&c", f);
 	expect(urls).toEqual(["/api/releases?service=a%20b%26c"]);
+	await getPreview("s", f, { fresh: true });
+	await getPreview("s", f, { fresh: false });
+	expect(urls.slice(1)).toEqual([
+		"/api/releases?service=s&fresh=1",
+		"/api/releases?service=s",
+	]);
 });
 
 test("the preview answers map to their kinds", async () => {

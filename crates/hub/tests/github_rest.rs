@@ -914,3 +914,16 @@ fn the_release_page_parsers_read_the_recorded_shapes() {
     let r = parse_tag_ref(&read("git/ref/tags/v2.13.0.json")).unwrap();
     assert_eq!((r.sha, r.kind), ("d4".repeat(32), "tag".to_string()));
 }
+
+#[tokio::test]
+async fn a_shared_transport_answers_the_same_as_the_plain_one() {
+    let first = "/repos/o/r/tags?per_page=100";
+    let mem = Mem::routes(vec![(first, reply(200, tags_body(&["v1.0.0", "v1.1.0"])))]);
+    let plain = client(&mem).tags("o/r").await.unwrap();
+    let shared = RestGitHub::with_clock(std::sync::Arc::new(&mem), now)
+        .tags("o/r")
+        .await
+        .unwrap();
+    assert_eq!(plain, shared);
+    assert_eq!(mem.seen(), [first, first]);
+}

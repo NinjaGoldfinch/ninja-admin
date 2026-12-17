@@ -983,12 +983,14 @@ the hub's own and **Proposed**.
 
 **Routes.** Both are on the main listener behind the session guard.
 
-- `GET /api/releases?service=<name>[&version=<tag>]`. The preview. Read-only,
-  never audited, `Cache-Control: no-store`, 30 a minute. It reads, in this
-  order: the default branch and its head, the tags, the compare of the branch
-  with the head, the head's check runs and statuses, the version file at the
-  head, and (with a stable tag) the commits since it. All are GETs and none asks
-  for a contents token. It answers `service`, `repo`, `signing_set`,
+- `GET /api/releases?service=<name>[&version=<tag>][&fresh=1]`. The preview.
+  Read-only, never audited, `Cache-Control: no-store`, 30 a minute. It reads in
+  two rounds, each with its reads at the same time: first the default branch
+  with its head, and the tags; then the compare of the branch with the head,
+  the head's check runs and statuses, the version file at the head and (with a
+  stable tag) the commits since it. If reads fail, the error kept is the one a
+  read one after another would have met first. All are GETs and none asks for a
+  contents token. It answers `service`, `repo`, `signing_set`,
   `default_branch`, `commit`, `latest_stable` (null with none), `commits` (up to
   100 `{sha, title}`, null with no stable tag), `commits_total`, `commits_cut`,
   `checks.not_green` (up to 50 `{name, kind, state}`; `kind` is `check_run` or
@@ -1000,11 +1002,32 @@ the hub's own and **Proposed**.
   `latest_request`. Text from the repository (titles, check names, the file's
   value) is cut on character boundaries, has control characters replaced, and
   is sent as JSON strings only. The query is parsed by hand: `service` and
-  `version` of 1 to 64 letters, digits, `.`, `_` and `-`; anything else, and
-  any other parameter, is 400. Other answers: 404 `unknown_service`, 422
+  `version` of 1 to 64 letters, digits, `.`, `_` and `-`; `fresh` only as
+  `fresh=1`, once; anything else, and any other parameter, is 400. Other answers: 404 `unknown_service`, 422
   `no_release`, 503 `github_not_set`, 429 `rate_limited`, 502
   `github_unavailable`. The routes are one path with two methods because the
   guard knows a route by its exact path.
+- **The preview cache** (`PREVIEW_CACHE_MS`, 10 000, **Proposed**). The last
+  good answer for each (service, version asked) is reused for at most 10
+  seconds by the hub's clock. A cached answer makes no GitHub read and takes no
+  slot of the 30 a minute. `fresh=1` skips it (the page's Refresh sends it; the
+  first load and the follow do not). A hit is used only while its
+  `latest_request` still equals the table's, so a change by the follower
+  empties the entries. A `POST` empties the service's entries when it starts
+  and when it returns, and a preview that began before that cannot store its
+  answer. An error is never kept, and expired entries go at each store.
+- **The read client.** The preview's reads use the same `HttpsTransport` (the
+  installation token and the ETag store) as the GitHub collector, one
+  `Arc` made in `lib.rs`. The release module gets only the transport: the
+  collector's pause and back-off stay in the collector. They also share the
+  transport's 60 second wait after a failed sign-in. The write transport
+  (`create_signed_tag`, `patch_release_body`) is a separate `HttpsTransport`:
+  its tokens are made for one action and never kept with the read ones.
+- **Debug lines.** At debug level (`NINJA_ADMIN_HUB_LOG=debug`) each preview
+  answer logs `release preview` with the service, the total `ms`, `cached` and
+  the status, and each GitHub read logs `github read` with a fixed path
+  template, `ms` and `ok`. No token, ref, version, commit or query value is
+  logged.
 - `POST /api/releases`, action `release`, step-up always, a 64 KiB body, unknown
   fields refused: `{service, version, commit, request_id, notes?}`. `commit` is
   required, a full id, and is the commit the preview showed: the hub tags
@@ -1133,7 +1156,7 @@ own and so **Proposed**, as above.
 
 - **Which services.** The hub has no list of the services that have a `release`
   table. The page takes the services of the deploy board and asks for one
-  preview each, one at a time. A service that answers `no_release` is left out
+  preview each, up to 4 at once (`LOADS_AT_ONCE`, **Proposed**). A service that answers `no_release` is left out
   and named in one muted line.
 - **What it shows.** The commits since the last stable tag, the checks that are
   not green by name, the version file's path and value, the three proposed
@@ -1150,6 +1173,16 @@ own and so **Proposed**, as above.
   the same text with the same `request_id`; a refusal or a step-up problem ends
   the attempt, and the next click makes a new id. The preview of the service is
   read again after every ended attempt, and never while a request is being sent.
+- **Refresh and a re-read.** A card that has data keeps showing it while it is
+  read again, with "Checking…" and a spinner made with classes beside Refresh.
+  Refresh is off only while that card's own request is in flight. Refresh asks
+  with `fresh=1`; if it is pressed while a read is under way, the next read
+  keeps `fresh`. When a re-read fails, the old data stays and the card says
+  when it was last read: "Last read 12:03:41. GitHub did not answer in time.
+  Try Refresh." A card that never had a good read shows the text alone. A read
+  that failed with 502 `github_unavailable` says "GitHub did not answer in
+  time. Try Refresh." and 429 `rate_limited` says "Too many checks in the last
+  minute. Try again shortly." (the POST keeps its own texts).
 - **Notes.** Carriage returns are removed, any other control character but a line
   feed and a tab is refused, white space at the end is dropped, and the code
   points are counted against 8000 (the hub checks again). The text the confirm

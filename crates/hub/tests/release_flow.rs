@@ -5,6 +5,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::{
@@ -58,6 +59,10 @@ struct Fake {
     patch: Mutex<Result<(), WriteError>>,
     patches: Mutex<Vec<(u64, String)>>,
     signed: Mutex<Vec<SignedTag>>,
+    /// How long each read waits (zero: not at all), and what that showed.
+    delay: Mutex<Duration>,
+    events: Mutex<Vec<String>>,
+    in_flight: Mutex<(usize, usize)>,
 }
 
 impl Fake {
@@ -90,6 +95,9 @@ impl Fake {
             patch: Mutex::new(Ok(())),
             patches: Mutex::new(vec![]),
             signed: Mutex::new(vec![]),
+            delay: Mutex::new(Duration::ZERO),
+            events: Mutex::new(vec![]),
+            in_flight: Mutex::new((0, 0)),
         })
     }
     fn log(&self, what: &str) {
@@ -114,17 +122,46 @@ fn ready<'a, T: Send + 'a>(v: T) -> Fut<'a, T> {
     Box::pin(async move { v })
 }
 
+impl Fake {
+    /// A read's answer, after `delay`. With a delay, the start and the end are
+    /// noted and the reads in flight at once are counted.
+    fn read<'a, T: Send + 'a>(&'a self, name: &'static str, v: T) -> Fut<'a, T> {
+        Box::pin(async move {
+            let delay = *self.delay.lock().unwrap();
+            if delay.is_zero() {
+                return v;
+            }
+            self.events.lock().unwrap().push(format!("start {name}"));
+            {
+                let mut f = self.in_flight.lock().unwrap();
+                f.0 += 1;
+                f.1 = f.1.max(f.0);
+            }
+            tokio::time::sleep(delay).await;
+            self.in_flight.lock().unwrap().0 -= 1;
+            self.events.lock().unwrap().push(format!("end {name}"));
+            v
+        })
+    }
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
 impl Backend for Fake {
     fn default_head<'a>(&'a self, _: &'a str) -> Fut<'a, Result<BranchHead, SourceError>> {
         self.log("default_head");
-        ready(self.read_ok().map(|()| BranchHead {
-            branch: "main".into(),
-            commit: head(),
-        }))
+        self.read(
+            "default_head",
+            self.read_ok().map(|()| BranchHead {
+                branch: "main".into(),
+                commit: head(),
+            }),
+        )
     }
     fn tags<'a>(&'a self, _: &'a str) -> Fut<'a, Result<Vec<Tag>, SourceError>> {
         self.log("tags");
-        ready(Ok(self.tags.lock().unwrap().clone()))
+        self.read("tags", Ok(self.tags.lock().unwrap().clone()))
     }
     fn compare<'a>(
         &'a self,
@@ -133,7 +170,7 @@ impl Backend for Fake {
         _: &'a str,
     ) -> Fut<'a, Result<Comparison, SourceError>> {
         self.log("compare");
-        ready(Ok(*self.compare.lock().unwrap()))
+        self.read("compare", Ok(*self.compare.lock().unwrap()))
     }
     fn check_runs<'a>(
         &'a self,
@@ -141,7 +178,7 @@ impl Backend for Fake {
         _: &'a str,
     ) -> Fut<'a, Result<Vec<CheckRun>, SourceError>> {
         self.log("check_runs");
-        ready(Ok(self.runs.lock().unwrap().clone()))
+        self.read("check_runs", Ok(self.runs.lock().unwrap().clone()))
     }
     fn ref_statuses<'a>(
         &'a self,
@@ -158,7 +195,7 @@ impl Backend for Fake {
                 sha: commit.to_string(),
                 statuses: vec![],
             });
-        ready(Ok(s))
+        self.read("ref_statuses", Ok(s))
     }
     fn file_at<'a>(
         &'a self,
@@ -171,12 +208,13 @@ impl Backend for Fake {
             .lock()
             .unwrap()
             .push(("r".into(), path.into(), commit.into()));
-        ready(match &*self.file.lock().unwrap() {
+        let answer = match &*self.file.lock().unwrap() {
             Ok(FileAt::Found(b)) => Ok(FileAt::Found(b.clone())),
             Ok(FileAt::Missing) => Ok(FileAt::Missing),
             Ok(FileAt::TooLarge) => Ok(FileAt::TooLarge),
             Err(e) => Err(e.clone()),
-        })
+        };
+        self.read("file_at", answer)
     }
     fn commits_since<'a>(
         &'a self,
@@ -185,13 +223,16 @@ impl Backend for Fake {
         _: &'a str,
     ) -> Fut<'a, Result<CommitsSince, SourceError>> {
         self.log("commits_since");
-        ready(Ok(CommitsSince {
-            total: 150,
-            commits: vec![CommitLine {
-                sha: "c1".repeat(32),
-                title: "Add a thing".into(),
-            }],
-        }))
+        self.read(
+            "commits_since",
+            Ok(CommitsSince {
+                total: 150,
+                commits: vec![CommitLine {
+                    sha: "c1".repeat(32),
+                    title: "Add a thing".into(),
+                }],
+            }),
+        )
     }
     fn release_by_tag<'a>(
         &'a self,
@@ -454,16 +495,16 @@ async fn the_preview_for_one_version_says_allowed_or_the_version_file_refusal() 
     let v = r.get("?service=svc&version=v1.0.1").await.json();
     assert_eq!(v["results"][0]["outcome"], "version_mismatch");
     *r.fake.file.lock().unwrap() = Ok(FileAt::Missing);
-    let v = r.get("?service=svc&version=v1.1.0").await.json();
+    let v = r.get("?service=svc&version=v1.1.0&fresh=1").await.json();
     assert_eq!(v["results"][0]["outcome"], "version_file_missing");
     assert_eq!(v["version_file"]["refusal"], "version_file_missing");
     assert_eq!(v["version_file"]["value"], Value::Null);
     *r.fake.file.lock().unwrap() = Ok(cargo(&"9".repeat(80)));
-    let v = r.get("?service=svc").await.json();
+    let v = r.get("?service=svc&fresh=1").await.json();
     assert_eq!(v["version_file"]["value"].as_str().unwrap().len(), 64);
     assert_eq!(v["version_file"]["value_cut"], true);
     r.fake.tags.lock().unwrap().clear();
-    let v = r.get("?service=svc").await.json();
+    let v = r.get("?service=svc&fresh=1").await.json();
     assert_eq!(v["latest_stable"], Value::Null);
     assert_eq!(v["commits"], Value::Null);
     assert_eq!(v["proposals"]["patch"], "v0.0.1");
@@ -504,14 +545,151 @@ async fn the_preview_refuses_bad_queries_and_unknown_services() {
 async fn the_preview_is_limited_to_thirty_a_minute() {
     let r = Rig::new("rel_preview_limit").await;
     for _ in 0..30 {
-        assert_eq!(r.get("?service=svc").await.status, StatusCode::OK);
+        assert_eq!(r.get("?service=svc&fresh=1").await.status, StatusCode::OK);
     }
     assert_eq!(
-        r.get("?service=svc").await.status,
+        r.get("?service=svc&fresh=1").await.status,
         StatusCode::TOO_MANY_REQUESTS
     );
     r.clock.advance(MIN);
+    assert_eq!(r.get("?service=svc&fresh=1").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_preview_reads_in_two_rounds() {
+    let r = Rig::new("rel_preview_rounds").await;
+    *r.fake.delay.lock().unwrap() = Duration::from_millis(50);
     assert_eq!(r.get("?service=svc").await.status, StatusCode::OK);
+    let ev = r.fake.events();
+    let at = |e: &str| ev.iter().position(|x| x == e).unwrap();
+    // Round one: the head and the tags together.
+    assert!(at("start tags") < at("end default_head"));
+    assert!(at("start default_head") < at("end tags"));
+    // Round two: five reads at once, none before the head was read.
+    let round2 = [
+        "compare",
+        "check_runs",
+        "ref_statuses",
+        "file_at",
+        "commits_since",
+    ];
+    for n in round2 {
+        assert!(at(&format!("start {n}")) > at("end default_head"), "{n}");
+        assert!(at(&format!("start {n}")) > at("end tags"), "{n}");
+        for m in round2 {
+            assert!(
+                at(&format!("start {n}")) < at(&format!("end {m}")),
+                "{n} {m}"
+            );
+        }
+    }
+    assert_eq!(r.fake.in_flight.lock().unwrap().1, 5);
+
+    // The time: seven reads of 200 ms took about 1400 ms one after another.
+    let r = Rig::new("rel_preview_rounds_time").await;
+    *r.fake.delay.lock().unwrap() = Duration::from_millis(200);
+    let start = std::time::Instant::now();
+    assert_eq!(r.get("?service=svc").await.status, StatusCode::OK);
+    let took = start.elapsed();
+    eprintln!("preview with 200 ms reads: {took:?}");
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_cached_preview_makes_no_read_and_is_not_counted() {
+    let r = Rig::new("rel_preview_cached").await;
+    let first = r.get("?service=svc").await.json();
+    let calls = r.fake.calls();
+    for _ in 0..40 {
+        let res = r.get("?service=svc").await;
+        assert_eq!(res.status, StatusCode::OK);
+        assert_eq!(res.json(), first);
+    }
+    assert_eq!(r.fake.calls(), calls);
+    // Only the first read took a slot: 29 more fresh reads, then the limit.
+    for _ in 0..29 {
+        assert_eq!(r.get("?service=svc&fresh=1").await.status, StatusCode::OK);
+    }
+    assert_eq!(
+        r.get("?service=svc&fresh=1").await.status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn fresh_skips_the_cache_and_the_cache_ends_after_ten_seconds() {
+    let r = Rig::new("rel_preview_fresh").await;
+    r.get("?service=svc").await;
+    assert_eq!(r.fake.count("default_head"), 1);
+    r.get("?service=svc").await;
+    assert_eq!(r.fake.count("default_head"), 1);
+    r.get("?service=svc&fresh=1").await;
+    assert_eq!(r.fake.count("default_head"), 2);
+    r.get("?service=svc&version=v1.1.0").await;
+    assert_eq!(r.fake.count("default_head"), 3);
+    r.get("?service=svc&version=v1.1.0").await;
+    assert_eq!(r.fake.count("default_head"), 3);
+    r.clock.advance(hub::release::PREVIEW_CACHE_MS - 1);
+    r.get("?service=svc").await;
+    assert_eq!(r.fake.count("default_head"), 3);
+    r.clock.advance(1);
+    r.get("?service=svc").await;
+    assert_eq!(r.fake.count("default_head"), 4);
+}
+
+#[tokio::test]
+async fn a_post_empties_the_service_cache() {
+    let r = Rig::new("rel_preview_post").await;
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(v["latest_request"], Value::Null);
+    assert_eq!(r.post(&body(1, "v1.1.0")).await.status, StatusCode::CREATED);
+    let before = r.fake.count("default_head");
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(r.fake.count("default_head"), before + 1);
+    assert_eq!(v["latest_request"]["tag"], "v1.1.0");
+}
+
+#[tokio::test]
+async fn a_change_in_the_latest_request_empties_the_cache() {
+    let r = unsure("rel_preview_change").await;
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(v["latest_request"]["state"], "unconfirmed");
+    let reads = r.fake.count("default_head");
+    r.get("?service=svc").await;
+    assert_eq!(r.fake.count("default_head"), reads);
+    *r.fake.tag_ref.lock().unwrap() = Some(TagRef {
+        sha: "e5".repeat(32),
+        kind: "tag".into(),
+    });
+    r.hub.release.pass(r.now()).await;
+    let v = r.get("?service=svc").await.json();
+    assert_eq!(r.fake.count("default_head"), reads + 1);
+    assert_ne!(v["latest_request"]["state"], "unconfirmed");
+}
+
+#[tokio::test]
+async fn an_error_is_never_cached() {
+    let r = Rig::new("rel_preview_error").await;
+    *r.fake.read_error.lock().unwrap() = true;
+    assert_eq!(r.get("?service=svc").await.status, StatusCode::BAD_GATEWAY);
+    *r.fake.read_error.lock().unwrap() = false;
+    let before = r.fake.count("default_head");
+    assert_eq!(r.get("?service=svc").await.status, StatusCode::OK);
+    assert_eq!(r.fake.count("default_head"), before + 1);
+}
+
+#[tokio::test]
+async fn the_preview_takes_only_fresh_one_once() {
+    let r = Rig::new("rel_preview_fresh_bad").await;
+    for q in [
+        "?service=svc&fresh=0",
+        "?service=svc&fresh=",
+        "?service=svc&fresh=1&fresh=1",
+        "?service=svc&fresh=true",
+    ] {
+        assert_eq!(r.get(q).await.status, StatusCode::BAD_REQUEST, "{q}");
+    }
+    assert_eq!(r.get("?service=svc&fresh=1").await.status, StatusCode::OK);
 }
 
 // ---- the tag ----
@@ -1158,7 +1336,7 @@ async fn the_preview_keeps_a_multi_byte_version_whole() {
     assert_eq!(v["version_file"]["value"], "é".repeat(64));
     assert_eq!(v["version_file"]["value_cut"], false);
     *r.fake.file.lock().unwrap() = Ok(cargo(&"é".repeat(65)));
-    let v = r.get("?service=svc").await.json();
+    let v = r.get("?service=svc&fresh=1").await.json();
     assert_eq!(v["version_file"]["value"], "é".repeat(64));
     assert_eq!(v["version_file"]["value_cut"], true);
 }

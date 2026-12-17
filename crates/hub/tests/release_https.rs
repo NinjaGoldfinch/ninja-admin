@@ -20,8 +20,12 @@ use hub::sources::github_app::{
     AppKey, GitHubApp, contents_token_request_body, parse_contents_token_answer,
     parse_dispatch_token_answer,
 };
-use hub::sources::github_rest::{WriteError, ref_body, tag_body};
-use hub::sources::https::{HttpsTransport, RawAnswer, Wire, contents_route_allowed, write_request};
+use hub::sources::github_rest::{
+    BumpFailure, BumpFileEdit, BumpStep, BumpWrite, WriteError, ref_body, tag_body,
+};
+use hub::sources::https::{
+    HttpsTransport, RawAnswer, Wire, bump_route_allowed, contents_route_allowed, write_request,
+};
 use hub::version_file;
 use serde_json::{Value, json};
 
@@ -626,4 +630,559 @@ async fn the_notes_patch_is_one_patch_with_its_own_token() {
         let (t, _) = transport(vec![token_answer(), raw(status, "{}")]);
         assert_eq!(t.patch_release_body(REPO, 1, "n").await.unwrap_err(), want);
     }
+}
+
+// ---- the bump pull request (P3-05) ----
+
+const BUMP_TOKEN: &str = "ghs_PlantedBumpTokenQ";
+
+fn head_tree() -> String {
+    "d4".repeat(32)
+}
+
+fn new_commit() -> String {
+    "c3".repeat(32)
+}
+
+fn bump_token_answer() -> Result<RawAnswer, SourceError> {
+    raw(
+        201,
+        &fixture("app/installations/bump-token.json").replace("<INSTALLATION_TOKEN>", BUMP_TOKEN),
+    )
+}
+
+fn edits() -> Vec<BumpFileEdit> {
+    let edited = |bytes: &[u8], lines| hub::bump_edit::Edited {
+        bytes: bytes.to_vec(),
+        lines_changed: lines,
+    };
+    vec![
+        BumpFileEdit {
+            path: "Cargo.toml".into(),
+            edited: edited(b"[package]\nversion = \"0.2.0\"\n", 1),
+        },
+        BumpFileEdit {
+            path: "Cargo.lock".into(),
+            edited: edited(b"# lock\n", 2),
+        },
+    ]
+}
+
+fn version() -> hub::release_rules::Version {
+    hub::release_rules::parse_version("0.2.0").unwrap()
+}
+
+fn blob_answer(n: &str) -> Result<RawAnswer, SourceError> {
+    raw(201, &json!({"sha": n.repeat(32)}).to_string())
+}
+
+fn tree_answer() -> Result<RawAnswer, SourceError> {
+    raw(201, &json!({"sha": "f6".repeat(32)}).to_string())
+}
+
+fn commit_answer_with(change: impl FnOnce(&mut Value)) -> Result<RawAnswer, SourceError> {
+    let mut v = json!({
+        "sha": new_commit(), "tree": {"sha": "f6".repeat(32)},
+        "parents": [{"sha": commit()}],
+        "verification": {"verified": true, "reason": "valid"},
+    });
+    change(&mut v);
+    raw(201, &v.to_string())
+}
+
+fn ref_created() -> Result<RawAnswer, SourceError> {
+    raw(
+        201,
+        &json!({
+            "ref": "refs/heads/release-bump/v0.2.0",
+            "object": {"type": "commit", "sha": new_commit()},
+        })
+        .to_string(),
+    )
+}
+
+fn compare_with(change: impl FnOnce(&mut Value)) -> Result<RawAnswer, SourceError> {
+    let mut v = json!({
+        "status": "ahead", "ahead_by": 1, "behind_by": 0, "total_commits": 1,
+        "files": [
+            {"filename": "Cargo.toml", "status": "modified", "additions": 1, "deletions": 1},
+            {"filename": "Cargo.lock", "status": "modified", "additions": 2, "deletions": 2},
+        ],
+    });
+    change(&mut v);
+    raw(200, &v.to_string())
+}
+
+fn pull_created() -> Result<RawAnswer, SourceError> {
+    raw(
+        201,
+        &json!({"number": 12, "head": {"sha": new_commit()}, "base": {"ref": "main"}}).to_string(),
+    )
+}
+
+/// The answers of a bump that goes well, up to and including `upto` of
+/// token, blob, blob, tree, commit, ref, compare, pull (a count from 1).
+fn happy(upto: usize) -> Vec<Result<RawAnswer, SourceError>> {
+    let all = vec![
+        bump_token_answer(),
+        blob_answer("b1"),
+        blob_answer("b2"),
+        tree_answer(),
+        commit_answer_with(|_| {}),
+        ref_created(),
+        compare_with(|_| {}),
+        pull_created(),
+    ];
+    all.into_iter().take(upto).collect()
+}
+
+async fn run_bump(
+    answers: Vec<Result<RawAnswer, SourceError>>,
+) -> (
+    Result<hub::sources::github_rest::BumpOpened, hub::sources::github_rest::BumpError>,
+    Rec,
+) {
+    let (t, rec) = transport(answers);
+    let files = edits();
+    let tree = head_tree();
+    let parent = commit();
+    let w = BumpWrite {
+        repo: REPO,
+        default_branch: "main",
+        parent: &parent,
+        base_tree: &tree,
+        version: version(),
+        files: &files,
+    };
+    let r = t.open_bump(&w).await;
+    (r, rec)
+}
+
+type Change = Box<dyn FnOnce(&mut Value)>;
+
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+    k.sort();
+    k
+}
+
+fn body_of(s: &Seen) -> Value {
+    serde_json::from_slice(&s.body).unwrap()
+}
+
+#[tokio::test]
+async fn a_bump_is_one_token_and_seven_requests_with_exact_bodies() {
+    let (r, rec) = run_bump(happy(8)).await;
+    let opened = r.unwrap();
+    assert_eq!(opened.pr_number, 12);
+    assert_eq!(opened.bump_commit, new_commit());
+    let seen = rec.seen();
+    let uris: Vec<(String, String)> = seen
+        .iter()
+        .map(|s| {
+            (
+                s.method.to_string(),
+                s.uri.replace("https://api.github.com", ""),
+            )
+        })
+        .collect();
+    let repo = format!("/repos/{REPO}");
+    assert_eq!(
+        uris,
+        vec![
+            ("POST".into(), "/app/installations/42/access_tokens".into()),
+            ("POST".into(), format!("{repo}/git/blobs")),
+            ("POST".into(), format!("{repo}/git/blobs")),
+            ("POST".into(), format!("{repo}/git/trees")),
+            ("POST".into(), format!("{repo}/git/commits")),
+            ("POST".into(), format!("{repo}/git/refs")),
+            (
+                "GET".into(),
+                format!("{repo}/compare/{}...{}", commit(), new_commit())
+            ),
+            ("POST".into(), format!("{repo}/pulls")),
+        ]
+    );
+    // The token request is the part-1 body; every later request carries the
+    // bump token and passes the bump allow-list; none is PUT, PATCH or DELETE.
+    assert_eq!(
+        body_of(&seen[0]),
+        serde_json::from_str::<Value>(&hub::sources::github_app::bump_token_request_body(
+            "riot-proxy"
+        ))
+        .unwrap()
+    );
+    for s in &seen[1..] {
+        assert_eq!(
+            s.auth.as_deref(),
+            Some(format!("Bearer {BUMP_TOKEN}").as_str())
+        );
+        let path = s.uri.replace("https://api.github.com", "");
+        assert!(bump_route_allowed(&s.method, &path, REPO), "{path}");
+        assert!(![Method::PUT, Method::PATCH, Method::DELETE].contains(&s.method));
+    }
+    assert!(
+        seen.iter()
+            .all(|s| s.auth.as_deref() != Some(&format!("Bearer {TOKEN}")))
+    );
+    // Bodies: exactly these keys.
+    let blob = body_of(&seen[1]);
+    assert_eq!(keys(&blob), ["content", "encoding"]);
+    assert_eq!(blob["encoding"], "base64");
+    assert_eq!(
+        blob["content"],
+        base64::encode_std(b"[package]\nversion = \"0.2.0\"\n")
+    );
+    let tree = body_of(&seen[3]);
+    assert_eq!(keys(&tree), ["base_tree", "tree"]);
+    assert_eq!(tree["base_tree"], head_tree());
+    let entries = tree["tree"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (e, (path, sha)) in entries
+        .iter()
+        .zip([("Cargo.toml", "b1"), ("Cargo.lock", "b2")])
+    {
+        assert_eq!(keys(e), ["mode", "path", "sha", "type"]);
+        assert_eq!(e["mode"], "100644");
+        assert_eq!(e["type"], "blob");
+        assert_eq!(e["path"], path);
+        assert_eq!(e["sha"], sha.repeat(32));
+    }
+    let commit_body = body_of(&seen[4]);
+    assert_eq!(keys(&commit_body), ["message", "parents", "tree"]);
+    assert_eq!(commit_body["message"], "Bump to 0.2.0");
+    assert_eq!(commit_body["tree"], "f6".repeat(32));
+    assert_eq!(commit_body["parents"], json!([commit()]));
+    let branch = body_of(&seen[5]);
+    assert_eq!(keys(&branch), ["ref", "sha"]);
+    assert_eq!(branch["ref"], "refs/heads/release-bump/v0.2.0");
+    assert_eq!(branch["sha"], new_commit());
+    let pull = body_of(&seen[7]);
+    assert_eq!(keys(&pull), ["base", "body", "head", "title"]);
+    assert_eq!(pull["head"], "release-bump/v0.2.0");
+    assert_eq!(pull["base"], "main");
+    assert_eq!(pull["title"], "Bump to 0.2.0");
+    let text = pull["body"].as_str().unwrap();
+    assert!(text.contains("Cargo.toml, Cargo.lock"), "{text}");
+    for word in ["Sam", "ninja-admin-hub", "req-", "@"] {
+        assert!(!text.contains(word), "{word}");
+    }
+    // No author, committer, signature or force anywhere, and no token in a body.
+    for s in &seen {
+        let text = String::from_utf8(s.body.clone()).unwrap();
+        for word in ["force", "author", "committer", "signature", BUMP_TOKEN] {
+            assert!(!text.contains(word), "{word}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_commit_that_is_not_verified_or_not_as_sent_makes_no_branch() {
+    let changes: Vec<Change> = vec![
+        Box::new(|v| v["verification"]["verified"] = json!(false)),
+        Box::new(|v| v["verification"]["reason"] = json!("unsigned")),
+        Box::new(|v| v["verification"]["reason"] = json!("valid ")),
+        Box::new(|v| v["verification"] = json!(null)),
+        Box::new(|v| v["tree"]["sha"] = json!("0".repeat(64))),
+        Box::new(|v| v["parents"] = json!([{"sha": "0".repeat(64)}])),
+        Box::new(|v| v["parents"] = json!([{"sha": commit()}, {"sha": commit()}])),
+        Box::new(|v| v["sha"] = json!("c3".repeat(20))),
+    ];
+    for change in changes {
+        let mut a = happy(4);
+        a.push(commit_answer_with(change));
+        let (r, rec) = run_bump(a).await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            (e.step, e.kind),
+            (BumpStep::Commit, BumpFailure::NotVerified)
+        );
+        assert!(!e.branch_left && e.bump_commit.is_none());
+        assert_eq!(rec.seen().len(), 5, "no ref request");
+    }
+}
+
+#[tokio::test]
+async fn a_request_before_the_branch_that_fails_leaves_nothing() {
+    for (index, status) in [(1usize, 422u16), (3, 403), (4, 500)] {
+        let mut a = happy(index);
+        a.push(raw(status, "{\"message\":\"x\"}"));
+        let (r, rec) = run_bump(a).await;
+        let e = r.unwrap_err();
+        assert!(!e.branch_left);
+        assert_eq!(
+            e.kind,
+            if status < 500 {
+                BumpFailure::Refused
+            } else {
+                BumpFailure::Unavailable
+            }
+        );
+        assert_eq!(rec.seen().len(), index + 1);
+    }
+    // A 401 is refused and never retried.
+    let mut a = happy(1);
+    a.push(raw(401, "{}"));
+    let (r, rec) = run_bump(a).await;
+    assert_eq!(r.unwrap_err().kind, BumpFailure::Refused);
+    assert_eq!(rec.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn the_branch_answers_map_as_asked_and_none_makes_a_pull_request() {
+    let exists = raw(422, "{\"message\":\"Reference already exists\"}");
+    let other = raw(422, "{\"message\":\"Object does not exist\"}");
+    let rule = raw(
+        403,
+        "{\"message\":\"Repository rule violations found\\nx\"}",
+    );
+    let wrong = raw(
+        201,
+        "{\"ref\":\"refs/heads/other\",\"object\":{\"sha\":\"x\"}}",
+    );
+    let cases = vec![
+        (exists, BumpFailure::BranchExists, false),
+        (other, BumpFailure::BranchRefused { ruleset: false }, false),
+        (rule, BumpFailure::BranchRefused { ruleset: true }, false),
+        (raw(500, "{}"), BumpFailure::BranchUnknown, true),
+        (
+            Err(SourceError::Unavailable("down".into())),
+            BumpFailure::BranchUnknown,
+            true,
+        ),
+        (wrong, BumpFailure::BranchUnknown, true),
+    ];
+    for (answer, kind, left) in cases {
+        let mut a = happy(5);
+        a.push(answer);
+        let (r, rec) = run_bump(a).await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            (e.step, e.kind, e.branch_left),
+            (BumpStep::Branch, kind, left)
+        );
+        assert_eq!(e.bump_commit.as_deref(), Some(new_commit().as_str()));
+        let seen = rec.seen();
+        assert_eq!(seen.len(), 6, "no compare, no pull request");
+        assert!(seen.iter().all(|s| s.method != Method::DELETE));
+    }
+}
+
+#[tokio::test]
+async fn a_compare_that_is_not_what_was_sent_makes_no_pull_request_and_leaves_the_branch() {
+    let changes: Vec<Change> = vec![
+        Box::new(|v| v["files"][0]["filename"] = json!("Other.toml")),
+        Box::new(|v| {
+            v["files"].as_array_mut().unwrap().pop();
+        }),
+        Box::new(|v| {
+            let f = v["files"][0].clone();
+            v["files"].as_array_mut().unwrap().push(f);
+        }),
+        Box::new(|v| v["files"][1]["additions"] = json!(3)),
+        Box::new(|v| v["files"][1]["deletions"] = json!(1)),
+        Box::new(|v| v["files"][0]["status"] = json!("added")),
+        Box::new(|v| v["ahead_by"] = json!(2)),
+        Box::new(|v| v["behind_by"] = json!(1)),
+        Box::new(|v| v["total_commits"] = json!(2)),
+        Box::new(|v| v["status"] = json!("diverged")),
+    ];
+    for change in changes {
+        let mut a = happy(6);
+        a.push(compare_with(change));
+        let (r, rec) = run_bump(a).await;
+        let e = r.unwrap_err();
+        assert_eq!((e.step, e.kind), (BumpStep::Compare, BumpFailure::Mismatch));
+        assert!(e.branch_left);
+        assert_eq!(rec.seen().len(), 7, "no pull request");
+    }
+    for unread in [
+        raw(500, "{}"),
+        raw(404, "{}"),
+        raw(200, "not json"),
+        Err(SourceError::Unavailable("x".into())),
+    ] {
+        let mut a = happy(6);
+        a.push(unread);
+        let (r, rec) = run_bump(a).await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            (e.step, e.kind, e.branch_left),
+            (BumpStep::Compare, BumpFailure::Unknown, true)
+        );
+        assert_eq!(rec.seen().len(), 7);
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_that_is_refused_or_unsure_leaves_the_branch_and_deletes_nothing() {
+    let cases = vec![
+        (raw(422, "{\"message\":\"x\"}"), BumpFailure::PrRefused),
+        (raw(403, "{}"), BumpFailure::PrRefused),
+        (raw(502, "{}"), BumpFailure::Unknown),
+        (
+            Err(SourceError::Unavailable("down".into())),
+            BumpFailure::Unknown,
+        ),
+        (
+            raw(
+                201,
+                &json!({"number": 0, "head": {"sha": new_commit()}, "base": {"ref": "main"}})
+                    .to_string(),
+            ),
+            BumpFailure::Unknown,
+        ),
+        (
+            raw(
+                201,
+                &json!({"number": 3, "head": {"sha": commit()}, "base": {"ref": "main"}})
+                    .to_string(),
+            ),
+            BumpFailure::Unknown,
+        ),
+        (
+            raw(
+                201,
+                &json!({"number": 3, "head": {"sha": new_commit()}, "base": {"ref": "dev"}})
+                    .to_string(),
+            ),
+            BumpFailure::Unknown,
+        ),
+    ];
+    for (answer, kind) in cases {
+        let mut a = happy(7);
+        a.push(answer);
+        let (r, rec) = run_bump(a).await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            (e.step, e.kind, e.branch_left),
+            (BumpStep::Pull, kind, true)
+        );
+        assert_eq!(e.bump_commit.as_deref(), Some(new_commit().as_str()));
+        let seen = rec.seen();
+        assert_eq!(seen.len(), 8);
+        assert!(
+            seen.iter()
+                .all(|s| ![Method::PUT, Method::PATCH, Method::DELETE].contains(&s.method))
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_bump_token_request_fails_closed_before_any_write() {
+    for status in [403u16, 404, 422] {
+        let (r, rec) = run_bump(vec![raw(status, "{}")]).await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            (e.step, e.kind, e.status),
+            (BumpStep::Token, BumpFailure::AppCannotBump, Some(status))
+        );
+        assert_eq!(rec.seen().len(), 1);
+    }
+    let (r, _) = run_bump(vec![raw(500, "{}")]).await;
+    assert_eq!(r.unwrap_err().kind, BumpFailure::Unavailable);
+    let (r, _) = run_bump(vec![Err(SourceError::Unavailable("x".into()))]).await;
+    assert_eq!(r.unwrap_err().kind, BumpFailure::Unavailable);
+    // Too wide: an extra permission, a missing one, or another repository.
+    let wide = |change: fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(
+            &fixture("app/installations/bump-token.json")
+                .replace("<INSTALLATION_TOKEN>", BUMP_TOKEN),
+        )
+        .unwrap();
+        change(&mut v);
+        raw(201, &v.to_string())
+    };
+    let answers: Vec<fn(&mut Value)> = vec![
+        |v| v["permissions"]["administration"] = json!("write"),
+        |v| v["permissions"]["contents"] = json!("read"),
+        |v| {
+            v["permissions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pull_requests");
+        },
+        |v| v["repository_selection"] = json!("all"),
+        |v| v["repositories"][0]["full_name"] = json!("NinjaGoldfinch/other"),
+    ];
+    for change in answers {
+        let (r, rec) = run_bump(vec![wide(change)]).await;
+        let e = r.unwrap_err();
+        assert_eq!(
+            (e.step, e.kind),
+            (BumpStep::TokenScope, BumpFailure::TokenTooWide)
+        );
+        assert_eq!(rec.seen().len(), 1, "no write with a wide token");
+    }
+}
+
+#[test]
+fn the_bump_allow_list_is_exact() {
+    let id = "ab".repeat(32);
+    let id40 = "cd".repeat(20);
+    let p = |rest: &str| format!("/repos/{REPO}/{rest}");
+    for rest in ["git/blobs", "git/trees", "git/commits", "git/refs", "pulls"] {
+        assert!(bump_route_allowed(&Method::POST, &p(rest), REPO), "{rest}");
+        for m in [Method::PUT, Method::PATCH, Method::DELETE, Method::GET] {
+            assert!(!bump_route_allowed(&m, &p(rest), REPO), "{m} {rest}");
+        }
+        // A query string on any route.
+        assert!(!bump_route_allowed(
+            &Method::POST,
+            &p(&format!("{rest}?x=1")),
+            REPO
+        ));
+    }
+    let cmp = p(&format!("compare/{id}...{id}"));
+    assert!(bump_route_allowed(&Method::GET, &cmp, REPO));
+    assert!(bump_route_allowed(
+        &Method::GET,
+        &p(&format!("compare/{id40}...{id40}")),
+        REPO
+    ));
+    assert!(!bump_route_allowed(&Method::POST, &cmp, REPO));
+    assert!(!bump_route_allowed(
+        &Method::GET,
+        &format!("{cmp}?per_page=1"),
+        REPO
+    ));
+    for bad in [
+        format!("compare/main...{id}"),
+        format!("compare/{id}...main"),
+        format!("compare/abc...{id}"),
+        format!("compare/{id40}...{id}"),
+        format!("compare/{id}"),
+    ] {
+        assert!(!bump_route_allowed(&Method::GET, &p(&bad), REPO), "{bad}");
+    }
+    assert!(!bump_route_allowed(
+        &Method::POST,
+        &p("git/refs/heads/x"),
+        REPO
+    ));
+    assert!(!bump_route_allowed(&Method::POST, &p("pulls/1"), REPO));
+    assert!(!bump_route_allowed(&Method::PUT, &p("pulls/1/merge"), REPO));
+    assert!(!bump_route_allowed(
+        &Method::POST,
+        &p("pulls/1/merge"),
+        REPO
+    ));
+    assert!(!bump_route_allowed(&Method::POST, &p("git/tags"), REPO));
+    assert!(!bump_route_allowed(&Method::PATCH, &p("releases/1"), REPO));
+    assert!(!bump_route_allowed(&Method::GET, &p("contents/x"), REPO));
+    // Another repository, and a bad name.
+    assert!(!bump_route_allowed(
+        &Method::POST,
+        "/repos/NinjaGoldfinch/other/git/blobs",
+        REPO
+    ));
+    assert!(!bump_route_allowed(&Method::POST, &p("git/blobs"), "bad"));
+    // The contents list does not grow.
+    assert!(!contents_route_allowed(
+        &Method::POST,
+        &p("git/blobs"),
+        REPO
+    ));
+    assert!(!contents_route_allowed(&Method::POST, &p("pulls"), REPO));
+    assert!(!contents_route_allowed(&Method::GET, &cmp, REPO));
 }

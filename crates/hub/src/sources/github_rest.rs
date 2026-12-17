@@ -20,8 +20,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SourceError;
 use super::github::{
-    BranchHead, CommitsSince, GhRelease, TagRef, parse_branch_commit, parse_commits_since,
-    parse_default_branch, parse_gh_release, parse_tag_ref,
+    BranchHead, BranchRef, CommitTree, CommitsSince, GhRelease, PullState, TagRef,
+    parse_branch_commit, parse_branch_ref, parse_commit_tree, parse_commits_since,
+    parse_default_branch, parse_file_contents_max, parse_gh_release, parse_pull, parse_tag_ref,
 };
 use super::github::{
     CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
@@ -404,6 +405,51 @@ impl<T: Transport + Sync> ReleaseReads for RestGitHub<T> {
             Some(a) => parse_tag_ref(&a.body).map(Some),
             None => Ok(None),
         }
+    }
+
+    async fn bump_file_at(
+        &self,
+        repo: &str,
+        path: &str,
+        commit: &str,
+    ) -> Result<FileAt, SourceError> {
+        check_repo(repo)?;
+        if !is_repo_path(path) || !is_full_commit_id(commit) {
+            return Err(bad_name());
+        }
+        let url = format!("/repos/{repo}/contents/{path}?ref={commit}");
+        match self.fetch(&url, "file", true).await? {
+            Some(answer) => parse_file_contents_max(&answer.body, crate::bump_edit::BUMP_FILE_MAX),
+            None => Ok(FileAt::Missing),
+        }
+    }
+
+    async fn commit_tree(&self, repo: &str, commit: &str) -> Result<CommitTree, SourceError> {
+        check_repo(repo)?;
+        if !is_full_commit_id(commit) {
+            return Err(bad_name());
+        }
+        let path = format!("/repos/{repo}/git/commits/{commit}");
+        parse_commit_tree(&self.get(&path, "commit").await?.body, commit)
+    }
+
+    async fn branch_ref(&self, repo: &str, branch: &str) -> Result<Option<BranchRef>, SourceError> {
+        check_repo(repo)?;
+        check_ref(branch)?;
+        let path = format!("/repos/{repo}/git/ref/heads/{branch}");
+        match self.fetch(&path, "ref", true).await? {
+            Some(a) => parse_branch_ref(&a.body, branch).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn pull(&self, repo: &str, number: u64) -> Result<PullState, SourceError> {
+        check_repo(repo)?;
+        if number == 0 {
+            return Err(bad_name());
+        }
+        let path = format!("/repos/{repo}/pulls/{number}");
+        parse_pull(&self.get(&path, "pull request").await?.body)
     }
 }
 impl<T: Transport + Sync> RestGitHub<T> {
@@ -839,4 +885,264 @@ pub fn ref_exists_answer(body: &[u8]) -> bool {
                 .map(|m| m == "Reference already exists")
         })
         .unwrap_or(false)
+}
+
+// ---- the bump pull request (P3-05) ----
+
+/// One file the bump changes: its path (from the config) and the edit.
+pub struct BumpFileEdit {
+    pub path: String,
+    pub edited: crate::bump_edit::Edited,
+}
+
+/// Everything one bump writes. It has no `Debug`: it holds file bytes.
+pub struct BumpWrite<'a> {
+    pub repo: &'a str,
+    /// The default branch as GitHub named it: the pull request's base.
+    pub default_branch: &'a str,
+    /// The commit the edits were made at: the one parent.
+    pub parent: &'a str,
+    /// The tree of `parent`.
+    pub base_tree: &'a str,
+    pub version: crate::release_rules::Version,
+    pub files: &'a [BumpFileEdit],
+}
+
+/// What a finished bump made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BumpOpened {
+    pub bump_commit: String,
+    pub pr_number: u64,
+}
+
+/// The step of a bump that stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BumpStep {
+    Token,
+    TokenScope,
+    Blob,
+    Tree,
+    Commit,
+    Branch,
+    Compare,
+    Pull,
+}
+
+impl BumpStep {
+    pub fn name(self) -> &'static str {
+        match self {
+            BumpStep::Token => "token",
+            BumpStep::TokenScope => "token_scope",
+            BumpStep::Blob => "blob",
+            BumpStep::Tree => "tree",
+            BumpStep::Commit => "commit",
+            BumpStep::Branch => "branch",
+            BumpStep::Compare => "compare",
+            BumpStep::Pull => "pull",
+        }
+    }
+}
+
+/// Why a bump stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BumpFailure {
+    /// The token request was answered 403, 404 or 422.
+    AppCannotBump,
+    TokenTooWide,
+    /// No answer, or a 5xx, before anything visible was made.
+    Unavailable,
+    /// A 4xx before anything visible was made.
+    Refused,
+    /// The commit was not verified or not as sent. No branch was made.
+    NotVerified,
+    BranchExists,
+    BranchRefused {
+        ruleset: bool,
+    },
+    /// The branch may exist.
+    BranchUnknown,
+    /// The compare is not what the hub sent. The branch is left.
+    Mismatch,
+    /// The compare could not be read, or the pull request may exist.
+    Unknown,
+    PrRefused,
+    BadName,
+}
+
+/// A stopped bump. It holds no token, body or URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BumpError {
+    pub step: BumpStep,
+    pub status: Option<u16>,
+    pub kind: BumpFailure,
+    /// The commit the hub made, once it exists.
+    pub bump_commit: Option<String>,
+    /// Whether a branch the hub made (or may have made) is on GitHub.
+    pub branch_left: bool,
+}
+
+/// The one place a bump branch is named: `release-bump/v` and the version.
+pub fn bump_branch_name(version: &crate::release_rules::Version) -> String {
+    format!("release-bump/v{}", version.text())
+}
+
+fn obj_text(v: &serde_json::Value, path: &[&str]) -> Option<String> {
+    let mut cur = v;
+    for p in path {
+        cur = cur.get(*p)?;
+    }
+    cur.as_str().map(str::to_string)
+}
+
+/// The body of a blob request: `content` and `encoding`.
+pub fn blob_body(bytes: &[u8]) -> String {
+    serde_json::json!({"content": crate::base64::encode_std(bytes), "encoding": "base64"})
+        .to_string()
+}
+
+/// The body of the tree request: `base_tree` and `tree`. Without `base_tree`
+/// GitHub would make a tree of these files alone.
+pub fn tree_body(base_tree: &str, files: &[(&str, &str)]) -> String {
+    let entries: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(path, sha)| {
+            serde_json::json!({"path": path, "mode": "100644", "type": "blob", "sha": sha})
+        })
+        .collect();
+    serde_json::json!({"base_tree": base_tree, "tree": entries}).to_string()
+}
+
+/// The body of the commit request: `message`, `tree` and `parents`, and
+/// nothing else. An author, a committer or a signature would stop GitHub
+/// from signing an App's commit.
+pub fn bump_commit_body(
+    version: &crate::release_rules::Version,
+    tree: &str,
+    parent: &str,
+) -> String {
+    serde_json::json!({
+        "message": format!("Bump to {}", version.text()),
+        "tree": tree,
+        "parents": [parent],
+    })
+    .to_string()
+}
+
+/// The body of the branch request: `ref` and `sha`, never forced.
+pub fn branch_ref_body(branch: &str, commit: &str) -> String {
+    serde_json::json!({"ref": format!("refs/heads/{branch}"), "sha": commit}).to_string()
+}
+
+/// The body of the pull request: `title`, `head`, `base` and `body`. The text
+/// holds no name, host or request id.
+pub fn pull_body(
+    version: &crate::release_rules::Version,
+    branch: &str,
+    base: &str,
+    paths: &[&str],
+) -> String {
+    serde_json::json!({
+        "title": format!("Bump to {}", version.text()),
+        "head": branch,
+        "base": base,
+        "body": format!(
+            "Opened from the Releases page of ninja-admin. It changes only the version: {}.",
+            paths.join(", ")
+        ),
+    })
+    .to_string()
+}
+
+/// A 201 answer to the blob or tree request: the `sha`, a full id of `len`.
+pub fn judge_object_answer(body: &[u8], len: usize) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let sha = obj_text(&v, &["sha"])?;
+    (is_full_commit_id(&sha) && sha.len() == len).then_some(sha)
+}
+
+/// Judges the 201 answer to the commit request. `Some` is the commit's id
+/// when it has the tree and the one parent sent and is verified as `valid`.
+pub fn judge_bump_commit_answer(body: &[u8], tree: &str, parent: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let sha = obj_text(&v, &["sha"])?;
+    if !is_full_commit_id(&sha) || sha.len() != parent.len() {
+        return None;
+    }
+    if obj_text(&v, &["tree", "sha"]).as_deref() != Some(tree) {
+        return None;
+    }
+    let parents = v.get("parents")?.as_array()?;
+    if parents.len() != 1 || obj_text(&parents[0], &["sha"]).as_deref() != Some(parent) {
+        return None;
+    }
+    let verification = v.get("verification")?;
+    if verification.get("verified") != Some(&serde_json::Value::Bool(true))
+        || obj_text(verification, &["reason"]).as_deref() != Some("valid")
+    {
+        return None;
+    }
+    Some(sha)
+}
+
+/// Whether a 201 answer to the branch request says what was asked.
+pub fn branch_answer_matches(body: &[u8], branch: &str, commit: &str) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    obj_text(&v, &["ref"]).as_deref() == Some(&format!("refs/heads/{branch}"))
+        && obj_text(&v, &["object", "sha"]).as_deref() == Some(commit)
+}
+
+/// Judges the compare of the parent and the new commit: ahead by 1, behind by
+/// 0, one commit, and `files` exactly the paths sent, each `modified`, with
+/// additions and deletions both equal to the lines the edit changed.
+pub fn judge_bump_compare(body: &[u8], expected: &[(&str, usize)]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let num = |k: &str| v.get(k).and_then(serde_json::Value::as_u64);
+    if obj_text(&v, &["status"]).as_deref() != Some("ahead")
+        || num("ahead_by") != Some(1)
+        || num("behind_by") != Some(0)
+        || num("total_commits") != Some(1)
+    {
+        return false;
+    }
+    let Some(files) = v.get("files").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if files.len() != expected.len() {
+        return false;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for f in files {
+        let Some(name) = f.get("filename").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Some((_, lines)) = expected.iter().find(|(p, _)| *p == name) else {
+            return false;
+        };
+        let lines = *lines as u64;
+        let n = |k: &str| f.get(k).and_then(serde_json::Value::as_u64);
+        if seen.contains(&name)
+            || obj_text(f, &["status"]).as_deref() != Some("modified")
+            || n("additions") != Some(lines)
+            || n("deletions") != Some(lines)
+        {
+            return false;
+        }
+        seen.push(name);
+    }
+    true
+}
+
+/// Judges the 201 answer to the pull request: `number` above 0, `head.sha`
+/// the commit and `base.ref` the default branch. `Some` is the number.
+pub fn judge_pull_answer(body: &[u8], commit: &str, base: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let number = v.get("number").and_then(serde_json::Value::as_u64)?;
+    (number > 0
+        && obj_text(&v, &["head", "sha"]).as_deref() == Some(commit)
+        && obj_text(&v, &["base", "ref"]).as_deref() == Some(base))
+    .then_some(number)
 }

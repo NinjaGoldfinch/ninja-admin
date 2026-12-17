@@ -372,7 +372,7 @@ fn sha256_hex_of(text: &str) -> String {
 }
 
 #[test]
-fn entries_one_to_nine_are_unchanged_and_migration_ten_is_the_prereleases() {
+fn entries_one_to_ten_are_unchanged_and_migration_eleven_is_the_bumps() {
     // The digests of entries 1 to 7 as they shipped (entry 4 in v0.3.0).
     let shipped = [
         "c65e8738afb639bd91e3e112008e572216209da0b26799638885f80f5f80f0d8",
@@ -383,7 +383,7 @@ fn entries_one_to_nine_are_unchanged_and_migration_ten_is_the_prereleases() {
         "d530efeaef9a74f628300239d3accc8ceea5a4ad995c6198952eccfa97ab7dd7",
         "fc9573d0934c06b9b3649bd97fa1687f573fe062a9e66ec6949b7db027cfd350",
     ];
-    assert_eq!(MIGRATIONS.len(), 10);
+    assert_eq!(MIGRATIONS.len(), 11);
     let have: Vec<String> = MIGRATIONS[..7].iter().map(|m| sha256_hex_of(m)).collect();
     assert_eq!(have, shipped);
     assert!(MIGRATIONS[3].starts_with("CREATE TABLE audit "));
@@ -393,6 +393,12 @@ fn entries_one_to_nine_are_unchanged_and_migration_ten_is_the_prereleases() {
     assert!(MIGRATIONS[7].starts_with("CREATE TABLE traffic_rollups "));
     assert!(MIGRATIONS[8].starts_with("CREATE TABLE releases "));
     assert!(MIGRATIONS[9].starts_with("CREATE TABLE prereleases "));
+    assert!(MIGRATIONS[10].starts_with("CREATE TABLE bumps "));
+    assert_eq!(
+        sha256_hex_of(MIGRATIONS[9]),
+        "b21d6a7c05461250d2b9d5226352b7b5cb8044428f34f9ea65e3c2a43e37e848",
+        "migration 10 changed"
+    );
     assert_eq!(
         sha256_hex_of(MIGRATIONS[8]),
         "e348a6ec990fcec735cba0cb84706dfdc7ea18f2d67e1db8bac0530c1fad4584",
@@ -991,5 +997,127 @@ fn prerelease_rows_are_recovered_and_the_old_ones_pruned() {
     assert_eq!(
         db.prerelease_latest("svc").unwrap().unwrap().request_id,
         id(3)
+    );
+}
+
+// ---- migration 11: the bumps table ----
+
+#[test]
+fn the_bumps_table_refuses_rows_that_break_its_checks() {
+    let dir = common::test_dir("db_bumps_checks");
+    let path = dir.join("hub.sqlite3");
+    Db::open(&path).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let c40 = "ab".repeat(20);
+    let insert = |id: &str, service: &str, commit: &str, version: &str, state: &str| {
+        c.execute(
+            "INSERT INTO bumps (request_id, service, version, commit_id, branch, state, \
+             created_at_ms, updated_at_ms) VALUES (?1, ?2, ?4, ?3, 'release-bump/v0.1.0', ?5, 1, 1)",
+            rusqlite::params![id, service, commit, version, state],
+        )
+    };
+    let id = |n: u32| format!("req-{n:016}");
+    assert!(insert(&id(1), "svc", &c40, "0.1.0", "failed").is_ok());
+    assert!(insert(&id(1), "svc", &c40, "0.1.0", "failed").is_err());
+    assert!(insert("short", "svc", &c40, "0.1.0", "failed").is_err());
+    assert!(insert(&id(2), "", &c40, "0.1.0", "failed").is_err());
+    assert!(insert(&id(2), "svc", &"AB".repeat(20), "0.1.0", "failed").is_err());
+    assert!(insert(&id(2), "svc", &c40, "0.1.0", "done").is_err());
+    for state in ["merged", "closed", "failed", "lost"] {
+        assert!(
+            insert(&id(3), "svc", &c40, "0.1.0", state).is_ok(),
+            "{state}"
+        );
+        c.execute("DELETE FROM bumps WHERE request_id = ?1", [id(3)])
+            .unwrap();
+    }
+    // One row for a service that is being opened or open.
+    assert!(insert(&id(4), "svc", &c40, "0.1.0", "open").is_ok());
+    for state in ["opening", "open"] {
+        assert!(
+            insert(&id(5), "svc", &c40, "0.1.0", state).is_err(),
+            "{state}"
+        );
+    }
+    assert!(insert(&id(5), "other", &c40, "0.1.0", "opening").is_ok());
+    let update = |sql: &str| c.execute(sql, []);
+    assert!(update("UPDATE bumps SET pr_number = 0").is_err());
+    assert!(update("UPDATE bumps SET failed_step = 'merge'").is_err());
+    assert!(update("UPDATE bumps SET checks = 'green'").is_err());
+    assert!(update("UPDATE bumps SET branch_left = 2").is_err());
+    assert!(update("UPDATE bumps SET misses = -1").is_err());
+    assert!(update("UPDATE bumps SET bump_commit_id = 'zz'").is_err());
+    assert!(update("UPDATE bumps SET failed_step = 'compare', checks = 'passing'").is_ok());
+    assert!(
+        update(&format!(
+            "UPDATE bumps SET answer_body = '{}'",
+            "x".repeat(1025)
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn bump_rows_are_recovered_and_the_old_ones_pruned() {
+    use hub::release::bump::BumpInserted;
+    let db = Db::open(&common::test_dir("db_bumps_prune").join("hub.sqlite3")).unwrap();
+    let c40 = "ab".repeat(20);
+    let id = |n: u32| format!("req-{n:016}");
+    let new = |n: u32, now: u64| {
+        db.bump_insert(
+            &id(n),
+            "svc",
+            "0.1.0",
+            &c40,
+            "release-bump/v0.1.0",
+            None,
+            now,
+        )
+        .unwrap()
+    };
+    assert!(matches!(new(1, 1_000), BumpInserted::New));
+    assert!(matches!(new(2, 1_001), BumpInserted::Live));
+    assert!(matches!(new(1, 1_002), BumpInserted::Repeat(_)));
+    assert_eq!(db.bump_recover(2_000).unwrap(), 1);
+    let row = db.bump_get(&id(1)).unwrap().unwrap();
+    assert_eq!(
+        (row.state.as_str(), row.answer_status, row.branch_left),
+        ("lost", Some(502), true)
+    );
+    assert!(row.answer_body.unwrap().contains("branch"));
+    assert!(db.bump_open_rows().unwrap().is_empty());
+    assert!(db.bump_live_for("svc").unwrap().is_none());
+    // Only a row that is `opening` takes an answer, and only an `open` row is followed.
+    assert!(
+        db.bump_answered(&id(1), "open", Some(3), None, None, false, 201, "{}", 3_000)
+            .is_err()
+    );
+    let later = 100 * 24 * 60 * 60 * 1000;
+    assert!(matches!(new(3, later), BumpInserted::New));
+    assert!(
+        db.bump_get(&id(1)).unwrap().is_none(),
+        "pruned after 90 days"
+    );
+    db.bump_answered(
+        &id(3),
+        "open",
+        Some(3),
+        Some(&c40),
+        None,
+        false,
+        201,
+        "{}",
+        later + 1,
+    )
+    .unwrap();
+    assert_eq!(db.bump_open_rows().unwrap().len(), 1);
+    db.bump_follow(&id(3), "merged", Some("passing"), false, later + 2)
+        .unwrap();
+    db.bump_follow(&id(3), "closed", None, false, later + 3)
+        .unwrap();
+    let row = db.bump_latest("svc").unwrap().unwrap();
+    assert_eq!(
+        (row.state.as_str(), row.checks.as_deref()),
+        ("merged", Some("passing"))
     );
 }

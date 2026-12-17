@@ -102,7 +102,10 @@ justfile  CLAUDE.md  README.md  rust-toolchain.toml
 - The hub holds no long-lived token that can write code. For releases it holds
   one signing-only SSH key (ed25519). At release time it asks GitHub for a
   short-lived contents-write token for the one repository, uses it to create the
-  tag and later to add the release notes, and drops it.
+  tag and later to add the release notes, and drops it. For a version bump it
+  asks for a short-lived token with contents and pull requests write on the one
+  repository, uses it for the commit, the branch and the pull request, and
+  drops it; it never merges.
 - No network in tests.
 - Passkey sign-in and step-up are part of the design (D6, Agreed on
   2026-12-15).

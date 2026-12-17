@@ -40,17 +40,21 @@ use crate::release_rules::{self, Candidate, Refusal, Version};
 use crate::signing::{SignedTag, SigningKey, Tagger, sign_tag};
 use crate::sources::SourceError;
 use crate::sources::github::{
-    BranchHead, CheckRun, CommitsSince, Comparison, FileAt, GhRelease, GitHub, RefStatuses,
-    ReleaseReads, StatusState, Tag, TagRef, clean_text, is_full_commit_id,
+    BranchHead, BranchRef, CheckRun, CommitTree, CommitsSince, Comparison, FileAt, GhRelease,
+    GitHub, PullState, RefStatuses, ReleaseReads, StatusState, Tag, TagRef, clean_text,
+    is_full_commit_id,
 };
 use crate::sources::github_app::GitHubApp;
 use crate::sources::github_rest::{
-    DispatchError, DispatchRequest, DispatchedRun, RestGitHub, RunInfo, Runs, TagMade, WriteError,
+    BumpError, BumpOpened, BumpWrite, DispatchError, DispatchRequest, DispatchedRun, RestGitHub,
+    RunInfo, Runs, TagMade, WriteError,
 };
 use crate::sources::https::HttpsTransport;
 use crate::stream::Clock;
 use crate::version_file::{self, FileRefusal, Matched};
 
+#[path = "bump.rs"]
+pub mod bump;
 #[path = "prerelease.rs"]
 pub mod prerelease;
 
@@ -140,6 +144,29 @@ pub trait Backend: Send + Sync {
         &'a self,
         req: &'a DispatchRequest<'a>,
     ) -> Fut<'a, Result<DispatchedRun, DispatchError>>;
+    /// A bump file at a commit, capped at 1 MiB, on the read client.
+    fn bump_file_at<'a>(
+        &'a self,
+        repo: &'a str,
+        path: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<FileAt, SourceError>>;
+    /// The tree of a commit, on the read client.
+    fn commit_tree<'a>(
+        &'a self,
+        repo: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<CommitTree, SourceError>>;
+    /// A branch, on the read client; `None` is no such branch.
+    fn branch_ref<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+    ) -> Fut<'a, Result<Option<BranchRef>, SourceError>>;
+    /// A pull request, on the read client.
+    fn pull<'a>(&'a self, repo: &'a str, number: u64) -> Fut<'a, Result<PullState, SourceError>>;
+    /// The whole bump with one token made for it, on the write transport.
+    fn open_bump<'a>(&'a self, write: &'a BumpWrite<'a>) -> Fut<'a, Result<BumpOpened, BumpError>>;
 }
 
 /// The real backend: the hub's shared read transport (its token cache and ETag
@@ -241,6 +268,34 @@ impl Backend for RealBackend {
         req: &'a DispatchRequest<'a>,
     ) -> Fut<'a, Result<DispatchedRun, DispatchError>> {
         Box::pin(self.write.dispatch(req))
+    }
+    fn bump_file_at<'a>(
+        &'a self,
+        repo: &'a str,
+        path: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<FileAt, SourceError>> {
+        Box::pin(self.read.bump_file_at(repo, path, commit))
+    }
+    fn commit_tree<'a>(
+        &'a self,
+        repo: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<CommitTree, SourceError>> {
+        Box::pin(self.read.commit_tree(repo, commit))
+    }
+    fn branch_ref<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: &'a str,
+    ) -> Fut<'a, Result<Option<BranchRef>, SourceError>> {
+        Box::pin(self.read.branch_ref(repo, branch))
+    }
+    fn pull<'a>(&'a self, repo: &'a str, number: u64) -> Fut<'a, Result<PullState, SourceError>> {
+        Box::pin(self.read.pull(repo, number))
+    }
+    fn open_bump<'a>(&'a self, write: &'a BumpWrite<'a>) -> Fut<'a, Result<BumpOpened, BumpError>> {
+        Box::pin(self.write.open_bump(write))
     }
 }
 
@@ -712,6 +767,9 @@ struct Reads {
     /// only for a preview.
     file: Option<FileAt>,
     since: Option<CommitsSince>,
+    /// The bump files at the head, read only for a preview and only when the
+    /// service has `bump_files`.
+    bumps: Vec<FileAt>,
 }
 
 /// One GitHub read, with its time in a debug line. `shape` is a fixed path
@@ -840,7 +898,7 @@ impl Release {
                 .first()
                 .map(|t| t.name.clone())
         });
-        let (compared, runs, statuses, file, since) = tokio::join!(
+        let (compared, runs, statuses, file, since, bumps) = tokio::join!(
             timed(
                 "/repos/{owner}/{repo}/compare/{base}...{head}",
                 backend.compare(repo, &branch, &commit)
@@ -875,6 +933,14 @@ impl Release {
                     None => Ok(None),
                 }
             },
+            async {
+                match preview {
+                    Some(p) if !p.bump_files.is_empty() => {
+                        Self::read_bump_files(backend, repo, &p.bump_files, &commit).await
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            },
         );
         let tags = tags?;
         Ok(Reads {
@@ -886,6 +952,7 @@ impl Release {
             on_default: compared?.head_in_base(),
             file: file?,
             since: since?,
+            bumps: bumps?,
         })
     }
 
@@ -1515,6 +1582,7 @@ impl Release {
         if body.get("latest_request") == Some(&self.latest_request_json(service).await)
             && body.pointer("/prerelease/latest_request")
                 == Some(&self.latest_prerelease_json(service).await)
+            && body.pointer("/bump/latest") == Some(&self.latest_bump_json(service).await)
         {
             Some(body)
         } else {
@@ -1566,9 +1634,19 @@ impl Release {
             |t| t.version,
         );
         let proposals: Vec<String> = (0..3).map(|k| pattern.tag_for(&bump(&from, k))).collect();
+        // The tag of the version file's own version, so that a merged bump can
+        // be released from the card: plain, above the latest stable tag and
+        // not one of the three.
+        let file_tag = value
+            .as_ref()
+            .ok()
+            .and_then(|t| release_rules::parse_version(t))
+            .filter(|v| *v > from)
+            .map(|v| pattern.tag_for(&v))
+            .filter(|t| !proposals.contains(t));
         let asked_tags = match &asked {
             Some(a) => vec![a.clone()],
-            None => proposals.clone(),
+            None => proposals.iter().cloned().chain(file_tag.clone()).collect(),
         };
         let cand = Self::candidate(&reads);
         let results: Vec<Value> = asked_tags
@@ -1582,6 +1660,12 @@ impl Release {
                 json!({"version": t, "outcome": name, "message": message, "file_matches": fm})
             })
             .collect();
+        // `file` is there only when the version file's own tag is offered too.
+        let mut proposals_json =
+            json!({"patch": proposals[0], "minor": proposals[1], "major": proposals[2]});
+        if let Some(t) = &file_tag {
+            proposals_json["file"] = json!(t);
+        }
         let (green, green_cut) = not_green(&reads.runs, &reads.statuses);
         let (shown, value_cut, refusal) = match &value {
             Ok(v) => {
@@ -1605,6 +1689,15 @@ impl Release {
         };
         let latest_request = self.latest_request_json(&service.name).await;
         let prerelease = self.prerelease_json(service, release, &reads, &value).await;
+        let bump = self
+            .bump_json(
+                &service.name,
+                release,
+                &reads,
+                &value,
+                latest.map(|t| t.version),
+            )
+            .await;
         Ok(json!({
             "service": service.name,
             "repo": service.repo,
@@ -1625,10 +1718,11 @@ impl Release {
                 },
                 "value": shown, "value_cut": value_cut, "refusal": refusal,
             },
-            "proposals": {"patch": proposals[0], "minor": proposals[1], "major": proposals[2]},
+            "proposals": proposals_json,
             "results": results,
             "latest_request": latest_request,
             "prerelease": prerelease,
+            "bump": bump,
         }))
     }
 }
@@ -1691,6 +1785,12 @@ pub fn router(r: Arc<Release>) -> (Router, Writes) {
             StepUp::Required,
             post(prerelease::post_prerelease),
         )
+        .write(
+            "/api/releases/bump",
+            "bump",
+            StepUp::Required,
+            post(bump::post_bump),
+        )
         .with_state(r.clone())
         .into_parts();
     let reads = Router::new()
@@ -1707,6 +1807,10 @@ impl Release {
         let lost = self.db.prerelease_recover(now_ms)?;
         if lost > 0 {
             tracing::warn!(lost, "alpha requests interrupted by a stop are marked lost");
+        }
+        let lost = self.db.bump_recover(now_ms)?;
+        if lost > 0 {
+            tracing::warn!(lost, "bump requests interrupted by a stop are marked lost");
         }
         let n = self.db.release_recover(now_ms)?;
         if n > 0 {
@@ -1881,6 +1985,7 @@ pub async fn run_follower(r: Arc<Release>, mut stop: watch::Receiver<bool>) {
         }
         r.pass(r.clock.now_ms()).await;
         r.prerelease_pass(r.clock.now_ms()).await;
+        r.bump_pass(r.clock.now_ms()).await;
         tokio::select! {
             () = tokio::time::sleep(FOLLOW_EVERY) => {}
             () = r.notify.notified() => {}

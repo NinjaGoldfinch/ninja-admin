@@ -168,6 +168,35 @@ pub const MIGRATIONS: &[&str] = &[
      created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
      CREATE UNIQUE INDEX prereleases_one_live ON prereleases (service) \
      WHERE state IN ('dispatching','queued','waiting','running');",
+    // Version-bump pull requests opened from the panel (P3-05), keyed by the
+    // caller's request id so a repeat opens nothing new. One row for each
+    // service may be live (`opening` or `open`) at a time. `version` is written
+    // again from its three numbers and `branch` is built from it. `checks` is
+    // the last judgement of the checks on the pull request's head. No token,
+    // no file content and no text from GitHub is stored. Times are
+    // milliseconds.
+    "CREATE TABLE bumps (request_id TEXT PRIMARY KEY \
+     CHECK (length(request_id) BETWEEN 16 AND 64 AND request_id NOT GLOB '*[^A-Za-z0-9-]*'), \
+     service TEXT NOT NULL CHECK (length(service) BETWEEN 1 AND 63), \
+     version TEXT NOT NULL CHECK (length(version) BETWEEN 5 AND 64), \
+     commit_id TEXT NOT NULL CHECK (length(commit_id) IN (40, 64) AND commit_id NOT GLOB '*[^0-9a-f]*'), \
+     branch TEXT NOT NULL CHECK (length(branch) BETWEEN 1 AND 100), \
+     who INTEGER, \
+     state TEXT NOT NULL CHECK (state IN ('opening','open','merged','closed','failed','lost')), \
+     pr_number INTEGER CHECK (pr_number IS NULL OR pr_number > 0), \
+     bump_commit_id TEXT CHECK (bump_commit_id IS NULL OR (length(bump_commit_id) IN (40, 64) \
+     AND bump_commit_id NOT GLOB '*[^0-9a-f]*')), \
+     failed_step TEXT CHECK (failed_step IS NULL OR failed_step IN ('token','token_scope','blob',\
+     'tree','commit','branch','compare','pull')), \
+     branch_left INTEGER NOT NULL DEFAULT 0 CHECK (branch_left IN (0, 1)), \
+     checks TEXT CHECK (checks IS NULL OR checks IN ('pending','passing','failing')), \
+     head_changed INTEGER NOT NULL DEFAULT 0 CHECK (head_changed IN (0, 1)), \
+     misses INTEGER NOT NULL DEFAULT 0 CHECK (misses >= 0), \
+     answer_status INTEGER, \
+     answer_body TEXT CHECK (answer_body IS NULL OR length(answer_body) <= 1024), \
+     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
+     CREATE UNIQUE INDEX bumps_one_live ON bumps (service) \
+     WHERE state IN ('opening','open');",
 ];
 
 /// One row of the `snapshots` table.

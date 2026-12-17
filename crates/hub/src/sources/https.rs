@@ -62,9 +62,10 @@ use super::SourceError;
 use super::github::rate_limit;
 use super::github_app::{self, GitHubApp, TokenCache};
 use super::github_rest::{
-    self, DispatchError, DispatchRequest, DispatchedRun, HttpAnswer, TagMade, Transport,
-    WriteError, dispatch_body, dispatch_path, judge_tag_answer, notes_body, parse_dispatch_answer,
-    ref_answer_matches, ref_body, ref_exists_answer, ruleset_answer, tag_body,
+    self, BumpError, BumpFailure, BumpOpened, BumpStep, BumpWrite, DispatchError, DispatchRequest,
+    DispatchedRun, HttpAnswer, TagMade, Transport, WriteError, dispatch_body, dispatch_path,
+    judge_tag_answer, notes_body, parse_dispatch_answer, ref_answer_matches, ref_body,
+    ref_exists_answer, ruleset_answer, tag_body,
 };
 use crate::build_info::VERSION;
 use crate::signing::SignedTag;
@@ -267,6 +268,64 @@ pub fn contents_route_allowed(method: &Method, path: &str, repo: &str) -> bool {
         rest.strip_prefix("releases/").is_some_and(|id| {
             !id.is_empty() && id.len() <= 18 && id.bytes().all(|b| b.is_ascii_digit())
         })
+    } else {
+        false
+    }
+}
+
+/// The POST that asks for the token of one bump: one repository,
+/// `contents: write` and `pull_requests: write`.
+pub fn bump_token_request(
+    installation_id: u64,
+    jwt: &str,
+    repo_name: &str,
+) -> Result<Request<Vec<u8>>, SourceError> {
+    let path = format!("/app/installations/{installation_id}/access_tokens");
+    common_headers(
+        Request::builder().method(Method::POST).uri(url(&path)?),
+        jwt,
+    )?
+    .header(CONTENT_TYPE, "application/json")
+    .body(github_app::bump_token_request_body(repo_name).into_bytes())
+    .map_err(|_| fixed("cannot build the request"))
+}
+
+/// The GET of the compare read-back, signed with the bump token.
+pub fn bump_get_request(path: &str, token: &str) -> Result<Request<Vec<u8>>, SourceError> {
+    common_headers(
+        Request::builder().method(Method::GET).uri(url(path)?),
+        token,
+    )?
+    .body(Vec::new())
+    .map_err(|_| fixed("cannot build the request"))
+}
+
+/// The allow-list for a request that carries a bump token, apart from
+/// [`contents_route_allowed`]: for the one repository and with no query, POST
+/// `git/blobs`, `git/trees`, `git/commits`, `git/refs` and `pulls`, and GET
+/// `compare/{full id}...{full id}` (both of one length). No PUT, PATCH or
+/// DELETE. Anything else is refused and sent nowhere.
+pub fn bump_route_allowed(method: &Method, path: &str, repo: &str) -> bool {
+    if super::github_rest::check_repo(repo).is_err() {
+        return false;
+    }
+    let prefix = format!("/repos/{repo}/");
+    let Some(rest) = path.strip_prefix(&prefix) else {
+        return false;
+    };
+    if *method == Method::POST {
+        matches!(
+            rest,
+            "git/blobs" | "git/trees" | "git/commits" | "git/refs" | "pulls"
+        )
+    } else if *method == Method::GET {
+        rest.strip_prefix("compare/")
+            .and_then(|r| r.split_once("..."))
+            .is_some_and(|(a, b)| {
+                super::github::is_full_commit_id(a)
+                    && super::github::is_full_commit_id(b)
+                    && a.len() == b.len()
+            })
     } else {
         false
     }
@@ -754,6 +813,276 @@ impl<W: Wire + Sync> HttpsTransport<W> {
             Ok(raw) if (200..300).contains(&raw.status) => Ok(()),
             Ok(raw) if (400..500).contains(&raw.status) => Err(WriteError::Refused(raw.status)),
             Ok(raw) => Err(WriteError::Unavailable(Some(raw.status))),
+        }
+    }
+}
+
+impl<W: Wire + Sync> HttpsTransport<W> {
+    /// One request with a bump token, after the allow-list. A request the list
+    /// refuses is never built.
+    async fn send_bump(
+        &self,
+        token: &github_app::BumpToken,
+        repo: &str,
+        method: Method,
+        path: &str,
+        body: String,
+    ) -> Result<RawAnswer, SourceError> {
+        if !bump_route_allowed(&method, path, repo) {
+            return Err(fixed("route not allowed"));
+        }
+        let request = if method == Method::GET {
+            bump_get_request(path, token.expose())?
+        } else {
+            write_request(method, path, token.expose(), body)?
+        };
+        with_timeout(DISPATCH_STEP_TIMEOUT, self.wire.send(request)).await
+    }
+
+    /// Opens the bump pull request with one token made for the whole job:
+    /// `contents: write` and `pull_requests: write` on the one repository,
+    /// refused when GitHub grants more. The token is never stored or logged,
+    /// never touches the sign-in state, the cache, the cooldown or the `ETag`
+    /// store, and a 401 is not retried. Nothing is sent twice. Nothing is
+    /// deleted, updated or merged.
+    pub async fn open_bump(&self, w: &BumpWrite<'_>) -> Result<BumpOpened, BumpError> {
+        use super::github_rest::{
+            blob_body, branch_answer_matches, branch_ref_body, bump_branch_name, bump_commit_body,
+            judge_bump_commit_answer, judge_bump_compare, judge_object_answer, judge_pull_answer,
+            pull_body, tree_body,
+        };
+        let fail = |step, status, kind| BumpError {
+            step,
+            status,
+            kind,
+            bump_commit: None,
+            branch_left: false,
+        };
+        let repo = w.repo;
+        github_rest::check_repo(repo)
+            .map_err(|_| fail(BumpStep::Token, None, BumpFailure::BadName))?;
+        github_rest::check_ref(w.default_branch)
+            .map_err(|_| fail(BumpStep::Token, None, BumpFailure::BadName))?;
+        let branch = bump_branch_name(&w.version);
+        let repo_name = repo
+            .split_once('/')
+            .map(|(_, n)| n)
+            .ok_or_else(|| fail(BumpStep::Token, None, BumpFailure::BadName))?;
+        let down = |s| fail(BumpStep::Token, s, BumpFailure::Unavailable);
+        let jwt = github_app::jwt(&self.app, self.now()).map_err(|_| down(None))?;
+        let request = bump_token_request(self.app.installation_id, &jwt, repo_name)
+            .map_err(|_| down(None))?;
+        let raw = with_timeout(DISPATCH_STEP_TIMEOUT, self.wire.send(request))
+            .await
+            .map_err(|_| down(None))?;
+        match raw.status {
+            201 => {}
+            403 | 404 | 422 => {
+                return Err(fail(
+                    BumpStep::Token,
+                    Some(raw.status),
+                    BumpFailure::AppCannotBump,
+                ));
+            }
+            other => return Err(down(Some(other))),
+        }
+        let token = github_app::parse_bump_token_answer(&raw.body, repo).map_err(|e| match e {
+            github_app::DispatchTokenError::TooWide => {
+                fail(BumpStep::TokenScope, None, BumpFailure::TokenTooWide)
+            }
+            github_app::DispatchTokenError::Malformed => down(None),
+        })?;
+        let len = w.parent.len();
+
+        // A write before the branch: a 4xx is refused, anything else unsure
+        // but nothing is visible.
+        let early = |step, raw: Result<RawAnswer, SourceError>| -> Result<RawAnswer, BumpError> {
+            match raw {
+                Err(_) => Err(fail(step, None, BumpFailure::Unavailable)),
+                Ok(r) if r.status == 201 => Ok(r),
+                Ok(r) if (400..500).contains(&r.status) => {
+                    Err(fail(step, Some(r.status), BumpFailure::Refused))
+                }
+                Ok(r) => Err(fail(step, Some(r.status), BumpFailure::Unavailable)),
+            }
+        };
+
+        // a) the blobs
+        let mut blobs: Vec<(&str, String)> = Vec::new();
+        for f in w.files {
+            let path = format!("/repos/{repo}/git/blobs");
+            let sent = self
+                .send_bump(
+                    &token,
+                    repo,
+                    Method::POST,
+                    &path,
+                    blob_body(&f.edited.bytes),
+                )
+                .await;
+            let r = early(BumpStep::Blob, sent)?;
+            let sha = judge_object_answer(&r.body, len)
+                .ok_or_else(|| fail(BumpStep::Blob, Some(r.status), BumpFailure::Unavailable))?;
+            blobs.push((f.path.as_str(), sha));
+        }
+        // b) the tree, on the head's tree
+        let entries: Vec<(&str, &str)> = blobs.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        let path = format!("/repos/{repo}/git/trees");
+        let sent = self
+            .send_bump(
+                &token,
+                repo,
+                Method::POST,
+                &path,
+                tree_body(w.base_tree, &entries),
+            )
+            .await;
+        let r = early(BumpStep::Tree, sent)?;
+        let tree = judge_object_answer(&r.body, len)
+            .ok_or_else(|| fail(BumpStep::Tree, Some(r.status), BumpFailure::Unavailable))?;
+        // c) the commit, which GitHub must have signed
+        let path = format!("/repos/{repo}/git/commits");
+        let sent = self
+            .send_bump(
+                &token,
+                repo,
+                Method::POST,
+                &path,
+                bump_commit_body(&w.version, &tree, w.parent),
+            )
+            .await;
+        let r = early(BumpStep::Commit, sent)?;
+        let commit = judge_bump_commit_answer(&r.body, &tree, w.parent)
+            .ok_or_else(|| fail(BumpStep::Commit, Some(r.status), BumpFailure::NotVerified))?;
+        // From here a branch may exist.
+        let left = |step, status, kind, branch_left| BumpError {
+            step,
+            status,
+            kind,
+            bump_commit: Some(commit.clone()),
+            branch_left,
+        };
+        // d) the branch, never forced
+        let path = format!("/repos/{repo}/git/refs");
+        let sent = self
+            .send_bump(
+                &token,
+                repo,
+                Method::POST,
+                &path,
+                branch_ref_body(&branch, &commit),
+            )
+            .await;
+        match sent {
+            Err(_) => {
+                return Err(left(
+                    BumpStep::Branch,
+                    None,
+                    BumpFailure::BranchUnknown,
+                    true,
+                ));
+            }
+            Ok(r) => match r.status {
+                201 if branch_answer_matches(&r.body, &branch, &commit) => {}
+                201 => {
+                    return Err(left(
+                        BumpStep::Branch,
+                        Some(201),
+                        BumpFailure::BranchUnknown,
+                        true,
+                    ));
+                }
+                422 if ref_exists_answer(&r.body) => {
+                    return Err(left(
+                        BumpStep::Branch,
+                        Some(422),
+                        BumpFailure::BranchExists,
+                        false,
+                    ));
+                }
+                400..=499 => {
+                    return Err(left(
+                        BumpStep::Branch,
+                        Some(r.status),
+                        BumpFailure::BranchRefused {
+                            ruleset: ruleset_answer(&r.body),
+                        },
+                        false,
+                    ));
+                }
+                other => {
+                    return Err(left(
+                        BumpStep::Branch,
+                        Some(other),
+                        BumpFailure::BranchUnknown,
+                        true,
+                    ));
+                }
+            },
+        }
+        // e) the read-back
+        let path = format!("/repos/{repo}/compare/{}...{commit}", w.parent);
+        let sent = self
+            .send_bump(&token, repo, Method::GET, &path, String::new())
+            .await;
+        let unread = |status| left(BumpStep::Compare, status, BumpFailure::Unknown, true);
+        let r = match sent {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) => return Err(unread(Some(r.status))),
+            Err(_) => return Err(unread(None)),
+        };
+        if serde_json::from_slice::<serde_json::Value>(&r.body).is_err() {
+            return Err(unread(Some(200)));
+        }
+        let expected: Vec<(&str, usize)> = w
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.edited.lines_changed))
+            .collect();
+        if !judge_bump_compare(&r.body, &expected) {
+            return Err(left(
+                BumpStep::Compare,
+                Some(200),
+                BumpFailure::Mismatch,
+                true,
+            ));
+        }
+        // f) the pull request
+        let paths: Vec<&str> = w.files.iter().map(|f| f.path.as_str()).collect();
+        let path = format!("/repos/{repo}/pulls");
+        let sent = self
+            .send_bump(
+                &token,
+                repo,
+                Method::POST,
+                &path,
+                pull_body(&w.version, &branch, w.default_branch, &paths),
+            )
+            .await;
+        drop(token);
+        match sent {
+            Err(_) => Err(left(BumpStep::Pull, None, BumpFailure::Unknown, true)),
+            Ok(r) => match r.status {
+                201 => match judge_pull_answer(&r.body, &commit, w.default_branch) {
+                    Some(n) => Ok(BumpOpened {
+                        bump_commit: commit,
+                        pr_number: n,
+                    }),
+                    None => Err(left(BumpStep::Pull, Some(201), BumpFailure::Unknown, true)),
+                },
+                400..=499 => Err(left(
+                    BumpStep::Pull,
+                    Some(r.status),
+                    BumpFailure::PrRefused,
+                    true,
+                )),
+                other => Err(left(
+                    BumpStep::Pull,
+                    Some(other),
+                    BumpFailure::Unknown,
+                    true,
+                )),
+            },
         }
     }
 }

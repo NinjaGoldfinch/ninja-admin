@@ -614,7 +614,7 @@ export const PRERELEASE_REFUSAL_TEXT: ReadonlyMap<string, string> = new Map([
 	],
 	[
 		"under_way",
-		"The first request for this alpha is still under way on GitHub.",
+		`An alpha run for this service is already under way. ${NO_RUN}`,
 	],
 	[
 		"rate_limited",

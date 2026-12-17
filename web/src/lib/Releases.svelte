@@ -209,6 +209,15 @@ function stopTimer(service: string) {
 // times. While an alpha one is live it is read again every `alphaFollowMs`, up
 // to ALPHA_FOLLOW_MAX times, and only reads at that pace count. The stable pace
 // leads when both are live. No re-read is ever fresh.
+function startedPending(service: string): boolean {
+	const a = alphaAttempts[service];
+	return (
+		a?.phase === "started" &&
+		cards[service]?.preview?.prerelease?.latestRequest?.requestId !==
+			a.requestId
+	);
+}
+
 function plan(service: string) {
 	stopTimer(service);
 	if (disposed) return;
@@ -216,7 +225,10 @@ function plan(service: string) {
 	const state = p?.latestRequest?.state;
 	const stableLive = state !== undefined && FOLLOWING.has(state);
 	const astate = p?.prerelease?.latestRequest?.state;
-	const alphaLive = astate !== undefined && ALPHA_LIVE.has(astate);
+	// A request the hub accepted but the preview does not show yet counts as
+	// live, so a failed reload does not end the follow.
+	const alphaLive =
+		(astate !== undefined && ALPHA_LIVE.has(astate)) || startedPending(service);
 	if (!stableLive) {
 		follows.delete(service);
 		gaveUp[service] = false;
@@ -477,7 +489,12 @@ function dismiss(service: string) {
 
 function alphaBusy(service: string): boolean {
 	const p = alphaAttempts[service]?.phase;
-	return p === "panel" || p === "sending" || p === "no_answer";
+	return (
+		p === "panel" ||
+		p === "sending" ||
+		p === "no_answer" ||
+		startedPending(service)
+	);
 }
 
 // The reason the Publish alpha button is off, or null when it is on.

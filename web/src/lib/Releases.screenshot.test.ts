@@ -1108,11 +1108,9 @@ test("no alpha object, or one not configured, shows a fixed line and no button",
 		).f,
 		{ services: ["ninja-admin"] },
 	);
-	expect(alphaRow()).toBe(`Alpha: ${alphaReason2("no_prerelease")}`);
+	expect(alphaRow()).toBe(`Alpha: ${alphaReasonText("no_prerelease")}`);
 	expect(alphaBtn()).toBeUndefined();
 });
-
-const alphaReason2 = alphaReasonText;
 
 test("the button is on without a signing key", async () => {
 	const h = only(pv("ninja-admin", { signing_set: false }));
@@ -1572,4 +1570,30 @@ test("a stable ref_refused with reason ruleset, or with none, has its own text",
 	await expect.poll(attempt).toBe(releaseReasonText("ref_refused"));
 	expect(attempt()).toContain("add the hub's GitHub App to its bypass list");
 	expect(attempt()).not.toContain("No answer");
+});
+
+test("a failed reload after a 202 does not end the follow, and the button stays off", async () => {
+	const queued = ok(
+		pv("ninja-admin", {
+			prerelease: PRE({ latest_request: PRE_REQ("queued") }),
+		}),
+	);
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				{ status: 429, body: { error: "rate_limited" } },
+				queued,
+			],
+		},
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 250 });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toContain("Alpha requested");
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	expect(alphaBtn()?.disabled).toBe(true);
+	await expect.poll(alphaLine, { timeout: 3000 }).toContain("queued");
 });

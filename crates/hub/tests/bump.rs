@@ -94,6 +94,9 @@ struct Fake {
     pull: Mutex<Result<PullState, SourceError>>,
     open: Mutex<Result<BumpOpened, BumpError>>,
     opened: Mutex<Vec<Opened>>,
+    /// Run once, in `branch_ref`, the last read before the live check.
+    race: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    panic_open: Mutex<bool>,
 }
 
 impl Fake {
@@ -118,6 +121,8 @@ impl Fake {
                 pr_number: 12,
             })),
             opened: Mutex::new(vec![]),
+            race: Mutex::new(None),
+            panic_open: Mutex::new(false),
         })
     }
     fn log(&self, what: &str) {
@@ -274,6 +279,10 @@ impl Backend for Fake {
         _: &'a str,
     ) -> Fut<'a, Result<Option<BranchRef>, SourceError>> {
         self.log("branch_ref");
+        let hook = self.race.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         ready(self.ok(self.existing.lock().unwrap().clone()))
     }
     fn pull<'a>(&'a self, _: &'a str, _: u64) -> Fut<'a, Result<PullState, SourceError>> {
@@ -282,6 +291,8 @@ impl Backend for Fake {
     }
     fn open_bump<'a>(&'a self, w: &'a BumpWrite<'a>) -> Fut<'a, Result<BumpOpened, BumpError>> {
         self.log("open_bump");
+        let panic_now = *self.panic_open.lock().unwrap();
+        assert!(!panic_now, "open_bump panics, as the test asked");
         self.opened.lock().unwrap().push((
             w.files
                 .iter()
@@ -601,6 +612,64 @@ async fn a_repeat_gives_the_stored_answer_with_no_second_token() {
 }
 
 #[tokio::test]
+async fn a_replayed_request_id_for_another_service_is_refused() {
+    let r = Rig::opened("bump_repeat_service").await;
+    let calls = r.fake.calls.lock().unwrap().len();
+    let mut other = body(1, "1.0.1");
+    other["service"] = json!("plain");
+    assert_eq!(
+        refused(&r, &other).await,
+        (StatusCode::CONFLICT, json!({"error": "request_id_reused"}))
+    );
+    assert_eq!(r.fake.calls.lock().unwrap().len(), calls);
+    assert_eq!(r.fake.count("open_bump"), 1);
+    let row = r.row(1);
+    assert_eq!((row.0.as_str(), row.1), ("open", Some(12)));
+    let audit = r.audit();
+    assert_eq!(audit.last().unwrap().1.as_deref(), Some("check_failed"));
+}
+
+#[tokio::test]
+async fn a_conflict_after_the_live_check_answers_bump_open_with_the_pr_number() {
+    let r = Rig::new("bump_race").await;
+    let committer = Arc::new(Mutex::new(
+        None::<std::thread::JoinHandle<Result<(), String>>>,
+    ));
+    let (path, slot) = (r.path.clone(), committer.clone());
+    *r.fake.race.lock().unwrap() = Some(Box::new(move || {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.busy_timeout(std::time::Duration::from_millis(5000))
+            .unwrap();
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        c.execute(
+            "INSERT INTO bumps (request_id, service, version, commit_id, branch, state, \
+             pr_number, created_at_ms, updated_at_ms) \
+             VALUES (?1, 'svc', '1.0.1', ?2, 'release-bump/v1.0.1', 'open', 34, 1, 1)",
+            rusqlite::params![rid(8), head()],
+        )
+        .unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            c.execute_batch("COMMIT").map_err(|e| e.to_string())
+        });
+        *slot.lock().unwrap() = Some(t);
+    }));
+    let res = r.post(&body(1, "1.0.1")).await;
+    let t = committer.lock().unwrap().take().expect("the hook ran");
+    assert_eq!(t.join().unwrap(), Ok(()));
+    assert_eq!(res.status, StatusCode::CONFLICT);
+    let j = res.json();
+    assert_eq!(j["error"], "bump_open");
+    assert_eq!(j["pr_number"], 34);
+    assert_eq!(j["pr_url"], "https://github.com/NinjaGoldfinch/svc/pull/34");
+    assert_eq!(r.fake.count("open_bump"), 0);
+    assert_eq!(r.rows(), 1);
+    assert_eq!(r.row(8).0, "open");
+    let audit = r.audit();
+    assert_eq!(audit.last().unwrap().0, "refused");
+}
+
+#[tokio::test]
 async fn each_check_has_its_status_and_name_and_opens_nothing() {
     let r = Rig::new("bump_checks").await;
     let err = |v: Value| v["error"].as_str().unwrap().to_string();
@@ -846,9 +915,34 @@ async fn a_panic_in_the_job_leaves_a_lost_row_that_says_the_branch_may_exist() {
     assert_eq!(res.json()["error"], "bump_unknown");
     assert_eq!(res.json()["branch_left"], true);
     assert!(res.json()["message"].as_str().unwrap().contains("branch"));
+    assert_eq!(res.json()["step"], "unknown");
     assert_eq!(r2.fake.count("open_bump"), 0);
     // And the service is free again.
     assert_eq!(r2.post(&body(2, "1.0.1")).await.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn the_unknown_answer_carries_a_step() {
+    let r = Rig::new("bump_unknown_step").await;
+    *r.fake.panic_open.lock().unwrap() = true;
+    let res = r.post(&body(1, "1.0.1")).await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    let j = res.json();
+    assert_eq!(
+        (
+            j["error"].as_str(),
+            j["branch_left"].as_bool(),
+            j["step"].as_str()
+        ),
+        (Some("bump_unknown"), Some(true), Some("unknown"))
+    );
+    let row = r.row(1);
+    assert_eq!((row.0.as_str(), row.2), ("lost", None));
+    // A replay gives the stored body, with its step.
+    let again = r.post(&body(1, "1.0.1")).await;
+    assert_eq!(again.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(again.json()["step"], "unknown");
+    assert_eq!(again.json()["error"], "bump_unknown");
 }
 
 // ---- the preview ----

@@ -1,0 +1,16 @@
+{
+  "total_count": 1,
+  "workflow_runs": [
+    {
+      "id": 9005,
+      "name": "release",
+      "head_branch": "v2.14.0",
+      "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "path": ".github/workflows/release.yml",
+      "event": "push",
+      "status": "completed",
+      "conclusion": "failure",
+      "html_url": "https://github.com/NinjaGoldfinch/riot-proxy/actions/runs/9005"
+    }
+  ]
+}

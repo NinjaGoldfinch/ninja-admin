@@ -41,8 +41,8 @@ use crate::signing::{SignedTag, SigningKey, Tagger, sign_tag};
 use crate::sources::SourceError;
 use crate::sources::github::{
     BranchHead, BranchRef, CheckRun, CommitTree, CommitsSince, Comparison, FileAt, GhRelease,
-    GitHub, PullState, RefStatuses, ReleaseReads, StatusState, Tag, TagRef, clean_text,
-    is_full_commit_id,
+    GitHub, PullState, RefStatuses, ReleaseReads, StatusState, Tag, TagRef, WorkflowRun,
+    clean_text, is_full_commit_id,
 };
 use crate::sources::github_app::GitHubApp;
 use crate::sources::github_rest::{
@@ -55,6 +55,8 @@ use crate::version_file::{self, FileRefusal, Matched};
 
 #[path = "bump.rs"]
 pub mod bump;
+#[path = "release_follow.rs"]
+pub mod follow;
 #[path = "prerelease.rs"]
 pub mod prerelease;
 
@@ -126,6 +128,17 @@ pub trait Backend: Send + Sync {
         repo: &'a str,
         tag: &'a str,
     ) -> Fut<'a, Result<Option<TagRef>, SourceError>>;
+    /// The push runs of one workflow file for one commit (P3-04), on the read
+    /// client. The default is an error, so that a backend that never follows a
+    /// release shows the build as unknown.
+    fn workflow_runs<'a>(
+        &'a self,
+        _repo: &'a str,
+        _workflow: &'a str,
+        _commit: &'a str,
+    ) -> Fut<'a, Result<Vec<WorkflowRun>, SourceError>> {
+        Box::pin(async { Err(SourceError::Unavailable("not read".into())) })
+    }
     fn create_signed_tag<'a>(
         &'a self,
         repo: &'a str,
@@ -244,6 +257,14 @@ impl Backend for RealBackend {
         tag: &'a str,
     ) -> Fut<'a, Result<Option<TagRef>, SourceError>> {
         Box::pin(self.read.tag_ref(repo, tag))
+    }
+    fn workflow_runs<'a>(
+        &'a self,
+        repo: &'a str,
+        workflow: &'a str,
+        commit: &'a str,
+    ) -> Fut<'a, Result<Vec<WorkflowRun>, SourceError>> {
+        Box::pin(self.read.workflow_runs(repo, workflow, commit))
     }
     fn create_signed_tag<'a>(
         &'a self,
@@ -389,6 +410,19 @@ impl Db {
             self,
             &format!(
                 "SELECT {COLS} FROM releases WHERE service = ?1 \
+                 ORDER BY created_at_ms DESC, rowid DESC LIMIT 1"
+            ),
+            &[&service],
+        )?;
+        Ok(v.pop())
+    }
+
+    /// The newest row of a service that is `tagged`.
+    pub fn release_latest_tagged(&self, service: &str) -> Result<Option<StoredRelease>, String> {
+        let mut v = rows(
+            self,
+            &format!(
+                "SELECT {COLS} FROM releases WHERE service = ?1 AND state = 'tagged' \
                  ORDER BY created_at_ms DESC, rowid DESC LIMIT 1"
             ),
             &[&service],
@@ -704,6 +738,8 @@ pub struct Release {
     attempts: Mutex<VecDeque<u64>>,
     previews: Mutex<VecDeque<u64>>,
     cache: Mutex<PreviewCache>,
+    /// The last success-final follow of each service (P3-04), in memory.
+    follow_final: Mutex<HashMap<String, follow::FinalFollow>>,
     pause_until_ms: Mutex<u64>,
     notify: Notify,
 }
@@ -816,6 +852,7 @@ impl Release {
             attempts: Mutex::new(VecDeque::new()),
             previews: Mutex::new(VecDeque::new()),
             cache: Mutex::new(PreviewCache::default()),
+            follow_final: Mutex::new(HashMap::new()),
             pause_until_ms: Mutex::new(0),
             notify: Notify::new(),
         })
@@ -1613,7 +1650,12 @@ impl Release {
             .backend
             .clone()
             .ok_or_else(|| SourceError::Unavailable("no backend".into()))?;
-        let reads = Self::read_for(&*backend, service, None, Some(release)).await?;
+        // The follow reads run beside the other reads, never after them.
+        let (reads, follow) = tokio::join!(
+            Self::read_for(&*backend, service, None, Some(release)),
+            self.follow_json(&*backend, service, release),
+        );
+        let reads = reads?;
         let pattern = &release.tag_pattern;
         let stable = release_rules::stable_tags(pattern, &reads.tags);
         let latest = stable.first();
@@ -1723,6 +1765,7 @@ impl Release {
             "latest_request": latest_request,
             "prerelease": prerelease,
             "bump": bump,
+            "follow": follow,
         }))
     }
 }

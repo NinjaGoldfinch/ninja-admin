@@ -80,6 +80,8 @@ export type Preview = {
 	// Null when the hub sent none or a malformed one (a hub older than the bump
 	// write path): the card then shows no bump section.
 	bump: Bump | null;
+	// Null when the hub sent none (no panel release is tagged) or a malformed one.
+	follow: Follow | null;
 };
 
 export type BumpFile = { path: string; kind: string };
@@ -430,6 +432,7 @@ export function parsePreview(raw: unknown): Preview | null {
 		latestRequest: parseLatest(o.latest_request),
 		prerelease: parsePrerelease(o.prerelease),
 		bump: parseBump(o.bump),
+		follow: parseFollow(o.follow),
 	};
 }
 
@@ -1051,3 +1054,183 @@ export type BumpAttempt = {
 	// A line added to the note, shown as text.
 	noteBranchLeft: string | null;
 };
+
+// ---- Following a release (P3-04) ----
+
+// The preview's `follow` object: the stages of the newest panel release, in
+// the hub's order. Every name and every text here is fixed. A state the page
+// does not know is shown as "unknown", and a stage it does not know is dropped.
+export type FollowStageName =
+	| "build"
+	| "published"
+	| "staging"
+	| "smoke"
+	| "production";
+
+export type FollowStage = {
+	name: FollowStageName;
+	state: string;
+	// The run's link as the hub sent it. The page passes it through the deploy
+	// page's `runLink` before it is a link.
+	runUrl: string | null;
+	files: string[] | null;
+	filesCut: boolean;
+	version: string | null;
+	refusal: string | null;
+};
+
+export type Follow = { tag: string; commit: string; stages: FollowStage[] };
+
+const FOLLOW_STATES: Record<FollowStageName, Set<string>> = {
+	build: new Set([
+		"not_found_yet",
+		"queued",
+		"running",
+		"success",
+		"failed",
+		"unknown",
+		"skipped",
+	]),
+	published: new Set([
+		"not_found_yet",
+		"draft",
+		"no_assets",
+		"published",
+		"unknown",
+		"skipped",
+	]),
+	staging: new Set([
+		"live",
+		"deploying",
+		"waiting",
+		"failed",
+		"unknown",
+		"skipped",
+	]),
+	smoke: new Set([
+		"waiting",
+		"running",
+		"passed",
+		"failed",
+		"unknown",
+		"skipped",
+	]),
+	production: new Set(["ready", "live", "refused", "unknown", "skipped"]),
+};
+
+// The states that are still moving. The page reads the preview again while
+// any stage has one of them.
+export const FOLLOW_LIVE = new Set([
+	"not_found_yet",
+	"queued",
+	"running",
+	"waiting",
+	"deploying",
+	"draft",
+	"no_assets",
+]);
+
+export function parseFollow(v: unknown): Follow | null {
+	const o = rec(v);
+	if (o === null || !Array.isArray(o.stages)) return null;
+	const tag = tagStr(o.tag);
+	if (tag === null || typeof o.commit !== "string" || !COMMIT.test(o.commit)) {
+		return null;
+	}
+	const stages: FollowStage[] = [];
+	for (const raw of o.stages.slice(0, 5)) {
+		const s = rec(raw);
+		if (s === null || typeof s.name !== "string") continue;
+		if (!Object.hasOwn(FOLLOW_STATES, s.name)) continue;
+		const name = s.name as FollowStageName;
+		const state =
+			typeof s.state === "string" && FOLLOW_STATES[name].has(s.state)
+				? s.state
+				: "unknown";
+		const files = Array.isArray(s.files)
+			? s.files.filter((f): f is string => typeof f === "string").slice(0, 20)
+			: null;
+		stages.push({
+			name,
+			state,
+			runUrl: typeof s.run_url === "string" ? s.run_url : null,
+			files,
+			filesCut: s.files_cut === true,
+			version: tagStr(s.version),
+			refusal:
+				typeof s.refusal === "string" && NAME.test(s.refusal)
+					? s.refusal
+					: null,
+		});
+	}
+	return { tag, commit: o.commit, stages };
+}
+
+export const followLive = (f: Follow | null): boolean =>
+	f?.stages.some((s) => FOLLOW_LIVE.has(s.state)) ?? false;
+
+// The id of a service's Deploy button in the Environments panel, which the
+// follow's "ready to deploy" moves focus to. Service names are [a-z0-9-].
+export const deployButtonId = (service: string, environment: string): string =>
+	`deploy-${service}-${environment}`;
+
+const FOLLOW_TEXT: Record<FollowStageName, Record<string, string>> = {
+	build: {
+		not_found_yet: "Build: not started yet",
+		queued: "Build: queued",
+		running: "Build: running",
+		success: "Build: success",
+		failed: "Build failed",
+		unknown: "Build: unknown",
+		skipped: "Build: skipped",
+	},
+	published: {
+		not_found_yet: "Published: not yet",
+		draft: "Published: draft",
+		no_assets: "Published: no files yet",
+		unknown: "Published: unknown",
+		skipped: "Published: skipped",
+	},
+	staging: {
+		waiting: "Staging: waiting",
+		failed: "Staging failed",
+		unknown: "Staging: unknown",
+		skipped: "Staging: skipped",
+	},
+	smoke: {
+		waiting: "Smoke: waiting",
+		running: "Smoke: running",
+		passed: "Smoke: passed",
+		failed: "Smoke failed",
+		unknown: "Smoke: unknown",
+		skipped: "Smoke: skipped",
+	},
+	production: {
+		ready: "Production: ready to deploy",
+		refused: "Production: not offered",
+		unknown: "Production: unknown",
+		skipped: "Production: skipped",
+	},
+};
+
+// The fixed line of one stage. `tag` is the release's own tag, which the hub
+// checked against its tag pattern.
+export function followText(stage: FollowStage, tag: string): string {
+	if (stage.name === "published" && stage.state === "published") {
+		const n = stage.files?.length ?? 0;
+		if (stage.filesCut) return `Published: ${n}+ files`;
+		return `Published: ${n} ${n === 1 ? "file" : "files"}`;
+	}
+	if (stage.name === "staging" && stage.state === "live") {
+		return `Staging: ${tag} live`;
+	}
+	if (stage.name === "staging" && stage.state === "deploying") {
+		return `Staging: deploying ${tag}`;
+	}
+	if (stage.name === "production" && stage.state === "live") {
+		return `Production: ${tag} live`;
+	}
+	return FOLLOW_TEXT[stage.name][stage.state] ?? `${stage.name}: unknown`;
+}
+
+export const FOLLOW_RUN_TEXT = "Open the run";

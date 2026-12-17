@@ -820,6 +820,77 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+// ---- the follow's reads (P3-04) ----
+
+#[tokio::test]
+async fn the_fake_reads_the_run_lists_and_the_release_assets() {
+    let g = FakeGitHub::from_fixtures();
+    let runs = |sha: String| {
+        let g = &g;
+        async move { g.workflow_runs(RIOT, "release.yml", &sha).await.unwrap() }
+    };
+    assert!(runs("a".repeat(40)).await.is_empty());
+    let q = runs("b".repeat(40)).await;
+    assert_eq!(
+        (q[0].status.as_str(), q[0].conclusion.clone()),
+        ("queued", None)
+    );
+    assert_eq!(runs("c".repeat(40)).await[0].status, "in_progress");
+    let ok = runs("d".repeat(40)).await;
+    assert_eq!(ok[0].conclusion.as_deref(), Some("success"));
+    assert_eq!(ok[0].event, "push");
+    assert_eq!(ok[0].head_branch.as_deref(), Some("v2.14.0"));
+    assert_eq!(
+        runs("e".repeat(40)).await[0].conclusion.as_deref(),
+        Some("failure")
+    );
+    let other = runs("f".repeat(40)).await;
+    assert_eq!(other.len(), 2);
+    assert_eq!(other[0].head_branch.as_deref(), Some("main"));
+    assert_eq!(other[1].event, "workflow_dispatch");
+    assert_eq!(runs("1".repeat(40)).await.len(), 2);
+    assert_eq!(runs("2".repeat(64)).await[0].head_sha, "2".repeat(64));
+    // A commit with no file is an empty list; a short id or a bad workflow is refused.
+    assert!(runs("9".repeat(40)).await.is_empty());
+    assert!(g.workflow_runs(RIOT, "release.yml", "abc").await.is_err());
+    assert!(
+        g.workflow_runs(RIOT, "../x.yml", &"a".repeat(40))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_fake_reads_a_release_with_its_assets() {
+    let g = FakeGitHub::from_fixtures();
+    let r = g.release_by_tag(RIOT, "v2.14.0").await.unwrap().unwrap();
+    assert!(!r.draft);
+    assert_eq!(
+        r.assets,
+        [
+            "riot-proxy-linux-amd64",
+            "riot-proxy-linux-arm64",
+            "sha256sums"
+        ]
+    );
+    assert!(!r.assets_cut);
+    let d = g
+        .release_by_tag(RIOT, "v2.14.0-draft")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(d.draft);
+    let b = g
+        .release_by_tag(RIOT, "v2.14.0-bare")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b.assets.is_empty());
+    // A release read before P3-04 has no assets key: no files.
+    let old = g.release_by_tag(RIOT, "v2.13.0").await.unwrap().unwrap();
+    assert!(old.assets.is_empty());
+}
+
 /// The fixtures the tests above read. Add a file here when a test reads it.
 const FIXTURES_READ: &[&str] = &[
     "cloudflare/analytics.json",
@@ -846,6 +917,14 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/actions/runs/7000/jobs.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/runs/7000/pending_deployments.json",
     "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/deploy.yml/dispatches.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/1111111111111111111111111111111111111111.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/2222222222222222222222222222222222222222222222222222222222222222.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/cccccccccccccccccccccccccccccccccccccccc.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/dddddddddddddddddddddddddddddddddddddddd.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/ffffffffffffffffffffffffffffffffffffffff.json",
     "github/repos/NinjaGoldfinch/riot-proxy/branches/main.json",
     "github/repos/NinjaGoldfinch/riot-proxy/check-runs/8100/annotations.json",
     "github/repos/NinjaGoldfinch/riot-proxy/commits-since/v2.13.0...a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.json",
@@ -879,6 +958,9 @@ const FIXTURES_READ: &[&str] = &[
     "github/repos/NinjaGoldfinch/riot-proxy/pulls/9.json",
     "github/repos/NinjaGoldfinch/riot-proxy/releases/latest.json",
     "github/repos/NinjaGoldfinch/riot-proxy/releases/tags/v2.13.0.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/releases/tags/v2.14.0-bare.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/releases/tags/v2.14.0-draft.json",
+    "github/repos/NinjaGoldfinch/riot-proxy/releases/tags/v2.14.0.json",
     "github/repos/NinjaGoldfinch/riot-proxy/repo.json",
     "github/repos/NinjaGoldfinch/riot-proxy/tags.json",
     "ingest/hosts.json",

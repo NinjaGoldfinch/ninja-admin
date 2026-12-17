@@ -780,6 +780,38 @@ fn release_config_does_not_derive_default() {
     assert!(attrs.iter().all(|l| !l.contains("Default")), "{attrs:?}");
 }
 
+// ---- release.workflow (P3-04) ----
+
+#[test]
+fn the_release_workflow_defaults_to_release_yml_and_takes_a_bare_name() {
+    let wf = |c: Config| c.services[0].release.as_ref().unwrap().workflow.clone();
+    assert_eq!(wf(release("{}").unwrap()), "release.yml");
+    assert_eq!(wf(release("{ workflow = \"ci.yml\" }").unwrap()), "ci.yml");
+    assert_eq!(
+        wf(release("{ workflow = \"ship.yaml\" }").unwrap()),
+        "ship.yaml"
+    );
+    // The same file may be the alpha workflow too.
+    assert!(
+        release("{ workflow = \"ci.yml\", prerelease = { workflow = \"ci.yml\", input = \"x\" } }")
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_bad_release_workflow_is_refused_with_no_value_in_the_error() {
+    for bad in [
+        format!("../{MARKER}.yml"),
+        format!("{MARKER}.sh"),
+        ".yml".to_string(),
+        format!("a/{MARKER}.yml"),
+    ] {
+        let err = release(&format!("{{ workflow = \"{bad}\" }}")).unwrap_err();
+        assert!(err.contains("release.workflow"), "{err}");
+        assert!(!err.contains(MARKER), "{err}");
+    }
+}
+
 // ---- release.prerelease (alpha builds) ----
 
 #[test]

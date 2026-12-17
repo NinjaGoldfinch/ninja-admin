@@ -1,4 +1,5 @@
 <script lang="ts">
+import { runLink as deployRunLink, reasonText } from "./deploys";
 import ReleaseConfirm from "./ReleaseConfirm.svelte";
 import { NOT_RELEASED_TEXT, type ReleaseCtl } from "./releaseDeploy";
 import {
@@ -12,6 +13,9 @@ import {
 	bumpBranchLeftText,
 	bumpStateText,
 	cleanNotes,
+	deployButtonId,
+	FOLLOW_RUN_TEXT,
+	followText,
 	HEAD_CHANGED_TEXT,
 	KINDS,
 	kindsOf,
@@ -36,6 +40,14 @@ let { service: s, ctl }: { service: string; ctl: ReleaseCtl } = $props();
 
 const ALPHA_STARTED_TEXT = "Alpha requested. The page is following the run.";
 const WAITING_TEXT = "Still waiting for GitHub. Press Refresh to look again.";
+
+// Moves focus to the Deploy button of an environment in the Environments panel.
+function focusDeploy(env: string) {
+	const el = document.getElementById(deployButtonId(s, env));
+	if (el === null) return;
+	el.scrollIntoView?.({ block: "center" });
+	el.focus();
+}
 
 function shortSha(sha: string): string {
 	return sha.slice(0, 7);
@@ -106,6 +118,36 @@ const ba = $derived(ctl.bumpAttempt(s));
 			<p class="mt-1" data-latest-stable>
 				Stable: <span class="text-text">{p.latestStable ?? "No stable tag yet"}</span>
 			</p>
+			{#if p.follow !== null}
+				{@const f = p.follow}
+				<ul class="mt-1" data-follow={f.tag}>
+					{#each f.stages as st (st.name)}
+						{@const run = st.state === "failed" ? deployRunLink(st.runUrl, p.repo) : null}
+						<li data-follow-stage={st.name} data-follow-state={st.state}>
+							{#if st.name === "production" && st.state === "ready"}
+								<button
+									type="button"
+									class="text-text underline underline-offset-2"
+									data-follow-deploy
+									onclick={() => focusDeploy("prod")}
+								>
+									{followText(st, f.tag)}
+								</button>
+							{:else}
+								<span class={st.state === "failed" ? "text-loss" : "text-text"}>{followText(st, f.tag)}</span>{#if st.name === "production" && st.refusal !== null}
+									<span class="text-xs text-muted" data-follow-refusal>({reasonText(st.refusal)})</span>
+								{/if}
+							{/if}
+							{#if run !== null}
+								<a class="ml-2 text-text underline underline-offset-2" href={run} target="_blank" rel="noopener noreferrer" data-follow-run>{FOLLOW_RUN_TEXT}</a>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+				{#if ctl.followGaveUp(s)}
+					<p class="mt-1 text-xs text-warn" data-follow-waiting>{WAITING_TEXT}</p>
+				{/if}
+			{/if}
 			<p class="mt-1" data-alpha>
 				Alpha:
 				<span class="text-text">

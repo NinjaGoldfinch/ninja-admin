@@ -428,11 +428,26 @@ version of the tag:
 | `riot-proxy` | `release = { required_checks = ["<CI_CHECK_NAME>"] }` (read the name from the commit's checks page; the default `Cargo.toml`, `cargo` fits) |
 | `ninjagoldfinch-lol` | `release = { version_file = { path = "package.json", kind = "npm" } }` (its root `package.json` holds the version; it has no release workflow, so no GitHub release appears and notes stay pending until they are given up after 24 hours) |
 | `kage-api` | `release = { required_checks = ["check"], version_file = { path = "pyproject.toml", kind = "pyproject" } }` (a Python service: its version is `version` in the `[project]` table of `pyproject.toml`, and its CI gate is the job `check`. Its own build reads the version line by line, so the line must stay in the plain form `version = "X.Y.Z"` directly under `[project]`. `uv.lock` is not read here, but main's `check` fails when `uv.lock` does not match) |
-| `kage-recorder` | `release = { required_checks = ["Version", "Test (windows-latest)", "Third-party notices", "Build (windows-latest)", "Build (windows-latest, devtools)"], version_file = { path = "package.json", kind = "npm" }, prerelease = { workflow = "ci.yml", input = "publish_release" } }` (these are the check runs that its CI starts on a push to main; `prerelease` is the manual run of `ci.yml` with `publish_release` true, which makes an alpha) |
+| `kage-recorder` | `release = { required_checks = ["Version", "Test (windows-latest)", "Third-party notices", "Build (windows-latest)", "Build (windows-latest, devtools)"], version_file = { path = "package.json", kind = "npm" }, workflow = "ci.yml", prerelease = { workflow = "ci.yml", input = "publish_release" } }` (these are the check runs that its CI starts on a push to main; `workflow` is the workflow that a push of a stable tag runs, because its tag build is in `ci.yml` and it has no `release.yml`; `prerelease` is the manual run of `ci.yml` with `publish_release` true, which makes an alpha) |
 
 Check the result with `ninja-admin-hub --check`: it prints `release signing key
 set (SHA256:...)` and `release tagger set`, never the name or the email.
 Without the key and the table every release answers `signing_not_set`.
+
+Following a release (P3-04). After the tag is made the panel follows the
+release workflow to the published files, then the staging deploy and its smoke
+test, and offers "Deploy to production" only when production can be deployed.
+The `release` table's `workflow` names the workflow that a push of a stable tag
+runs: a bare `*.yml` or `*.yaml` file name, `release.yml` when it is not
+written. Only `kage-recorder` needs it, with `workflow = "ci.yml"`, because its
+tag build is in `ci.yml`. The same file may also be its alpha workflow. See
+"Following a release (P3-04)" in `docs/ARCHITECTURE.md`.
+
+Owner step for `kage-recorder`: on CT 106, in `/etc/ninja-admin/services.toml`,
+add `workflow = "ci.yml"` inside its existing `release = { ... }` table, run
+`ninja-admin-hub --check`, then restart the hub with
+`systemctl restart ninja-admin-hub`. Without it the page looks for
+`release.yml` in `kage-recorder` and shows the build as "not started yet".
 
 Alpha builds. A service opts in with `prerelease = { workflow = "ci.yml",
 input = "publish_release" }` in its `release` table: a bare workflow file name

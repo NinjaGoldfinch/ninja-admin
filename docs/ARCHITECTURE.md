@@ -1317,6 +1317,129 @@ own and so **Proposed**, as above.
   becomes releasable. A malformed value is left out and the preview is kept. A
   `file` choice that a later read no longer offers falls back to patch.
 
+### Following a release (P3-04)
+
+After a tag is made the Release panel keeps going: it follows the release
+workflow to the published files, then the staging deploy and its smoke test, and
+says when production can be deployed. It is read only. There is no new route, no
+token, no scope and no migration. All names here are the hub's own and
+**Proposed**.
+
+**The object.** `GET /api/releases?service=` gains `follow`, for the service's
+newest `releases` row in state `tagged` (`Db::release_latest_tagged`), and
+`null` when there is none. It is `{tag, commit, stages}`. Each stage is
+`{name, state}` with, where they apply, `run_url`, `files`, `files_cut`,
+`version` and `refusal`. The code is `crates/hub/src/release_follow.rs`, a
+child of `release.rs`. The stages come in this order, and `staging` and `smoke`
+are present only when `deploy.environments` has `staging`, `production` only
+when it has `prod`:
+
+| Stage | States | Source |
+| --- | --- | --- |
+| `build` | `not_found_yet`, `queued`, `running`, `success`, `failed`, `unknown` | One read of the workflow's run list (below) |
+| `published` | `not_found_yet`, `draft`, `no_assets`, `published`, `unknown` | `release_by_tag`: the release exists for the tag, is not a draft and has files. `files` holds the asset names only, at most 20, each cut at 100 characters |
+| `staging` | `live`, `deploying`, `waiting`, `failed`, `unknown` | The board's stored row for the service: live when `staging.version` is the tag, deploying when an `in_progress` entry for staging has the tag |
+| `smoke` | `waiting`, `running`, `passed`, `failed`, `unknown` | The board's `latest_release.staging_smoke` when `latest_release.tag` is the tag, else `staging.smoke` when `staging.version` is the tag |
+| `production` | `ready`, `live`, `refused`, `unknown` | The board's `offers` entry for `prod`, by name only: `ready` when it has no refusal, `refused` with `refusal` set to one of the known refusal names, `live` when `production.version` is the tag. An offer for another version, a refusal name the hub does not know or no row is `unknown` |
+
+Every stage can also be `skipped`. `unknown` is what a failed read, a missing
+board row or a board body that does not parse gives: nothing is guessed, and a
+failed follow read never fails or slows the preview beyond `READ_LIMIT`.
+
+**The run.** The workflow is the release table's `workflow` (default
+`release.yml`; `kage-recorder` sets `ci.yml`). The hub reads
+`GET /repos/{o}/{r}/actions/workflows/{workflow}/runs?event=push&head_sha={commit}&per_page=20`
+once for each preview, through the shared read transport and its ETag store,
+in parallel with the preview's other reads. The query needs the full commit id
+(40 or 64 hexadecimal characters). The hub then checks again on its side that a
+run has `event` push, `head_sha` equal to the row's commit and `head_branch`
+equal to the tag, and takes the highest id. A re-run keeps its id and shows its
+latest attempt. A run for the same commit on another branch or from another
+event is not taken. `status` queued, waiting, requested or pending is `queued`,
+`in_progress` is `running`, `completed` with `success` is `success`, and
+`completed` with anything else is `failed`. The link is built from the run id
+with `dispatch::run_url` and the configured repository; GitHub's `html_url` is
+not used, because the configured letter case may differ from GitHub's. The page
+still passes it through `runLink`.
+
+**Build against staging.** `kage-api` and `riot-proxy` run their staging deploy
+and its smoke test as jobs of the release run itself: `release.yml` has the
+gate, then `release` (the GitHub release, not a draft), then `staging`, which
+calls `deploy.yml` with `workflow_call` and posts the `staging/smoke` status
+with the run's own URL. `riot-proxy` then adds its macOS file in
+`attach-darwin`, after staging. So for a service with a staging environment the
+run is still going while staging deploys and fails when the smoke fails, and the
+run's state after publication is the state of staging, not of the build. The
+rule is:
+
+- Until `published` is `published`, `build` follows the run.
+- Once it is `published`, `build` is `success`, whatever the run is doing now.
+- If the run then completes with a conclusion other than success, the failure
+  goes on the first stage that explains it, with the run's link: `smoke` when the
+  smoke failed for the tag; otherwise `staging` (`failed`) when staging is not
+  live for the tag; otherwise `build` (for example `attach-darwin` failed).
+  A smoke failure therefore reads "Smoke failed" and never "Build failed".
+- For a service without staging (`ninja-admin`, `kage-recorder`) `build` follows
+  the run exactly, including a failure after publication.
+
+**Skipped.** The first `failed` stage keeps its state and its link. Each later
+stage whose state is not final (`not_found_yet`, `queued`, `running`, `waiting`,
+`deploying`, `draft`, `no_assets`, `unknown`, `ready`) becomes `skipped`. Stages
+with a final answer of their own (`published`, `live`, `passed`, `refused`,
+`failed`) keep it.
+
+**Stop reading.** Once the run has completed with `success` and the release is
+`published`, the hub keeps that (the tag, the commit and the asset names) in
+memory, one entry for each service, replaced by a newer tag, and makes neither
+the run-list read nor the release read for that tag again. A failure is never
+kept: a re-run of a failed run keeps its id and must show on the next preview.
+The memory is lost on a restart, which costs one more read of each. That is
+the choice over a new column: the answer is cheap to read again, and it needs no
+migration. The board's stages come from the stored row at each preview and need
+no GitHub read.
+
+**Production.** "Deploy to production" is offered only after staging passed, and
+that was already so: `deploy_checks::check` refuses a production deploy of a
+service with a staging environment with `not_passed_staging` unless the staging
+smoke of that version is a success (and with `statuses_unknown` when there is no
+entry for the version). The board builds each offer with that same check, and
+the dispatch route repeats it (409). The follow's `production` stage only
+reports the board's offer by name.
+
+**The page.** Under the Stable row the panel shows one line for each stage
+(`data-follow-stage`), with fixed texts keyed by stage and state: "Build:
+running", "Published: 3 files", "Staging: v1.2.3 live", "Smoke: passed",
+"Production: ready to deploy". "Production: ready to deploy" is a button that
+moves focus to the Deploy button of prod in the Environments panel
+(`deployButtonId`). A failed stage shows "Build failed", "Staging failed" or
+"Smoke failed" and "Open the run" when the link passes `runLink`. The page reads
+the preview again at the alpha pace (once a minute) while a stage is
+`not_found_yet`, `queued`, `running`, `waiting`, `deploying`, `draft` or
+`no_assets`, at most 45 times and never fresh, and then asks for Refresh. Right
+after tagging the build is `not_found_yet` and the release does not exist yet, so
+those states count as live.
+
+**What each service builds from a tag** (read from its workflow; none is
+changed here):
+
+- `ninja-admin`: `release.yml` on push of `v*` tags. It builds and publishes.
+  There is no staging: one production container.
+- `kage-api`: `release.yml` on push of `v*`. The gate, then `release` (assets
+  `kage-api.tar.gz`, `kage-web.tar.gz` and `SHA256SUMS`), then staging through
+  `deploy.yml`.
+- `kage-recorder`: `ci.yml` on push of `vX.Y.Z` tags. Its job "Release"
+  publishes, not as a draft. No staging and no deploy workflow. Its release
+  table sets `workflow = "ci.yml"`.
+- `riot-proxy`: `release.yml` on push of `v*`, with the jobs `version`, `build`,
+  `build-darwin`, `image`, `release` (not a draft; `riot-proxy-linux-amd64`,
+  `riot-proxy-linux-arm64`, `riot-proxy-x86_64-linux.tar.gz` and `sha256sums`),
+  `staging` (`workflow_call` into `deploy.yml` with environment staging, which
+  runs `scripts/smoke.sh` and posts `staging/smoke`) and `attach-darwin` (adds
+  `riot-proxy-darwin-arm64` after staging). The run ends after staging, so its
+  failure can be the smoke's.
+
+See also "Release and deploy page".
+
 ### Alpha builds from the panel
 
 `crates/hub/src/prerelease.rs` (a child module of `release.rs`). The hub half
@@ -1636,6 +1759,9 @@ branch, step, GitHub's status code, `pr_number` and flags (`repeat`,
   hub compares only the start of the message, as for the tag path).
 
 ### Release and deploy page (Proposed)
+
+The Release panel also follows a tagged release to production: see
+"Following a release (P3-04)".
 
 One page, `#/ship`, replaces the Deploys and Releases screens. For Sam, releasing
 and deploying are one flow. It is a move and a re-layout: no hub route, no

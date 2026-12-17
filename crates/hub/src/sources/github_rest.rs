@@ -20,9 +20,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::SourceError;
 use super::github::{
-    BranchHead, BranchRef, CommitTree, CommitsSince, GhRelease, PullState, TagRef,
+    BranchHead, BranchRef, CommitTree, CommitsSince, GhRelease, PullState, TagRef, WorkflowRun,
     parse_branch_commit, parse_branch_ref, parse_commit_tree, parse_commits_since,
     parse_default_branch, parse_file_contents_max, parse_gh_release, parse_pull, parse_tag_ref,
+    parse_workflow_runs,
 };
 use super::github::{
     CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
@@ -397,6 +398,16 @@ impl<T: Transport + Sync> ReleaseReads for RestGitHub<T> {
         }
     }
 
+    async fn workflow_runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        commit: &str,
+    ) -> Result<Vec<WorkflowRun>, SourceError> {
+        let path = workflow_runs_path(repo, workflow, commit)?;
+        parse_workflow_runs(&self.get(&path, "workflow runs").await?.body)
+    }
+
     async fn tag_ref(&self, repo: &str, tag: &str) -> Result<Option<TagRef>, SourceError> {
         check_repo(repo)?;
         check_ref(tag)?;
@@ -521,15 +532,35 @@ pub enum DispatchError {
     BadName,
 }
 
-/// The path of a workflow's dispatch route.
-pub fn dispatch_path(repo: &str, workflow: &str) -> Result<String, SourceError> {
-    check_repo(repo)?;
+/// A bare workflow file name: a plain segment ending in `.yml` or `.yaml`.
+pub(crate) fn check_workflow(workflow: &str) -> Result<(), SourceError> {
     let bare = workflow
         .strip_suffix(".yml")
         .or_else(|| workflow.strip_suffix(".yaml"));
-    if !bare.is_some_and(plain_segment) {
+    if bare.is_some_and(plain_segment) {
+        Ok(())
+    } else {
+        Err(bad_name())
+    }
+}
+
+/// The path of the run list of one workflow for one pushed commit. The page
+/// size is fixed so that the path, which keys the ETag store, is stable.
+pub fn workflow_runs_path(repo: &str, workflow: &str, commit: &str) -> Result<String, SourceError> {
+    check_repo(repo)?;
+    check_workflow(workflow)?;
+    if !is_full_commit_id(commit) {
         return Err(bad_name());
     }
+    Ok(format!(
+        "/repos/{repo}/actions/workflows/{workflow}/runs?event=push&head_sha={commit}&per_page=20"
+    ))
+}
+
+/// The path of a workflow's dispatch route.
+pub fn dispatch_path(repo: &str, workflow: &str) -> Result<String, SourceError> {
+    check_repo(repo)?;
+    check_workflow(workflow)?;
     Ok(format!(
         "/repos/{repo}/actions/workflows/{workflow}/dispatches"
     ))

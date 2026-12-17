@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import {
 	ALPHA_LIVE,
 	ALPHA_STEP_UP_TEXT,
@@ -1050,4 +1050,165 @@ test("the confirm text and the branch-left text", () => {
 	]) {
 		expect(bumpBranchLeftText(b), String(b)).toContain("the bump branch");
 	}
+});
+
+import {
+	deployButtonId,
+	type Follow,
+	followLive,
+	followText,
+	parseFollow,
+} from "./releases";
+
+describe("following a release (P3-04)", () => {
+	const COMMIT = "a1".repeat(32);
+	const stage = (
+		name: string,
+		state: string,
+		extra: Record<string, unknown> = {},
+	) => ({ name, state, ...extra });
+	const body = (stages: unknown[]) => ({
+		tag: "v1.2.3",
+		commit: COMMIT,
+		stages,
+	});
+
+	test("parseFollow reads the stages in the hub's order", () => {
+		const f = parseFollow(
+			body([
+				stage("build", "success"),
+				stage("published", "published", { files: ["a", "b", "c"] }),
+				stage("staging", "live", { version: "v1.2.3" }),
+				stage("smoke", "failed", {
+					run_url: "https://github.com/O/r/actions/runs/7",
+				}),
+				stage("production", "refused", { refusal: "not_passed_staging" }),
+			]),
+		);
+		expect(f?.stages.map((s) => s.name)).toEqual([
+			"build",
+			"published",
+			"staging",
+			"smoke",
+			"production",
+		]);
+		expect(f?.stages[1].files).toEqual(["a", "b", "c"]);
+		expect(f?.stages[3].runUrl).toBe("https://github.com/O/r/actions/runs/7");
+		expect(f?.stages[4].refusal).toBe("not_passed_staging");
+	});
+
+	test("parseFollow drops unknown stage names and shows unknown states as unknown", () => {
+		const f = parseFollow(
+			body([
+				stage("__proto__", "success"),
+				stage("deploy", "success"),
+				stage("build", "exploded"),
+				stage("smoke", 5 as unknown as string),
+			]),
+		);
+		expect(f?.stages.map((s) => [s.name, s.state])).toEqual([
+			["build", "unknown"],
+			["smoke", "unknown"],
+		]);
+	});
+
+	test("parseFollow refuses a malformed whole", () => {
+		for (const v of [
+			null,
+			[],
+			"x",
+			{ tag: "v1.2.3", commit: COMMIT },
+			{ tag: "", commit: COMMIT, stages: [] },
+			{ tag: "v1.2.3", commit: "short", stages: [] },
+		]) {
+			expect(parseFollow(v)).toBeNull();
+		}
+		// A refusal that is not a plain name is not kept.
+		const f = parseFollow(
+			body([stage("production", "refused", { refusal: "<b>x</b>" })]),
+		);
+		expect(f?.stages[0].refusal).toBeNull();
+	});
+
+	test("the preview carries the follow, or null", () => {
+		expect(parseFollow(undefined)).toBeNull();
+		expect(followLive(null)).toBe(false);
+	});
+
+	test("every stage and state has a fixed text", () => {
+		const t = (name: string, state: string, extra = {}) => {
+			const f = parseFollow(body([stage(name, state, extra)]));
+			return followText((f as Follow).stages[0], "v1.2.3");
+		};
+		expect(t("build", "queued")).toBe("Build: queued");
+		expect(t("build", "running")).toBe("Build: running");
+		expect(t("build", "success")).toBe("Build: success");
+		expect(t("build", "not_found_yet")).toBe("Build: not started yet");
+		expect(t("build", "failed")).toBe("Build failed");
+		expect(t("published", "published", { files: ["a", "b", "c"] })).toBe(
+			"Published: 3 files",
+		);
+		expect(t("published", "published", { files: ["a"] })).toBe(
+			"Published: 1 file",
+		);
+		expect(t("published", "draft")).toBe("Published: draft");
+		expect(t("published", "no_assets")).toBe("Published: no files yet");
+		expect(t("published", "not_found_yet")).toBe("Published: not yet");
+		expect(t("staging", "live")).toBe("Staging: v1.2.3 live");
+		expect(t("staging", "deploying")).toBe("Staging: deploying v1.2.3");
+		expect(t("staging", "waiting")).toBe("Staging: waiting");
+		expect(t("staging", "failed")).toBe("Staging failed");
+		expect(t("smoke", "passed")).toBe("Smoke: passed");
+		expect(t("smoke", "running")).toBe("Smoke: running");
+		expect(t("smoke", "waiting")).toBe("Smoke: waiting");
+		expect(t("smoke", "failed")).toBe("Smoke failed");
+		expect(t("production", "ready")).toBe("Production: ready to deploy");
+		expect(t("production", "live")).toBe("Production: v1.2.3 live");
+		expect(t("production", "refused")).toBe("Production: not offered");
+		for (const n of ["build", "published", "staging", "smoke", "production"]) {
+			expect(t(n, "skipped")).toBe(
+				`${n[0].toUpperCase()}${n.slice(1)}: skipped`,
+			);
+			expect(t(n, "unknown")).toBe(
+				`${n[0].toUpperCase()}${n.slice(1)}: unknown`,
+			);
+		}
+	});
+
+	test("the follow is live while a stage is moving, and not otherwise", () => {
+		const live = (states: [string, string][]) =>
+			followLive(parseFollow(body(states.map(([n, s]) => stage(n, s)))));
+		for (const [n, s] of [
+			["build", "not_found_yet"],
+			["build", "queued"],
+			["build", "running"],
+			["published", "draft"],
+			["published", "no_assets"],
+			["staging", "waiting"],
+			["staging", "deploying"],
+			["smoke", "waiting"],
+		] as [string, string][]) {
+			expect(live([[n, s]]), `${n} ${s}`).toBe(true);
+		}
+		for (const [n, s] of [
+			["build", "success"],
+			["build", "failed"],
+			["build", "skipped"],
+			["build", "unknown"],
+			["published", "published"],
+			["staging", "live"],
+			["staging", "failed"],
+			["smoke", "passed"],
+			["smoke", "failed"],
+			["production", "ready"],
+			["production", "live"],
+			["production", "refused"],
+		] as [string, string][]) {
+			expect(live([[n, s]]), `${n} ${s}`).toBe(false);
+		}
+	});
+
+	test("the deploy button id is built from the service and environment", () => {
+		expect(deployButtonId("kage-api", "prod")).toBe("deploy-kage-api-prod");
+	});
 });

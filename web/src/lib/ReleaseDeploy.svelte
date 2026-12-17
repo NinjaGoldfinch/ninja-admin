@@ -53,6 +53,7 @@ import {
 	bumpReasonText,
 	cleanNotes,
 	FOLLOWING,
+	followLive,
 	type Kind,
 	lastReadText,
 	NOTES_REFUSED_TEXT,
@@ -112,6 +113,8 @@ const FOLLOW_MAX = 20;
 const ALPHA_FOLLOW_MAX = 45;
 // The bump follow: the same, 45 re-reads a minute apart. Proposed.
 const BUMP_FOLLOW_MAX = 45;
+// The release follow (P3-04): the same, at the alpha pace.
+const RELEASE_FOLLOW_MAX = 45;
 
 const ALPHA_NO_ANSWER_TEXT =
 	"No answer from the hub. A run may or may not have started. Try again sends the same request.";
@@ -134,6 +137,7 @@ let notes = $state<Record<string, string>>({});
 let gaveUp = $state<Record<string, boolean>>({});
 let bumpAttempts = $state<Record<string, BumpAttempt>>({});
 let bumpGaveUp = $state<Record<string, boolean>>({});
+let releaseGaveUp = $state<Record<string, boolean>>({});
 // True for the life of each read of a service's preview.
 let checking = $state<Record<string, boolean>>({});
 // When each service's last good read finished.
@@ -143,6 +147,7 @@ let disposed = false;
 const follows = new Map<string, number>();
 const alphaFollows = new Map<string, number>();
 const bumpFollows = new Map<string, number>();
+const releaseFollows = new Map<string, number>();
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 const loading = new Set<string>();
 // A reload asked for while one is under way; true when it must skip the hub's
@@ -253,6 +258,12 @@ function plan(service: string) {
 	const bstate = p?.bump?.latest?.state;
 	const bumpLive =
 		(bstate !== undefined && BUMP_LIVE.has(bstate)) || bumpPending(service);
+	// The newest panel release, while a stage of it is still moving.
+	const releaseLive = followLive(p?.follow ?? null);
+	if (!releaseLive) {
+		releaseFollows.delete(service);
+		releaseGaveUp[service] = false;
+	}
 	if (!stableLive) {
 		follows.delete(service);
 		gaveUp[service] = false;
@@ -286,11 +297,19 @@ function plan(service: string) {
 			bumpTick = true;
 		}
 	}
-	if (!stableTick && !alphaTick && !bumpTick) return;
-	// The stable pace leads. Alpha and bump ticks share one timer at the slower
-	// of their paces.
+	let releaseTick = false;
+	if (releaseLive) {
+		if ((releaseFollows.get(service) ?? 0) >= RELEASE_FOLLOW_MAX) {
+			releaseGaveUp[service] = true;
+		} else {
+			releaseTick = true;
+		}
+	}
+	if (!stableTick && !alphaTick && !bumpTick && !releaseTick) return;
+	// The stable pace leads. Alpha, bump and release ticks share one timer at
+	// the slowest of their paces.
 	const slow = Math.max(
-		alphaTick ? alphaFollowMs : 0,
+		alphaTick || releaseTick ? alphaFollowMs : 0,
 		bumpTick ? bumpFollowMs : 0,
 	);
 	const ms = stableTick ? followMs : slow;
@@ -305,6 +324,9 @@ function plan(service: string) {
 			}
 			if (bumpTick && ms >= bumpFollowMs) {
 				bumpFollows.set(service, (bumpFollows.get(service) ?? 0) + 1);
+			}
+			if (releaseTick && ms >= alphaFollowMs) {
+				releaseFollows.set(service, (releaseFollows.get(service) ?? 0) + 1);
 			}
 			void load(service);
 		}, ms),
@@ -385,6 +407,8 @@ function refresh(service: string) {
 	alphaGaveUp[service] = false;
 	bumpFollows.delete(service);
 	bumpGaveUp[service] = false;
+	releaseFollows.delete(service);
+	releaseGaveUp[service] = false;
 	void load(service, true);
 }
 
@@ -1181,6 +1205,7 @@ const releaseCtl: ReleaseCtl = {
 	gaveUp: (s) => gaveUp[s] === true,
 	alphaGaveUp: (s) => alphaGaveUp[s] === true,
 	bumpGaveUp: (s) => bumpGaveUp[s] === true,
+	followGaveUp: (s) => releaseGaveUp[s] === true,
 	notes: (s) => notes[s] ?? "",
 	setNotes: (s, v) => {
 		notes[s] = v;

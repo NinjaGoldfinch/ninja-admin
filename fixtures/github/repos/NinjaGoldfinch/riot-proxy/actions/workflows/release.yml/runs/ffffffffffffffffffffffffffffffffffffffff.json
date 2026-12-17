@@ -1,0 +1,27 @@
+{
+  "total_count": 2,
+  "workflow_runs": [
+    {
+      "id": 9006,
+      "name": "release",
+      "head_branch": "main",
+      "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+      "path": ".github/workflows/release.yml",
+      "event": "push",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/NinjaGoldfinch/riot-proxy/actions/runs/9006"
+    },
+    {
+      "id": 9007,
+      "name": "release",
+      "head_branch": "v2.14.0",
+      "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+      "path": ".github/workflows/release.yml",
+      "event": "workflow_dispatch",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/NinjaGoldfinch/riot-proxy/actions/runs/9007"
+    }
+  ]
+}

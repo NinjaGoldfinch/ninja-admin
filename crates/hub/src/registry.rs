@@ -60,6 +60,14 @@ pub struct ReleaseConfig {
     /// file changes. An older hub refuses the key.
     #[serde(default)]
     pub bump_files: Vec<crate::bump_edit::BumpFile>,
+    /// The workflow a push of a stable tag runs (P3-04): a bare `*.yml` or
+    /// `*.yaml` file name. The page follows its run. Default `release.yml`.
+    #[serde(default = "default_release_workflow")]
+    pub workflow: String,
+}
+
+fn default_release_workflow() -> String {
+    "release.yml".to_string()
 }
 
 /// The workflow the hub starts to ask for an alpha, and the boolean input
@@ -593,6 +601,13 @@ pub fn validate(services: &[Service]) -> Result<(), String> {
                     ));
                 }
             }
+        }
+        if let Some(r) = s.release.as_ref()
+            && !valid_workflow(&r.workflow)
+        {
+            return Err(format!(
+                "{label}: release.workflow must be a bare .yml or .yaml file name"
+            ));
         }
         if let Some(p) = s.release.as_ref().and_then(|r| r.prerelease.as_ref()) {
             if !valid_workflow(&p.workflow) {

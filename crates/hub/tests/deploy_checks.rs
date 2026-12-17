@@ -201,6 +201,37 @@ fn prod_refused_unless_success() {
     }
 }
 
+/// P3-04, box 2: the page offers "Deploy to production" only after staging
+/// passed. `board.rs` builds each environment's offer by calling this same
+/// `check` with a request like this one (step-up fresh, no break glass), so a
+/// prod offer of a service with staging is refused until the staging smoke of
+/// that version is a success.
+#[test]
+fn prod_offer_waits_for_a_staging_smoke_success_of_that_version() {
+    let s = both();
+    let r = row();
+    let offer = |list: &[ReleaseStatuses]| check(&s, &r, list, &req("prod", V, true, None));
+    for st in [
+        Some(StatusState::Pending),
+        Some(StatusState::Failure),
+        Some(StatusState::Error),
+    ] {
+        assert_eq!(
+            offer(&[rs(V, st, None)]).unwrap_err(),
+            Refusal::NotPassedStaging
+        );
+    }
+    // A success for another version says nothing about this one.
+    assert_eq!(
+        offer(&[rs("v9.9.9", Some(StatusState::Success), None)]).unwrap_err(),
+        Refusal::StatusesUnknown
+    );
+    assert_eq!(
+        gate(offer(&[rs(V, Some(StatusState::Success), None)])),
+        Gate::Passed
+    );
+}
+
 #[test]
 fn prod_with_no_entry_for_the_tag_is_statuses_unknown() {
     let list = vec![rs("v9.9.9", Some(StatusState::Success), None)];

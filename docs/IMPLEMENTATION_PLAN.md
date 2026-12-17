@@ -443,10 +443,32 @@ After: P3-02, O5. Checked by: the gate.
 
 After: P3-03. Checked by: the gate.
 
-- [ ] The page follows the release workflow to the published assets, then the
+- [x] The page follows the release workflow to the published assets, then the
       staging deploy and its smoke result.
-- [ ] "Deploy to production" is offered only after staging passed.
-- [ ] A failed build or smoke test is shown with a link to the run.
+      Proved by the follow tests of `crates/hub/tests/release_flow.rs` (each
+      build state from the recorded run lists, the runs not taken, a draft and a
+      release with no files, staging and smoke from board rows, the stop-reading
+      rule), `crates/hub/tests/github_rest.rs` and `crates/hub/tests/sources.rs`
+      (the run-list read and the release assets), and by the follow tests and
+      pictures of `web/src/lib/releases.test.ts` and
+      `web/src/lib/ReleaseDeploy.screenshot.test.ts` (the re-read at the alpha
+      pace, its stop at 45, build running, staging and smoke passed).
+- [x] "Deploy to production" is offered only after staging passed.
+      Proved by `prod_offer_waits_for_a_staging_smoke_success_of_that_version`
+      in `crates/hub/tests/deploy_checks.rs` (this already held: `not_passed_staging`),
+      with `prod_refused_unless_success` there, the board's offer test in
+      `crates/hub/tests/board.rs` and the 409 of the dispatch route in
+      `crates/hub/tests/dispatch.rs`. The page's production line only reports
+      that offer, and its focus link moves to the Deploy button.
+- [x] A failed build or smoke test is shown with a link to the run.
+      Proved by the failure tests of `crates/hub/tests/release_flow.rs` (build
+      failed, smoke failed and staging failed, each with the run's link, and a
+      smoke failure never read as a build failure) and by the build-failed
+      picture and the link tests of `web/src/lib/ReleaseDeploy.screenshot.test.ts`.
+
+The preview's `follow` object and the page's list are in ARCHITECTURE
+"Following a release (P3-04)". The `release` table's `workflow` key names the
+workflow a stable tag push runs.
 
 ## P3-05 The bump pull request
 

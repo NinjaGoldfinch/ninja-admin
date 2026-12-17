@@ -19,7 +19,7 @@ use hub::signing::SignedTag;
 use hub::sources::SourceError;
 use hub::sources::github::{
     BranchHead, CheckRun, CommitLine, CommitStatus, CommitsSince, CompareStatus, Comparison,
-    FileAt, GhRelease, RefStatuses, StatusState, Tag, TagRef,
+    FileAt, GhRelease, RefStatuses, StatusState, Tag, TagRef, WorkflowRun,
 };
 use hub::sources::github_rest::{
     DispatchError, DispatchRequest, DispatchedRun, RunInfo, TagMade, WriteError, dispatch_body,
@@ -69,6 +69,11 @@ struct Fake {
     dispatches: Mutex<Vec<(String, String, String)>>,
     dispatch_answer: Mutex<Result<DispatchedRun, DispatchError>>,
     run: Mutex<Result<RunInfo, SourceError>>,
+    /// The run list the follow reads (P3-04), and whether that read fails.
+    workflow_runs: Mutex<Vec<WorkflowRun>>,
+    workflow_runs_fail: Mutex<bool>,
+    /// The workflow file name of each run-list read.
+    workflow_seen: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -111,6 +116,9 @@ impl Fake {
                 conclusion: None,
                 head_sha: None,
             })),
+            workflow_runs: Mutex::new(vec![]),
+            workflow_runs_fail: Mutex::new(false),
+            workflow_seen: Mutex::new(vec![]),
         })
     }
     fn log(&self, what: &str) {
@@ -254,6 +262,22 @@ impl Backend for Fake {
     ) -> Fut<'a, Result<Option<GhRelease>, SourceError>> {
         self.log("release_by_tag");
         ready(Ok(self.release.lock().unwrap().clone()))
+    }
+    fn workflow_runs<'a>(
+        &'a self,
+        _: &'a str,
+        workflow: &'a str,
+        _: &'a str,
+    ) -> Fut<'a, Result<Vec<WorkflowRun>, SourceError>> {
+        self.log("workflow_runs");
+        self.workflow_seen
+            .lock()
+            .unwrap()
+            .push(workflow.to_string());
+        if *self.workflow_runs_fail.lock().unwrap() {
+            return ready(Err(SourceError::Unavailable("down".into())));
+        }
+        ready(Ok(self.workflow_runs.lock().unwrap().clone()))
     }
     fn tag_ref<'a>(
         &'a self,
@@ -1247,6 +1271,8 @@ fn gh(tag: &str, body: &str, draft: bool) -> Option<GhRelease> {
         tag_name: tag.into(),
         draft,
         body: body.into(),
+        assets: vec![],
+        assets_cut: false,
     })
 }
 
@@ -2023,4 +2049,590 @@ async fn a_ruleset_refusal_of_the_stable_tag_says_so_in_the_answer_and_the_audit
         r.post(&body(1, "v1.1.0")).await.json(),
         json!({"error": "ref_refused"})
     );
+}
+
+// ---- following a release (P3-04) ----
+
+const FOLLOW_SERVICES: &str = "\n[release_signing]\ntagger_name = \"ninja-admin-hub\"\ntagger_email = \"tagger@example.com\"\n\
+\n[[service]]\nname = \"stg\"\nrepo = \"NinjaGoldfinch/stg\"\nrelease = {}\ndeploy = { workflow = \"deploy.yml\", environments = [\"staging\", \"prod\"] }\n\
+\n[[service]]\nname = \"nostg\"\nrepo = \"NinjaGoldfinch/nostg\"\nrelease = { workflow = \"ci.yml\" }\ndeploy = { workflow = \"deploy.yml\", environments = [\"prod\"] }\n\
+\n[[service]]\nname = \"nodeploy\"\nrepo = \"NinjaGoldfinch/nodeploy\"\nrelease = {}\n";
+
+const TAG: &str = "v2.14.0";
+
+fn riot_fixtures() -> std::path::PathBuf {
+    hub::sources::fake::fixtures_dir().join("github/repos/NinjaGoldfinch/riot-proxy")
+}
+
+/// The recorded run list of one commit.
+fn recorded_runs(commit: &str) -> Vec<WorkflowRun> {
+    let path = riot_fixtures().join(format!("actions/workflows/release.yml/runs/{commit}.json"));
+    hub::sources::github::parse_workflow_runs(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The recorded GitHub release, as the release of `TAG`.
+fn recorded_release(file: &str) -> GhRelease {
+    let path = riot_fixtures().join(format!("releases/tags/{file}.json"));
+    let mut r = hub::sources::github::parse_gh_release(&std::fs::read(path).unwrap()).unwrap();
+    r.tag_name = TAG.to_string();
+    r
+}
+
+impl Rig {
+    async fn follow_named(name: &str) -> Rig {
+        Rig::with(name, true, FOLLOW_SERVICES).await
+    }
+    /// A `tagged` row of `service` for `TAG` at `commit`.
+    fn tagged(&self, service: &str, tag: &str, commit: &str, n: u32) {
+        self.conn()
+            .execute(
+                "INSERT INTO releases (request_id, service, tag, commit_id, state, created_at_ms, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, 'tagged', ?5, ?5)",
+                rusqlite::params![rid(n), service, tag, commit, i64::try_from(T0).unwrap() + i64::from(n)],
+            )
+            .unwrap();
+    }
+    /// The board's stored row of `service`, as the collector writes it.
+    fn board(&self, service: &str, row: &Value) {
+        self.board_text(service, &row.to_string());
+    }
+    fn board_text(&self, service: &str, text: &str) {
+        self.conn()
+            .execute(
+                "INSERT OR REPLACE INTO snapshots (source, key, body, fetched_at_ms) VALUES ('board', ?1, ?2, 1)",
+                rusqlite::params![format!("deploys/{service}"), text],
+            )
+            .unwrap();
+    }
+    async fn follow(&self, service: &str) -> Value {
+        let v = self
+            .get(&format!("?service={service}&fresh=1"))
+            .await
+            .json();
+        v["follow"].clone()
+    }
+}
+
+fn stage(follow: &Value, name: &str) -> Value {
+    follow["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == name)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn states(follow: &Value) -> Vec<(String, String)> {
+    follow["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap().to_string(),
+                s["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn st(follow: &Value, name: &str) -> String {
+    stage(follow, name)["state"]
+        .as_str()
+        .unwrap_or("absent")
+        .to_string()
+}
+
+/// A board row of a service with staging and prod.
+fn board_row(
+    staging: Option<&str>,
+    smoke: Option<&str>,
+    in_progress: Value,
+    prod: Option<&str>,
+    refusal: Option<&str>,
+) -> Value {
+    json!({
+        "service": "stg", "repo": "NinjaGoldfinch/stg",
+        "latest_release": {"tag": TAG, "staging_smoke": smoke},
+        "staging": staging.map(|v| json!({"version": v, "sha": "a1".repeat(20), "smoke": smoke})),
+        "production": prod.map(|v| json!({"version": v, "sha": "a1".repeat(20)})),
+        "in_progress": in_progress,
+        "contract_version": null, "behind": false, "mismatch": false,
+        "offers": [{"environment": "prod", "version": TAG, "refusal": refusal}],
+        "rollback": [],
+    })
+}
+
+fn run_link(service: &str, id: u64) -> String {
+    format!("https://github.com/NinjaGoldfinch/{service}/actions/runs/{id}")
+}
+
+#[tokio::test]
+async fn no_tagged_row_means_no_follow() {
+    let r = Rig::follow_named("follow_none").await;
+    assert_eq!(r.follow("nostg").await, Value::Null);
+    // A row that is not tagged is not followed.
+    r.conn()
+        .execute(
+            "INSERT INTO releases (request_id, service, tag, commit_id, state, created_at_ms, updated_at_ms) \
+             VALUES (?1, 'nostg', ?2, ?3, 'refused', 1, 1)",
+            rusqlite::params![rid(1), TAG, "d".repeat(40)],
+        )
+        .unwrap();
+    assert_eq!(r.follow("nostg").await, Value::Null);
+    assert_eq!(r.fake.count("workflow_runs"), 0);
+}
+
+#[tokio::test]
+async fn each_build_state_comes_from_its_recorded_run_list() {
+    let r = Rig::follow_named("follow_build").await;
+    r.tagged("nostg", TAG, &"a".repeat(40), 1);
+    // A service with no staging: the build follows the run exactly.
+    for (sha, state, link) in [
+        ("a", "not_found_yet", None),
+        ("b", "queued", None),
+        ("c", "running", None),
+        ("d", "success", None),
+        ("e", "failed", Some(run_link("nostg", 9005))),
+    ] {
+        let c = sha.repeat(40);
+        r.conn()
+            .execute("UPDATE releases SET commit_id = ?1", [&c])
+            .unwrap();
+        *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+        let f = r.follow("nostg").await;
+        assert_eq!(f["tag"], TAG);
+        assert_eq!(f["commit"], c);
+        let b = stage(&f, "build");
+        assert_eq!(b["state"], state, "{sha}");
+        assert_eq!(
+            b.get("run_url").and_then(Value::as_str).map(str::to_string),
+            link
+        );
+    }
+    // No staging, no smoke: build, published and production only.
+    let f = r.follow("nostg").await;
+    let names: Vec<String> = states(&f).into_iter().map(|s| s.0).collect();
+    assert_eq!(names, ["build", "published", "production"]);
+}
+
+#[tokio::test]
+async fn the_release_workflow_that_is_read_is_the_configured_one() {
+    // The release table's `workflow` reaches the backend as given.
+    let r = Rig::follow_named("follow_workflow").await;
+    let c = "d".repeat(40);
+    r.tagged("nostg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    assert_eq!(st(&r.follow("nostg").await, "build"), "success");
+    assert_eq!(r.fake.count("workflow_runs"), 1);
+    // `nostg` sets `ci.yml`; `stg` leaves the default.
+    r.tagged("stg", TAG, &c, 2);
+    r.follow("stg").await;
+    assert_eq!(
+        *r.fake.workflow_seen.lock().unwrap(),
+        ["ci.yml", "release.yml"]
+    );
+}
+
+#[tokio::test]
+async fn a_run_of_another_branch_or_event_is_not_taken_and_the_highest_id_is() {
+    let r = Rig::follow_named("follow_pick").await;
+    let f40 = "f".repeat(40);
+    r.tagged("nostg", TAG, &f40, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&f40);
+    // Same commit, but one run is on `main` and the other is a dispatch.
+    assert_eq!(st(&r.follow("nostg").await, "build"), "not_found_yet");
+    // A run of another commit in the list is not taken either.
+    let mut other = recorded_runs(&"d".repeat(40));
+    other[0].head_sha = "9".repeat(40);
+    other[0].head_branch = Some(TAG.into());
+    *r.fake.workflow_runs.lock().unwrap() = other;
+    assert_eq!(st(&r.follow("nostg").await, "build"), "not_found_yet");
+    // Two runs of one commit: the higher id (here the later failure).
+    let one = "1".repeat(40);
+    r.conn()
+        .execute("UPDATE releases SET commit_id = ?1", [&one])
+        .unwrap();
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&one);
+    let b = stage(&r.follow("nostg").await, "build");
+    assert_eq!(b["state"], "failed");
+    assert_eq!(b["run_url"], run_link("nostg", 9102));
+    // A SHA-256 commit matches by its 64 characters.
+    let long = "2".repeat(64);
+    r.conn()
+        .execute("UPDATE releases SET commit_id = ?1", [&long])
+        .unwrap();
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&long);
+    assert_eq!(st(&r.follow("nostg").await, "build"), "success");
+    // A 64-hex run does not match a 40-hex row.
+    r.conn()
+        .execute("UPDATE releases SET commit_id = ?1", ["2".repeat(40)])
+        .unwrap();
+    assert_eq!(st(&r.follow("nostg").await, "build"), "not_found_yet");
+}
+
+#[tokio::test]
+async fn a_draft_release_and_one_with_no_assets_are_not_published() {
+    let r = Rig::follow_named("follow_published").await;
+    let c = "c".repeat(40);
+    r.tagged("nostg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    // No release yet.
+    assert_eq!(st(&r.follow("nostg").await, "published"), "not_found_yet");
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0-draft"));
+    assert_eq!(st(&r.follow("nostg").await, "published"), "draft");
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0-bare"));
+    assert_eq!(st(&r.follow("nostg").await, "published"), "no_assets");
+    // A release of another tag is not this one.
+    let mut other = recorded_release("v2.14.0");
+    other.tag_name = "v9.9.9".into();
+    *r.fake.release.lock().unwrap() = Some(other);
+    assert_eq!(st(&r.follow("nostg").await, "published"), "not_found_yet");
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    let p = stage(&r.follow("nostg").await, "published");
+    assert_eq!(p["state"], "published");
+    assert_eq!(
+        p["files"],
+        json!([
+            "riot-proxy-linux-amd64",
+            "riot-proxy-linux-arm64",
+            "sha256sums"
+        ])
+    );
+    assert_eq!(p["files_cut"], false);
+}
+
+#[tokio::test]
+async fn a_failed_read_is_unknown_and_never_fails_the_preview() {
+    let r = Rig::follow_named("follow_unknown").await;
+    r.tagged("nostg", TAG, &"d".repeat(40), 1);
+    *r.fake.workflow_runs_fail.lock().unwrap() = true;
+    let reply = r.get("?service=nostg&fresh=1").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let f = reply.json()["follow"].clone();
+    assert_eq!(st(&f, "build"), "unknown");
+    // A service whose backend reads no run lists is the same.
+    assert_eq!(st(&f, "published"), "not_found_yet");
+}
+
+#[tokio::test]
+async fn a_service_without_staging_has_production_ready_from_its_offer() {
+    let r = Rig::follow_named("follow_nostg_prod").await;
+    let c = "d".repeat(40);
+    r.tagged("nostg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    // The board's row has no offer for this tag yet: production waits.
+    let f = r.follow("nostg").await;
+    assert_eq!(st(&f, "production"), "waiting");
+    // A body that does not parse is unknown, not guessed.
+    r.board_text("nostg", "not json");
+    assert_eq!(st(&r.follow("nostg").await, "production"), "unknown");
+    let mut row = board_row(None, None, json!([]), None, None);
+    row["offers"] = json!([{"environment": "prod", "version": TAG, "refusal": null}]);
+    r.board("nostg", &row);
+    let f = r.follow("nostg").await;
+    assert_eq!(
+        states(&f),
+        [
+            ("build".to_string(), "success".to_string()),
+            ("published".to_string(), "published".to_string()),
+            ("production".to_string(), "ready".to_string()),
+        ]
+    );
+    // An offer for another version is not this release's: the board has not
+    // caught up, so production waits (and the page keeps reading).
+    row["offers"] = json!([{"environment": "prod", "version": "v1.0.0", "refusal": null}]);
+    r.board("nostg", &row);
+    assert_eq!(st(&r.follow("nostg").await, "production"), "waiting");
+    // Live already.
+    row["production"] = json!({"version": TAG, "sha": "a1".repeat(20)});
+    r.board("nostg", &row);
+    assert_eq!(st(&r.follow("nostg").await, "production"), "live");
+    // A service with no deploy table has no production stage.
+    r.tagged("nodeploy", TAG, &c, 2);
+    let f = r.follow("nodeploy").await;
+    assert_eq!(st(&f, "production"), "absent");
+}
+
+#[tokio::test]
+async fn a_service_with_no_staging_shows_a_failed_run_after_publication_as_build_failed() {
+    let r = Rig::follow_named("follow_nostg_failed").await;
+    let c = "e".repeat(40);
+    r.tagged("nostg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    let f = r.follow("nostg").await;
+    let b = stage(&f, "build");
+    assert_eq!(b["state"], "failed");
+    assert_eq!(b["run_url"], run_link("nostg", 9005));
+    // The release is out and stays shown as published.
+    assert_eq!(st(&f, "published"), "published");
+}
+
+fn running_run(r: &Rig, commit: &str, conclusion: Option<&str>) {
+    let mut runs = recorded_runs(&"c".repeat(40));
+    runs[0].head_sha = commit.to_string();
+    if let Some(c) = conclusion {
+        runs[0].status = "completed".into();
+        runs[0].conclusion = Some(c.into());
+    }
+    *r.fake.workflow_runs.lock().unwrap() = runs;
+}
+
+#[tokio::test]
+async fn with_staging_the_run_after_publication_belongs_to_staging() {
+    let r = Rig::follow_named("follow_staging").await;
+    let c = "c".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    running_run(&r, &c, None);
+    // Published, the run still running, staging deploying.
+    r.board(
+        "stg",
+        &board_row(
+            None,
+            None,
+            json!([{"environment": "staging", "version": TAG, "state": "in_progress"}]),
+            None,
+            Some("not_passed_staging"),
+        ),
+    );
+    let f = r.follow("stg").await;
+    assert_eq!(
+        states(&f),
+        [
+            ("build".into(), "success".into()),
+            ("published".into(), "published".into()),
+            ("staging".into(), "deploying".into()),
+            ("smoke".into(), "waiting".into()),
+            ("production".into(), "refused".into()),
+        ]
+    );
+    assert_eq!(stage(&f, "staging")["version"], TAG);
+    assert_eq!(stage(&f, "production")["refusal"], "not_passed_staging");
+    // Before publication the build follows the run.
+    *r.fake.release.lock().unwrap() = None;
+    assert_eq!(st(&r.follow("stg").await, "build"), "running");
+}
+
+#[tokio::test]
+async fn a_failed_smoke_reads_as_smoke_failed_never_as_build_failed() {
+    let r = Rig::follow_named("follow_smoke_failed").await;
+    let c = "c".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    running_run(&r, &c, Some("failure"));
+    r.board(
+        "stg",
+        &board_row(
+            Some(TAG),
+            Some("failure"),
+            json!([]),
+            None,
+            Some("not_passed_staging"),
+        ),
+    );
+    let f = r.follow("stg").await;
+    assert_eq!(st(&f, "build"), "success");
+    assert_eq!(st(&f, "staging"), "live");
+    let s = stage(&f, "smoke");
+    assert_eq!(s["state"], "failed");
+    assert_eq!(s["run_url"], run_link("stg", 9003));
+    // The refusal of production is an answer of its own and is kept.
+    assert_eq!(st(&f, "production"), "refused");
+    // An error status is a failure too.
+    r.board(
+        "stg",
+        &board_row(
+            Some(TAG),
+            Some("error"),
+            json!([]),
+            None,
+            Some("not_passed_staging"),
+        ),
+    );
+    assert_eq!(st(&r.follow("stg").await, "smoke"), "failed");
+}
+
+#[tokio::test]
+async fn a_failed_run_with_staging_not_live_reads_as_staging_failed() {
+    let r = Rig::follow_named("follow_staging_failed").await;
+    let c = "c".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    running_run(&r, &c, Some("failure"));
+    r.board("stg", &board_row(None, None, json!([]), None, None));
+    let f = r.follow("stg").await;
+    assert_eq!(st(&f, "build"), "success");
+    let s = stage(&f, "staging");
+    assert_eq!(s["state"], "failed");
+    assert_eq!(s["run_url"], run_link("stg", 9003));
+    // After the failure, what has no final answer is skipped.
+    assert_eq!(st(&f, "smoke"), "skipped");
+    assert_eq!(st(&f, "production"), "skipped");
+    assert_eq!(st(&f, "published"), "published");
+}
+
+#[tokio::test]
+async fn a_failed_run_with_staging_live_and_smoke_passed_is_a_build_failure() {
+    // For example the step that adds the macOS file after staging.
+    let r = Rig::follow_named("follow_late_failure").await;
+    let c = "c".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    running_run(&r, &c, Some("failure"));
+    r.board(
+        "stg",
+        &board_row(Some(TAG), Some("success"), json!([]), None, None),
+    );
+    let f = r.follow("stg").await;
+    let b = stage(&f, "build");
+    assert_eq!(b["state"], "failed");
+    assert_eq!(b["run_url"], run_link("stg", 9003));
+    assert_eq!(st(&f, "staging"), "live");
+    assert_eq!(st(&f, "smoke"), "passed");
+    assert_eq!(st(&f, "published"), "published");
+    // Production is not offered after a failure in the run.
+    assert_eq!(st(&f, "production"), "skipped");
+}
+
+#[tokio::test]
+async fn a_run_that_fails_before_publication_skips_everything_after_it() {
+    let r = Rig::follow_named("follow_early_failure").await;
+    let c = "e".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    r.board("stg", &board_row(None, None, json!([]), None, None));
+    let f = r.follow("stg").await;
+    assert_eq!(
+        states(&f),
+        [
+            ("build".into(), "failed".into()),
+            ("published".into(), "skipped".into()),
+            ("staging".into(), "skipped".into()),
+            ("smoke".into(), "skipped".into()),
+            ("production".into(), "skipped".into()),
+        ]
+    );
+    assert_eq!(stage(&f, "build")["run_url"], run_link("stg", 9005));
+    assert!(stage(&f, "published").get("files").is_none());
+}
+
+#[tokio::test]
+async fn staging_smoke_and_production_ready_come_from_the_board() {
+    let r = Rig::follow_named("follow_all_passed").await;
+    let c = "d".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    // Smoke pending is "running"; smoke from the staging entry when the
+    // latest release is another tag.
+    let mut row = board_row(
+        Some(TAG),
+        Some("pending"),
+        json!([]),
+        None,
+        Some("not_passed_staging"),
+    );
+    r.board("stg", &row);
+    assert_eq!(st(&r.follow("stg").await, "smoke"), "running");
+    row["latest_release"] = json!({"tag": "v9.0.0", "staging_smoke": "failure"});
+    row["staging"]["smoke"] = json!("success");
+    r.board("stg", &row);
+    assert_eq!(st(&r.follow("stg").await, "smoke"), "passed");
+    row["staging"]["smoke"] = json!("something-new");
+    r.board("stg", &row);
+    // A status the hub does not know does not parse: nothing is guessed.
+    let f = r.follow("stg").await;
+    assert_eq!(
+        (st(&f, "staging"), st(&f, "smoke"), st(&f, "production")),
+        ("unknown".into(), "unknown".into(), "unknown".into())
+    );
+    let row = board_row(Some(TAG), Some("success"), json!([]), None, None);
+    r.board("stg", &row);
+    let f = r.follow("stg").await;
+    assert_eq!(
+        states(&f),
+        [
+            ("build".into(), "success".into()),
+            ("published".into(), "published".into()),
+            ("staging".into(), "live".into()),
+            ("smoke".into(), "passed".into()),
+            ("production".into(), "ready".into()),
+        ]
+    );
+    // A refusal name the hub does not know is unknown; a known one is kept.
+    let row = board_row(Some(TAG), Some("success"), json!([]), None, Some("made_up"));
+    r.board("stg", &row);
+    assert_eq!(st(&r.follow("stg").await, "production"), "unknown");
+    // A body that is not JSON at all gives unknown, never an error.
+    r.board_text("stg", "not json");
+    let reply = r.get("?service=stg&fresh=1").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let f = reply.json()["follow"].clone();
+    assert_eq!(
+        (st(&f, "staging"), st(&f, "smoke"), st(&f, "production")),
+        ("unknown".into(), "unknown".into(), "unknown".into())
+    );
+}
+
+#[tokio::test]
+async fn once_the_release_is_final_the_follow_makes_no_more_reads() {
+    let r = Rig::follow_named("follow_stop").await;
+    let c = "d".repeat(40);
+    r.tagged("nostg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    let first = r.follow("nostg").await;
+    let second = r.follow("nostg").await;
+    assert_eq!(first, second);
+    assert_eq!(st(&second, "build"), "success");
+    assert_eq!(
+        stage(&second, "published")["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(r.fake.count("workflow_runs"), 1);
+    assert_eq!(r.fake.count("release_by_tag"), 1);
+    // A newer tag is read again, and replaces the entry.
+    r.tagged("nostg", "v2.15.0", &"b".repeat(40), 2);
+    let f = r.follow("nostg").await;
+    assert_eq!(f["tag"], "v2.15.0");
+    assert_eq!(r.fake.count("workflow_runs"), 2);
+}
+
+#[tokio::test]
+async fn a_failure_is_never_final_so_a_rerun_shows_on_the_next_preview() {
+    let r = Rig::follow_named("follow_rerun").await;
+    let c = "e".repeat(40);
+    r.tagged("nostg", TAG, &c, 1);
+    *r.fake.workflow_runs.lock().unwrap() = recorded_runs(&c);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    assert_eq!(st(&r.follow("nostg").await, "build"), "failed");
+    assert_eq!(st(&r.follow("nostg").await, "build"), "failed");
+    assert_eq!(r.fake.count("workflow_runs"), 2);
+    assert_eq!(r.fake.count("release_by_tag"), 2);
+    // The same run id, re-run and now green.
+    let mut runs = recorded_runs(&c);
+    runs[0].conclusion = Some("success".into());
+    *r.fake.workflow_runs.lock().unwrap() = runs;
+    assert_eq!(st(&r.follow("nostg").await, "build"), "success");
+    assert_eq!(st(&r.follow("nostg").await, "build"), "success");
+    assert_eq!(r.fake.count("workflow_runs"), 3);
+}
+
+#[tokio::test]
+async fn a_release_that_is_published_but_whose_run_is_not_done_is_read_again() {
+    let r = Rig::follow_named("follow_not_final").await;
+    let c = "c".repeat(40);
+    r.tagged("stg", TAG, &c, 1);
+    *r.fake.release.lock().unwrap() = Some(recorded_release("v2.14.0"));
+    running_run(&r, &c, None);
+    r.follow("stg").await;
+    r.follow("stg").await;
+    assert_eq!(r.fake.count("workflow_runs"), 2);
 }

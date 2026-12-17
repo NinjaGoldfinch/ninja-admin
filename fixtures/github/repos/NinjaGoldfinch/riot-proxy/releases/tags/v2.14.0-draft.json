@@ -1,0 +1,24 @@
+{
+  "id": 555002,
+  "tag_name": "v2.14.0-draft",
+  "draft": true,
+  "prerelease": false,
+  "body": "Generated notes",
+  "assets": [
+    {
+      "id": 1,
+      "name": "riot-proxy-linux-amd64",
+      "size": 1
+    },
+    {
+      "id": 2,
+      "name": "riot-proxy-linux-arm64",
+      "size": 1
+    },
+    {
+      "id": 3,
+      "name": "sha256sums",
+      "size": 1
+    }
+  ]
+}

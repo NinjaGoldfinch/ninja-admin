@@ -927,3 +927,113 @@ async fn a_shared_transport_answers_the_same_as_the_plain_one() {
     assert_eq!(plain, shared);
     assert_eq!(mem.seen(), [first, first]);
 }
+
+// ---- the follow's reads (P3-04) ----
+
+#[tokio::test]
+async fn the_run_list_of_a_pushed_commit_is_one_fixed_path_and_is_parsed() {
+    let sha = "d".repeat(40);
+    let path = format!(
+        "/repos/o/r/actions/workflows/release.yml/runs?event=push&head_sha={sha}&per_page=20"
+    );
+    let body = fixture(&format!(
+        "repos/NinjaGoldfinch/riot-proxy/actions/workflows/release.yml/runs/{sha}.json"
+    ));
+    let mem = Mem::routes(vec![(path.as_str(), reply(200, body))]);
+    let runs = client(&mem)
+        .workflow_runs("o/r", "release.yml", &sha)
+        .await
+        .unwrap();
+    assert_eq!(mem.seen(), [path]);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        (
+            runs[0].id,
+            runs[0].event.as_str(),
+            runs[0].head_branch.as_deref()
+        ),
+        (9004, "push", Some("v2.14.0"))
+    );
+}
+
+#[tokio::test]
+async fn a_run_list_with_a_bad_name_or_commit_is_refused_before_any_request() {
+    let mem = Mem::one(reply(200, r#"{"workflow_runs":[]}"#));
+    let c = client(&mem);
+    let sha = "a".repeat(40);
+    for (repo, wf, commit) in [
+        ("o/r", "../x.yml", sha.as_str()),
+        ("o/r", "x.sh", sha.as_str()),
+        ("o/r", ".yml", sha.as_str()),
+        ("o/r", "a/b.yml", sha.as_str()),
+        ("o/r", "release.yml", "abc"),
+        ("o/r", "release.yml", "main"),
+        ("o", "release.yml", sha.as_str()),
+    ] {
+        assert!(
+            c.workflow_runs(repo, wf, commit).await.is_err(),
+            "{wf} {commit}"
+        );
+    }
+    assert!(mem.seen().is_empty());
+    // A 64-character id is a full commit id too.
+    let long = "2".repeat(64);
+    assert!(c.workflow_runs("o/r", "ci.yaml", &long).await.is_ok());
+}
+
+#[test]
+fn run_lists_drop_entries_without_an_id() {
+    use hub::sources::github::parse_workflow_runs;
+    let runs = parse_workflow_runs(
+        br#"{"workflow_runs":[{"status":"queued"},{"id":5,"status":"queued","conclusion":null,"event":"push","head_sha":"x","head_branch":null}]}"#,
+    )
+    .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, 5);
+    assert_eq!(runs[0].conclusion, None);
+    assert_eq!(runs[0].head_branch, None);
+    assert!(parse_workflow_runs(b"{}").is_err());
+    assert!(parse_workflow_runs(b"[]").is_err());
+}
+
+#[test]
+fn release_assets_are_names_only_cut_at_twenty() {
+    use hub::sources::github::parse_gh_release;
+    let root = hub::sources::fake::fixtures_dir().join("github/repos/NinjaGoldfinch/riot-proxy");
+    let read = |rel: &str| fs::read(root.join(rel)).unwrap();
+    let ok = parse_gh_release(&read("releases/tags/v2.14.0.json")).unwrap();
+    assert_eq!(ok.assets.len(), 3);
+    assert!(!ok.assets_cut && !ok.draft);
+    assert!(
+        parse_gh_release(&read("releases/tags/v2.14.0-draft.json"))
+            .unwrap()
+            .draft
+    );
+    assert!(
+        parse_gh_release(&read("releases/tags/v2.14.0-bare.json"))
+            .unwrap()
+            .assets
+            .is_empty()
+    );
+    // No `assets` key at all is none.
+    assert!(
+        parse_gh_release(br#"{"id":1,"tag_name":"v1","draft":false}"#)
+            .unwrap()
+            .assets
+            .is_empty()
+    );
+    let many: Vec<String> = (0..25).map(|i| format!(r#"{{"name":"f{i}"}}"#)).collect();
+    let body = format!(
+        r#"{{"id":1,"tag_name":"v1","draft":false,"assets":[{}]}}"#,
+        many.join(",")
+    );
+    let r = parse_gh_release(body.as_bytes()).unwrap();
+    assert_eq!(r.assets.len(), 20);
+    assert!(r.assets_cut);
+    let long = format!(
+        r#"{{"id":1,"tag_name":"v1","draft":false,"assets":[{{"name":"{}"}}]}}"#,
+        "n".repeat(300)
+    );
+    let r = parse_gh_release(long.as_bytes()).unwrap();
+    assert_eq!(r.assets[0].chars().count(), 100);
+}

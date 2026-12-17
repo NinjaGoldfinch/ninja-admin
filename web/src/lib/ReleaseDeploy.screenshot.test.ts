@@ -4236,4 +4236,225 @@ describe("the releases cases and the page", () => {
 		await expect.poll(attempt).toContain("tag created on GitHub");
 		expect(h.posts().length).toBe(1);
 	});
+
+	// ---- following a release (P3-04) ----
+
+	const FOLLOW = (stages: [string, string, Record<string, unknown>?][]) => ({
+		tag: "v0.4.1",
+		commit: COMMIT,
+		stages: stages.map(([name, state, extra]) => ({ name, state, ...extra })),
+	});
+	const RUN_URL = "https://github.com/o/ninja-admin/actions/runs/9005";
+	const RUNNING = FOLLOW([
+		["build", "running"],
+		["published", "not_found_yet"],
+		["production", "unknown"],
+	]);
+	const READY = FOLLOW([
+		["build", "success"],
+		[
+			"published",
+			"published",
+			{ files: ["a.tar.gz", "b.tar.gz", "SHA256SUMS"] },
+		],
+		["staging", "live", { version: "v0.4.1" }],
+		["smoke", "passed"],
+		["production", "ready", { version: "v0.4.1" }],
+	]);
+	const withFollow = (f: unknown) => ok(pv("ninja-admin", { follow: f }));
+	const followBoard = () =>
+		board("ninja-admin", {
+			latest_release: { tag: "v0.4.1", staging_smoke: "success" },
+			offers: [{ environment: "prod", version: "v0.4.1", refusal: null }],
+		});
+	const followList = () => card()?.querySelector("[data-follow]");
+	const previewReads = (h: ReturnType<typeof hub>) =>
+		h.paths().filter((p) => p.startsWith("/api/releases?service="));
+
+	test("the follow shows each stage as a fixed line, in the hub's order", async () => {
+		const h = hub({ "ninja-admin": [withFollow(READY)] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		expect(
+			[...(followList()?.querySelectorAll("li") ?? [])].map((li) => txt(li)),
+		).toEqual([
+			"Build: success",
+			"Published: 3 files",
+			"Staging: v0.4.1 live",
+			"Smoke: passed",
+			"Production: ready to deploy",
+		]);
+	});
+
+	test("no follow is shown when the hub sends none", async () => {
+		const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] });
+		await setup(h.f, { items: [followBoard()] });
+		expect(followList()).toBeNull();
+	});
+
+	test("the follow is read again at the alpha pace until nothing is live, and never fresh", async () => {
+		const h = hub({
+			"ninja-admin": [
+				withFollow(RUNNING),
+				withFollow(RUNNING),
+				withFollow(READY),
+			],
+		});
+		await setup(h.f, { items: [followBoard()], alphaFollowMs: 5 });
+		await expect.poll(() => h.gets("ninja-admin")).toBe(3);
+		await expect
+			.poll(() => txt(followList()?.querySelector("li")))
+			.toBe("Build: success");
+		await wait(60);
+		expect(h.gets("ninja-admin")).toBe(3);
+		expect(previewReads(h).every((p) => !p.includes("fresh"))).toBe(true);
+	});
+
+	test("a follow at the default pace does not re-read soon", async () => {
+		const h = hub({ "ninja-admin": [withFollow(RUNNING)] });
+		await setup(h.f, { items: [followBoard()] });
+		await wait(80);
+		expect(h.gets("ninja-admin")).toBe(1);
+	});
+
+	test("the follow asks for Refresh after 45 re-reads, and Refresh starts it again", async () => {
+		const h = hub({ "ninja-admin": [withFollow(RUNNING)] });
+		await setup(h.f, { items: [followBoard()], alphaFollowMs: 2 });
+		await expect
+			.poll(() => card()?.querySelector("[data-follow-waiting]"), {
+				timeout: 5000,
+			})
+			.not.toBeNull();
+		expect(txt(card()?.querySelector("[data-follow-waiting]"))).toContain(
+			"Press Refresh",
+		);
+		expect(h.gets("ninja-admin")).toBe(46);
+		await wait(60);
+		expect(h.gets("ninja-admin")).toBe(46);
+		button(card(), "Refresh")?.click();
+		await expect.poll(() => h.gets("ninja-admin")).toBeGreaterThan(47);
+	});
+
+	test("the follow keeps reading while production waits for the board", async () => {
+		const lagging = FOLLOW([
+			["build", "success"],
+			["published", "published", { files: ["a"] }],
+			["production", "waiting"],
+		]);
+		const h = hub({
+			"ninja-admin": [
+				withFollow(lagging),
+				withFollow(lagging),
+				withFollow(READY),
+			],
+		});
+		await setup(h.f, { items: [followBoard()], alphaFollowMs: 5 });
+		await expect.poll(() => h.gets("ninja-admin")).toBe(3);
+		await expect
+			.poll(() => txt(followList()?.querySelector("li:last-child")))
+			.toBe("Production: ready to deploy");
+		await wait(60);
+		expect(h.gets("ninja-admin")).toBe(3);
+	});
+
+	test("a stage that is final or failed does not keep the follow reading", async () => {
+		const failed = FOLLOW([
+			["build", "failed", { run_url: RUN_URL }],
+			["published", "skipped"],
+			["production", "skipped"],
+		]);
+		const h = hub({ "ninja-admin": [withFollow(failed)] });
+		await setup(h.f, { items: [followBoard()], alphaFollowMs: 5 });
+		await wait(60);
+		expect(h.gets("ninja-admin")).toBe(1);
+	});
+
+	test("Production: ready to deploy moves focus to the prod Deploy button", async () => {
+		const h = hub({ "ninja-admin": [withFollow(READY)] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		const go = card()?.querySelector("[data-follow-deploy]") as HTMLElement;
+		expect(txt(go)).toBe("Production: ready to deploy");
+		const target = document.getElementById("deploy-ninja-admin-prod");
+		expect(target).not.toBeNull();
+		go.click();
+		expect(document.activeElement).toBe(target);
+	});
+
+	test("a failed stage shows its text and a link to the run, only when the link is the run's", async () => {
+		const failed = (url: string | null) =>
+			FOLLOW([
+				["build", "failed", url === null ? {} : { run_url: url }],
+				["published", "skipped"],
+			]);
+		const h = hub({ "ninja-admin": [withFollow(failed(RUN_URL))] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		const a = followList()?.querySelector("[data-follow-run]");
+		expect(txt(a)).toBe("Open the run");
+		expect(a?.getAttribute("href")).toBe(RUN_URL);
+		expect(txt(followList()?.querySelector("li"))).toContain("Build failed");
+		cleanup?.();
+		cleanup = undefined;
+		document.body.innerHTML = "";
+		// A link to another repository, or none, is not shown.
+		for (const url of [
+			"https://evil.example/o/ninja-admin/actions/runs/1",
+			"https://github.com/o/other/actions/runs/1",
+			null,
+		]) {
+			const g = hub({ "ninja-admin": [withFollow(failed(url))] });
+			await setup(g.f, { items: [followBoard()] });
+			await expect.poll(followList).not.toBeNull();
+			expect(followList()?.querySelector("[data-follow-run]")).toBeNull();
+			(cleanup as (() => void) | undefined)?.();
+			cleanup = undefined;
+			document.body.innerHTML = "";
+		}
+	});
+
+	test("a smoke failure reads as Smoke failed with its link, and a refusal is named", async () => {
+		const f = FOLLOW([
+			["build", "success"],
+			["published", "published", { files: ["a"] }],
+			["staging", "live", { version: "v0.4.1" }],
+			["smoke", "failed", { run_url: RUN_URL }],
+			["production", "refused", { refusal: "not_passed_staging" }],
+		]);
+		const h = hub({ "ninja-admin": [withFollow(f)] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		const lines = [...(followList()?.querySelectorAll("li") ?? [])].map((li) =>
+			txt(li),
+		);
+		expect(lines[1]).toBe("Published: 1 file");
+		expect(lines[3]).toBe("Smoke failed Open the run");
+		expect(lines[4]).toContain("Production: not offered");
+	});
+
+	test("the build running looks right", async () => {
+		const h = hub({ "ninja-admin": [withFollow(RUNNING)] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		await shot("ship-releases-follow-running", 1000);
+	});
+
+	test("the build failed with its link looks right", async () => {
+		const failed = FOLLOW([
+			["build", "failed", { run_url: RUN_URL }],
+			["published", "skipped"],
+			["production", "skipped"],
+		]);
+		const h = hub({ "ninja-admin": [withFollow(failed)] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		await shot("ship-releases-follow-failed", 1000);
+	});
+
+	test("staging live, smoke passed and production ready looks right", async () => {
+		const h = hub({ "ninja-admin": [withFollow(READY)] });
+		await setup(h.f, { items: [followBoard()] });
+		await expect.poll(followList).not.toBeNull();
+		await shot("ship-releases-follow-ready", 1000);
+	});
 });

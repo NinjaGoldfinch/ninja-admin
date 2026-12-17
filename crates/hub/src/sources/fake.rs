@@ -21,9 +21,10 @@ use contract::{Manifest, Metrics, Status};
 use super::SourceError;
 use super::cloudflare::{Cloudflare, GraphqlAnswer, GraphqlRequest, parse_graphql_answer};
 use super::github::{
-    BranchHead, BranchRef, CommitTree, CommitsSince, GhRelease, PullState, TagRef,
+    BranchHead, BranchRef, CommitTree, CommitsSince, GhRelease, PullState, TagRef, WorkflowRun,
     parse_branch_commit, parse_branch_ref, parse_commit_tree, parse_commits_since,
     parse_default_branch, parse_file_contents_max, parse_gh_release, parse_pull, parse_tag_ref,
+    parse_workflow_runs,
 };
 use super::github::{
     CheckRun, CiState, Comparison, Deployment, DeploymentStatus, FileAt, GitHub, Job, PullRequest,
@@ -276,6 +277,20 @@ impl ReleaseReads for FakeGitHub {
         {
             Some(body) => parse_gh_release(&body).map(Some),
             None => Ok(None),
+        }
+    }
+
+    async fn workflow_runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        commit: &str,
+    ) -> Result<Vec<WorkflowRun>, SourceError> {
+        super::github_rest::workflow_runs_path(repo, workflow, commit)?;
+        let rel = format!("repos/{repo}/actions/workflows/{workflow}/runs/{commit}.json");
+        match self.source.body(&rel)? {
+            Some(body) => parse_workflow_runs(&body),
+            None => Ok(Vec::new()),
         }
     }
 

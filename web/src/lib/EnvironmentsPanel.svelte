@@ -12,6 +12,7 @@ import {
 	runText,
 } from "./deploys";
 import { type EnvCtl, NO_ENVIRONMENTS_TEXT } from "./releaseDeploy";
+import { deployButtonId } from "./releases";
 import { BUTTON_CLASS } from "./signin";
 
 // The environments of one service: what the Deploys row showed, moved. It
@@ -70,6 +71,7 @@ const label = (env: Offer["environment"]) =>
 			</p>
 			<div class="flex flex-wrap items-center gap-3">
 				<button
+					id={deployButtonId(r.service, o.environment)}
 					type="button"
 					class={BUTTON_CLASS}
 					disabled={off !== null}

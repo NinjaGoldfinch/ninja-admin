@@ -122,6 +122,15 @@ pub trait ReleaseReads {
         repo: &str,
         tag: &str,
     ) -> impl Future<Output = Result<Option<GhRelease>, SourceError>> + Send;
+    /// The runs of one workflow file made by a push of one commit
+    /// (`GET /repos/{o}/{r}/actions/workflows/{workflow}/runs?event=push&head_sha={commit}&per_page=20`).
+    /// `commit` is a full commit id. The caller picks the run it wants.
+    fn workflow_runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        commit: &str,
+    ) -> impl Future<Output = Result<Vec<WorkflowRun>, SourceError>> + Send;
     /// The ref of a tag (`GET /repos/{o}/{r}/git/ref/tags/{tag}`); a 404 is
     /// `None`.
     fn tag_ref(
@@ -900,6 +909,56 @@ pub struct GhRelease {
     pub tag_name: String,
     pub draft: bool,
     pub body: String,
+    /// The names of the assets, at most [`ASSETS_MAX`], each cut with
+    /// [`clean_text`].
+    pub assets: Vec<String>,
+    /// Whether there were more assets than [`ASSETS_MAX`].
+    pub assets_cut: bool,
+}
+
+/// The most asset names kept from one release.
+pub const ASSETS_MAX: usize = 20;
+/// The most characters kept of one asset name.
+pub const ASSET_NAME_MAX: usize = 100;
+
+/// One run of a workflow, as far as the release follower reads it. The link is
+/// made from the id, never taken from GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRun {
+    pub id: u64,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub event: String,
+    pub head_sha: String,
+    pub head_branch: Option<String>,
+}
+
+/// Parses `GET /repos/{o}/{r}/actions/workflows/{workflow}/runs`. An entry
+/// without an id is dropped.
+pub fn parse_workflow_runs(body: &[u8]) -> Result<Vec<WorkflowRun>, SourceError> {
+    let v: serde_json::Value = from_body("workflow runs", body)?;
+    let list = v
+        .get("workflow_runs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| SourceError::Malformed("workflow runs: no list".into()))?;
+    let text = |r: &serde_json::Value, k: &str| {
+        r.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(|t| clean_text(t, ASSET_NAME_MAX).0)
+    };
+    Ok(list
+        .iter()
+        .filter_map(|r| {
+            Some(WorkflowRun {
+                id: r.get("id").and_then(serde_json::Value::as_u64)?,
+                status: text(r, "status").unwrap_or_default(),
+                conclusion: text(r, "conclusion"),
+                event: text(r, "event").unwrap_or_default(),
+                head_sha: text(r, "head_sha").unwrap_or_default(),
+                head_branch: text(r, "head_branch"),
+            })
+        })
+        .collect())
 }
 
 // Not derived: the body is text of the owner's and of GitHub's.
@@ -994,7 +1053,22 @@ pub fn parse_commits_since(body: &[u8]) -> Result<CommitsSince, SourceError> {
 /// Parses `GET /repos/{o}/{r}/releases/tags/{tag}`.
 pub fn parse_gh_release(body: &[u8]) -> Result<GhRelease, SourceError> {
     let v: serde_json::Value = from_body("release", body)?;
+    let names: Vec<&str> = v
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.get("name").and_then(serde_json::Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(GhRelease {
+        assets: names
+            .iter()
+            .take(ASSETS_MAX)
+            .map(|n| clean_text(n, ASSET_NAME_MAX).0)
+            .collect(),
+        assets_cut: names.len() > ASSETS_MAX,
         id: v
             .get("id")
             .and_then(serde_json::Value::as_u64)

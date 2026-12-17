@@ -134,6 +134,7 @@ export type ReleaseCtl = {
 	gaveUp(s: string): boolean;
 	alphaGaveUp(s: string): boolean;
 	bumpGaveUp(s: string): boolean;
+	followGaveUp(s: string): boolean;
 	notes(s: string): string;
 	setNotes(s: string, v: string): void;
 	choiceOf(s: string): Kind;

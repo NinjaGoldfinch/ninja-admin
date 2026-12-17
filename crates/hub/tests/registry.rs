@@ -779,3 +779,92 @@ fn release_config_does_not_derive_default() {
     assert!(attrs.iter().any(|l| l.contains("derive")), "{attrs:?}");
     assert!(attrs.iter().all(|l| !l.contains("Default")), "{attrs:?}");
 }
+
+// ---- release.prerelease (alpha builds) ----
+
+#[test]
+fn a_prerelease_table_is_accepted_and_absent_means_none() {
+    let c =
+        release("{ prerelease = { workflow = \"ci.yml\", input = \"publish_release\" } }").unwrap();
+    let p = c.services[0]
+        .release
+        .as_ref()
+        .unwrap()
+        .prerelease
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (p.workflow.as_str(), p.input.as_str()),
+        ("ci.yml", "publish_release")
+    );
+    assert!(
+        release("{}").unwrap().services[0]
+            .release
+            .as_ref()
+            .unwrap()
+            .prerelease
+            .is_none()
+    );
+    assert!(release("{ prerelease = { workflow = \"ci.yaml\", input = \"_x-1\" } }").is_ok());
+}
+
+#[test]
+fn a_bad_prerelease_table_is_refused_with_no_value_in_the_error() {
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("{{ prerelease = {{ workflow = \"{MARKER}\", input = \"x\" }} }}"),
+            "release.prerelease.workflow",
+        ),
+        (
+            format!("{{ prerelease = {{ workflow = \"../{MARKER}.yml\", input = \"x\" }} }}"),
+            "release.prerelease.workflow",
+        ),
+        (
+            format!("{{ prerelease = {{ workflow = \"a/{MARKER}.yml\", input = \"x\" }} }}"),
+            "release.prerelease.workflow",
+        ),
+        (
+            format!("{{ prerelease = {{ workflow = \"ci.yml\", input = \"{MARKER} x\" }} }}"),
+            "release.prerelease.input",
+        ),
+        (
+            "{ prerelease = { workflow = \"ci.yml\", input = \"1abc\" } }".to_string(),
+            "release.prerelease.input",
+        ),
+        (
+            "{ prerelease = { workflow = \"ci.yml\", input = \"\" } }".to_string(),
+            "release.prerelease.input",
+        ),
+        (
+            "{ prerelease = { workflow = \"ci.yml\" } }".to_string(),
+            "missing field",
+        ),
+        (
+            "{ prerelease = { input = \"x\" } }".to_string(),
+            "missing field",
+        ),
+        (
+            format!("{{ prerelease = {{ workflow = \"ci.yml\", input = \"x\", {MARKER} = 1 }} }}"),
+            "unknown field",
+        ),
+    ];
+    for (table, want) in cases {
+        let err = release(&table).unwrap_err();
+        assert!(err.contains(want), "{err} for {table}");
+        assert!(!err.contains(MARKER) || want == "unknown field", "{err}");
+    }
+}
+
+#[test]
+fn the_prerelease_workflow_must_not_be_the_deploy_workflow() {
+    let err = parse(&service(
+        "name = \"a\"\nrepo = \"o/a\"\ndeploy = { workflow = \"ci.yml\", environments = [\"prod\"] }\n\
+         release = { prerelease = { workflow = \"ci.yml\", input = \"x\" } }",
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("release.prerelease.workflow") && err.contains("deploy.workflow"),
+        "{err}"
+    );
+    assert!(!err.contains("ci.yml"), "{err}");
+}

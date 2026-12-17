@@ -200,7 +200,10 @@ way to narrow this; it is not set up by P3-03.
   holds that service's `read` token, in memory only: never in the config file,
   the database, a log line, an error or a `Debug` output. An `act` token is
   never put there; it will have its own variable.
-- A GitHub token that can start a workflow, held. The everyday installation
+- A GitHub token that can start a workflow, held. (An alpha dispatch, below
+  "Alpha builds from the panel", uses the same token made for one dispatch: one
+  repository, `actions: write`, one POST, dropped, with a fixed input from the
+  config. Its requests count in the release window of 5 a minute.) The everyday installation
   token is narrowed to `read` on `metadata`, `contents`, `pull_requests`,
   `checks`, `statuses`, `deployments` and `actions`, refuses an answer that
   grants more, and is held in memory only and made again after 50 minutes. It is
@@ -981,7 +984,9 @@ the routes is the Releases screen (see "The release page (P3-03)" below), and no
 real tag has been made by the hub yet. All names, limits and states below are
 the hub's own and **Proposed**.
 
-**Routes.** Both are on the main listener behind the session guard.
+**Routes.** The first two are on the main listener behind the session guard.
+`POST /api/releases/prerelease` is the third (see "Alpha builds from the
+panel").
 
 - `GET /api/releases?service=<name>[&version=<tag>][&fresh=1]`. The preview.
   Read-only, never audited, `Cache-Control: no-store`, 30 a minute. It reads in
@@ -1092,7 +1097,9 @@ was not verified is left dangling; it is harmless. The ref is then created by it
 full name `refs/tags/<tag>`, never with `force`, with exactly `ref` and `sha`. A
 201 counts only when it names that ref and the tag object (type `tag`). A 422
 whose message is exactly `Reference already exists` is `tag_exists`; any other
-4xx is `ref_refused`; a 3xx, a 5xx, a timeout, a lost connection or a 201 that
+4xx is `ref_refused`, with a fixed `reason: "ruleset"` when its `message` starts
+with `Repository rule violations found` (a ruleset blocks the tag; the text is
+only compared, never kept); a 3xx, a 5xx, a timeout, a lost connection or a 201 that
 says something else leaves the row `unconfirmed` with the tag object's id.
 
 **The token.** One installation token for the one repository with `contents:
@@ -1129,7 +1136,7 @@ notes, two line feeds and the body just read (over 125,000 characters is
 `given_up`). A failure adds an attempt and backs off; after 5 failed PATCHes or
 24 hours after the tag the notes are `given_up`. After a PATCH of unknown
 outcome the next pass reads the release again first. Each token request counts
-in the same window of 5 a minute as the tag attempts. A rate limit pauses the
+in the same window of 5 a minute as the tag attempts (and the alpha dispatches). A rate limit pauses the
 pass. A service whose workflow makes no GitHub release keeps its notes pending
 until they are given up. The notes' final state is logged with its length only;
 the notes themselves are in the table and on GitHub and nowhere else.
@@ -1197,6 +1204,109 @@ own and so **Proposed**, as above.
   `tag_url` is never used.
 - **Style.** Classes only, no `style` attribute and no form that can submit, as
   the page's policy needs.
+
+### Alpha builds from the panel
+
+`crates/hub/src/prerelease.rs` (a child module of `release.rs`). The hub half
+only: the page and its button come in a later task. Every name, state, limit and
+text here is the hub's own and **Proposed**. There is no `releases` stream topic
+in the merged code, so the state reaches the page through the preview's
+`prerelease.latest_request` and its re-read.
+
+**Config.** `release.prerelease = { workflow, input }`, both keys required,
+unknown keys refused. The workflow is a bare `.yml` or `.yaml` name checked like
+the deploy workflow and must not equal the service's `deploy.workflow`; the input
+is 1 to 100 ASCII letters, digits, `_` and `-`, starting with a letter or `_`. A
+bad value is refused at load and never echoed. Absent: no alpha action. An older
+hub refuses the key.
+
+**Preview.** `GET /api/releases` gains `prerelease`: `configured`, `workflow`,
+`branch`, `declared` (the version file's value at the head, written again from
+its three numbers when it parses, else cleaned and cut to 64), `outcome`
+(`allowed` or a refusal), `message`, `newest` (`{tag, commit}` of the newest
+pre-release tag of the declared version, or null) and `latest_request`
+(`request_id`, `commit`, `run_commit`, `version`, `state`, `run_id`, `tag`,
+`republished`). It is worked out from the reads the preview already makes: no
+GitHub read is added. The cache check compares both latest requests with the
+tables.
+
+**Refusals,** in order: `no_prerelease`; the version file's names
+(`version_file_missing` and the like); `version` (not plain MAJOR.MINOR.PATCH);
+`already_released` (the declared version is at or below the latest stable
+version of the pattern); `commit` (the statuses are not for the head, or the head
+is not a full id); `checks_failed`, `checks_pending`, `checks_missing` (the same
+rule as a stable release, on the default branch head; the rule is the one
+function `release_rules::checks`). `newest` comes only from
+`release_rules::prereleases_of`: the pattern's prefix, the declared version,
+`-`, a label of 1 to 20 letters, `.` and a number with no leading zero, at most
+64 bytes, newest first by label then number.
+
+**`POST /api/releases/prerelease`.** Action `prerelease`, step-up always, a 4 KiB
+body with exactly `service`, `commit` and `request_id`. It needs the GitHub App
+only, not the signing key. In order: 400 `bad_request` (including a commit that
+is not a full id); 503 `github_not_set`; 422 `unknown_service`; 422
+`no_prerelease`; the repeat of a `request_id` (the stored answer, 409
+`under_way` while `dispatching`, 409 `request_id_reused` for another service or
+commit); fresh reads (502 `github_unavailable`); 409 `head_moved` when the head
+GitHub gave in this request is not `commit`; the refusals above (422 for the
+file, `version` and `commit`, 409 for the rest); the attempt window of 5 a
+minute shared with tags and notes (429 `rate_limited`); then, in a task that
+outlives the request, the insert (409 `under_way` when another request of the
+service is live) and the dispatch on the default branch's name as GitHub gave
+it, with the input from the config set to the string "true". Answers: 202
+`{request_id, service, commit, version, state: "queued", run_id, run_url}`;
+dispatch failures as P2-03: 503 `app_cannot_dispatch`, 502 `token_refused`, 502
+`github_unavailable`, 502 `dispatch_refused` (the row is `refused`) and 502
+`dispatch_unknown` with `maybe_started: true` (the row is `lost`). The audit row
+holds the service, the commit, the declared version, the step, the GitHub status
+and flags, never text from GitHub.
+
+**The table.** Migration 10, `prereleases`, and not a `kind` column on
+`dispatches`: that table pins `env IN ('staging','prod')` and the deploy states
+in a CHECK, has one live row for each service and environment, and feeds the
+deploy follower, the Discord lines and the `run/{service}/{env}` snapshots, so
+reusing it would mean rebuilding it and filtering every query. States:
+`dispatching`, `queued`, `waiting`, `running`, `published`, `not_published`,
+`failed`, `refused`, `lost`; one live row for each service. It holds the commit
+asked for, the commit the run built (`run_commit_id`), the declared version, the
+tag found and the tag the head already had (`prior_tag`). Final rows older than
+90 days or past the newest 1000 are pruned. At start `dispatching` rows become
+`lost`, with the answer a repeat gets.
+
+**The follower.** Its own call in the release follower loop, every 60 seconds
+and after an insert or an answer; with no live row it makes no call. It reads the
+run: `queued`, `requested`, `pending` give `queued`; `waiting` gives `waiting`;
+`in_progress` gives `running`; `completed` with `success` reads the tags and
+looks for a pre-release tag (of the declared version) on the commit the run
+built (the run's `head_sha`, else the row's commit): found is `published` and
+stores the tag, with `republished` true when it equals `prior_tag`; after 3
+passes with none the row is `not_published` (a run can succeed and publish
+nothing, for one when it cannot see the signing key). Any other conclusion is
+`failed`. `lost` is for a row recovered at start, a dispatch of unknown end,
+three refused reads in a row, a row over 35 days old, and a service that no
+longer has the key. A rate limit pauses the pass. Every change empties the
+service's cached previews. It writes no Discord line, no snapshot and no
+`dispatches` row.
+
+**The ruleset reason.** The stable POST's `ref_refused` body carries
+`reason: "ruleset"` (and the audit row too) when GitHub's 4xx `message` starts
+with `Repository rule violations found`; that is how the page can say "GitHub
+refused the tag: a ruleset blocks it".
+
+**Limits.** GitHub runs the branch, not a commit: if main moves between the
+read and the dispatch, CI builds the newer commit and the hub says so through
+`run_commit`. A manual run adds check runs to the commit, so while an alpha run
+goes the commit's checks are pending for a stable release too, and after a
+failed one they are failed until the failed jobs are re-run green or main moves;
+the hub cannot re-run jobs. Publishing a commit that already has its alpha
+builds it again and replaces its files. CI picks the alpha's name; the hub makes
+no pre-release tag.
+
+**Not proved against GitHub.** The text and status of GitHub's answer when a
+ruleset refuses `POST git/refs` (if the prefix differs the answer stays plain
+`ref_refused`); that `kage-recorder`'s `release` environment accepts the App's
+dispatch; that a boolean input takes the string "true" from an App token as it
+does from the `gh` tool.
 
 ### Dispatch and follow (P2-03)
 

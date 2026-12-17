@@ -7,7 +7,7 @@ use hub::dispatch::{Backend, Fut};
 use hub::sources::SourceError;
 use hub::sources::github::{CommitStatus, RefStatuses, StatusState};
 use hub::sources::github_rest::{
-    Annotation, DispatchError, DispatchRequest, DispatchedRun, RunInfo, RunJob,
+    Annotation, DispatchError, DispatchInputs, DispatchRequest, DispatchedRun, RunInfo, RunJob,
 };
 use tokio::sync::Notify;
 
@@ -78,6 +78,7 @@ impl FakeBackend {
             run: Mutex::new(Ok(RunInfo {
                 status: "queued".into(),
                 conclusion: None,
+                head_sha: None,
             })),
             pending: Mutex::new(Ok(1)),
             jobs: Mutex::new(Ok(Vec::new())),
@@ -97,6 +98,7 @@ impl FakeBackend {
         *self.run.lock().unwrap() = Ok(RunInfo {
             status: status.into(),
             conclusion: conclusion.map(str::to_string),
+            head_sha: None,
         });
     }
 
@@ -134,13 +136,21 @@ impl Backend for FakeBackend {
         &'a self,
         req: &'a DispatchRequest<'a>,
     ) -> Fut<'a, Result<DispatchedRun, DispatchError>> {
+        let DispatchInputs::Deploy {
+            env,
+            version,
+            break_glass,
+        } = req.inputs
+        else {
+            panic!("the deploy fake got a flag dispatch");
+        };
         self.seen.lock().unwrap().push(Seen {
             repo: req.repo.into(),
             workflow: req.workflow.into(),
             git_ref: req.git_ref.into(),
-            env: req.env.into(),
-            version: req.version.into(),
-            break_glass: req.break_glass.map(str::to_string),
+            env: env.into(),
+            version: version.into(),
+            break_glass: break_glass.map(str::to_string),
         });
         let hold = *self.hold.lock().unwrap();
         let a = *self.dispatch_answer.lock().unwrap();

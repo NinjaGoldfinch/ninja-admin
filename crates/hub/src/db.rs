@@ -142,6 +142,32 @@ pub const MIGRATIONS: &[&str] = &[
      created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
      CREATE UNIQUE INDEX releases_one_live ON releases (service) \
      WHERE state IN ('tagging','unconfirmed');",
+    // Alpha builds asked for from the panel, keyed by the caller's request id
+    // so a repeat starts nothing new. One row for each service may be live
+    // (`dispatching`, `queued`, `waiting` or `running`) at a time. `version` is
+    // the declared version written again from its three numbers; `tag` is a
+    // tag name that passed the pre-release tag shape. No token, no key and no
+    // text from GitHub is stored. Times are milliseconds.
+    "CREATE TABLE prereleases (request_id TEXT PRIMARY KEY \
+     CHECK (length(request_id) BETWEEN 16 AND 64 AND request_id NOT GLOB '*[^A-Za-z0-9-]*'), \
+     service TEXT NOT NULL CHECK (length(service) BETWEEN 1 AND 63), \
+     commit_id TEXT NOT NULL CHECK (length(commit_id) IN (40, 64) AND commit_id NOT GLOB '*[^0-9a-f]*'), \
+     run_commit_id TEXT CHECK (run_commit_id IS NULL OR (length(run_commit_id) IN (40, 64) \
+     AND run_commit_id NOT GLOB '*[^0-9a-f]*')), \
+     version TEXT NOT NULL CHECK (length(version) BETWEEN 1 AND 64), \
+     who INTEGER, \
+     state TEXT NOT NULL CHECK (state IN ('dispatching','queued','waiting','running','published',\
+     'not_published','failed','refused','lost')), \
+     run_id INTEGER CHECK (run_id IS NULL OR run_id > 0), \
+     tag TEXT CHECK (tag IS NULL OR length(tag) BETWEEN 1 AND 64), \
+     prior_tag TEXT CHECK (prior_tag IS NULL OR length(prior_tag) BETWEEN 1 AND 64), \
+     passes INTEGER NOT NULL DEFAULT 0 CHECK (passes >= 0), \
+     misses INTEGER NOT NULL DEFAULT 0 CHECK (misses >= 0), \
+     answer_status INTEGER, \
+     answer_body TEXT CHECK (answer_body IS NULL OR length(answer_body) <= 1024), \
+     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, finished_at_ms INTEGER) STRICT; \
+     CREATE UNIQUE INDEX prereleases_one_live ON prereleases (service) \
+     WHERE state IN ('dispatching','queued','waiting','running');",
 ];
 
 /// One row of the `snapshots` table.

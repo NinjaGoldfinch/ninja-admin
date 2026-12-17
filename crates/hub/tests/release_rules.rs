@@ -816,3 +816,168 @@ fn the_pattern_grammar_is_checked_by_parse() {
         assert!(!err.to_string().contains(bad) || bad.is_empty() || bad == "v");
     }
 }
+
+// ---- alpha builds ----
+
+#[test]
+fn prereleases_are_listed_newest_first_by_label_then_number() {
+    let pat = TagPattern::default();
+    let core = Version {
+        major: 0,
+        minor: 1,
+        patch: 0,
+    };
+    let t = tags(&[
+        "v0.1.0-alpha.4",
+        "v0.1.0-alpha.12",
+        "v0.1.0-alpha.23",
+        "v0.1.0-beta.1",
+        "alpha",
+        "v0.1.0",
+        "v0.1.0-alpha",
+        "v0.1.0-alpha.01",
+        "v0.1.0-alpha.1.2",
+        "v0.1.0-alpha.1+b",
+        "v0.1.1-alpha.9",
+        "v0.1.0-alpha.99999999999999999999",
+        "v0.1.0-1alpha.1",
+        "x0.1.0-alpha.1",
+        "v0.1.0-abcdefghijklmnopqrstu.1",
+    ]);
+    let got: Vec<String> = hub::release_rules::prereleases_of(&pat, &core, &t)
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "v0.1.0-beta.1",
+            "v0.1.0-alpha.23",
+            "v0.1.0-alpha.12",
+            "v0.1.0-alpha.4"
+        ]
+    );
+    let long = format!("v0.1.0-{}.1", "a".repeat(20));
+    assert_eq!(
+        hub::release_rules::prereleases_of(&pat, &core, &tags(&[&long])).len(),
+        1
+    );
+}
+
+#[test]
+fn the_checks_rule_is_the_one_check_uses() {
+    let s = svc("release = { required_checks = [\"ci\"] }");
+    let release = s.release.as_ref().unwrap();
+    let st = RefStatuses {
+        sha: c64(),
+        statuses: vec![],
+    };
+    let cand = |runs: &'static [CheckRun]| Candidate {
+        commit: Box::leak(c64().into_boxed_str()),
+        on_default_branch: true,
+        check_runs: runs,
+        statuses: Box::leak(Box::new(st.clone())),
+    };
+    let ok: &'static [CheckRun] = Box::leak(vec![green("ci")].into_boxed_slice());
+    assert_eq!(hub::release_rules::checks(release, &cand(ok)), Ok(()));
+    let bad: &'static [CheckRun] =
+        Box::leak(vec![green("ci"), run("x", "completed", Some("failure"))].into_boxed_slice());
+    assert_eq!(
+        hub::release_rules::checks(release, &cand(bad)),
+        Err(Refusal::ChecksFailed)
+    );
+    let pending: &'static [CheckRun] =
+        Box::leak(vec![run("ci", "queued", None)].into_boxed_slice());
+    assert_eq!(
+        hub::release_rules::checks(release, &cand(pending)),
+        Err(Refusal::ChecksPending)
+    );
+    assert_eq!(
+        hub::release_rules::checks(release, &cand(&[])),
+        Err(Refusal::ChecksMissing)
+    );
+}
+
+#[test]
+fn the_alpha_rules_run_in_order() {
+    use hub::release::prerelease::{PrereleaseRefusal as P, check_prerelease};
+    use hub::version_file::FileRefusal;
+    let s = svc("release = { prerelease = { workflow = \"ci.yml\", input = \"p\" } }");
+    let release = s.release.as_ref().unwrap();
+    let st = RefStatuses {
+        sha: c64(),
+        statuses: vec![],
+    };
+    let runs = vec![green("ci")];
+    let ok = |t: &[Tag], decl: &str, head: &str, st: &RefStatuses, runs: &[CheckRun]| {
+        check_prerelease(release, head, t, runs, st, &Ok(decl.to_string()))
+    };
+    let none: Vec<Tag> = vec![];
+    assert_eq!(
+        ok(&none, "0.1.0", &c64(), &st, &runs),
+        Ok(Version {
+            major: 0,
+            minor: 1,
+            patch: 0
+        })
+    );
+    // Not a plain MAJOR.MINOR.PATCH.
+    for bad in ["0.1", "0.1.0-alpha.1", "01.1.0", "v0.1.0", ""] {
+        assert_eq!(ok(&none, bad, &c64(), &st, &runs), Err(P::Version), "{bad}");
+    }
+    // At or below the latest stable version: refused; above: allowed.
+    let t = tags(&["v0.1.0"]);
+    assert_eq!(ok(&t, "0.1.0", &c64(), &st, &runs), Err(P::AlreadyReleased));
+    assert_eq!(ok(&t, "0.0.9", &c64(), &st, &runs), Err(P::AlreadyReleased));
+    assert!(ok(&t, "0.1.1", &c64(), &st, &runs).is_ok());
+    // A pre-release tag is never a stable one.
+    assert!(ok(&tags(&["v0.1.0-alpha.3"]), "0.1.0", &c64(), &st, &runs).is_ok());
+    // The version comes before the commit, the commit before the checks.
+    let other = RefStatuses {
+        sha: c40(),
+        statuses: vec![],
+    };
+    assert_eq!(ok(&none, "0.1.0", &c64(), &other, &runs), Err(P::Commit));
+    assert_eq!(ok(&none, "0.1.0", "short", &st, &runs), Err(P::Commit));
+    assert_eq!(ok(&none, "0.1", &c64(), &other, &[]), Err(P::Version));
+    assert_eq!(ok(&none, "0.1.0", &c64(), &other, &[]), Err(P::Commit));
+    assert_eq!(ok(&none, "0.1.0", &c64(), &st, &[]), Err(P::ChecksMissing));
+    assert_eq!(
+        ok(&none, "0.1.0", &c64(), &st, &[run("a", "queued", None)]),
+        Err(P::ChecksPending)
+    );
+    assert_eq!(
+        ok(
+            &none,
+            "0.1.0",
+            &c64(),
+            &st,
+            &[run("a", "completed", Some("failure"))]
+        ),
+        Err(P::ChecksFailed)
+    );
+    // A file that cannot be read comes first; an unconfigured service before it.
+    let file = check_prerelease(
+        release,
+        &c64(),
+        &none,
+        &runs,
+        &st,
+        &Err(FileRefusal::Missing),
+    );
+    assert!(matches!(file, Err(P::File(_))));
+    let off = on();
+    let r = check_prerelease(
+        off.release.as_ref().unwrap(),
+        &c64(),
+        &none,
+        &runs,
+        &st,
+        &Err(FileRefusal::Missing),
+    );
+    assert_eq!(r, Err(P::NoPrerelease));
+    assert_eq!(
+        [P::NoPrerelease, P::Version, P::AlreadyReleased, P::Commit].map(P::name),
+        ["no_prerelease", "version", "already_released", "commit"]
+    );
+}

@@ -44,13 +44,19 @@ use crate::sources::github::{
     ReleaseReads, StatusState, Tag, TagRef, clean_text, is_full_commit_id,
 };
 use crate::sources::github_app::GitHubApp;
-use crate::sources::github_rest::{RestGitHub, TagMade, WriteError};
+use crate::sources::github_rest::{
+    DispatchError, DispatchRequest, DispatchedRun, RestGitHub, RunInfo, Runs, TagMade, WriteError,
+};
 use crate::sources::https::HttpsTransport;
 use crate::stream::Clock;
 use crate::version_file::{self, FileRefusal, Matched};
 
+#[path = "prerelease.rs"]
+pub mod prerelease;
+
 pub const PREVIEWS_PER_MINUTE: usize = 30;
-/// Contents-token requests a minute for the whole hub: tags and notes.
+/// Write-token requests a minute for the whole hub: tags, notes and alpha
+/// dispatches.
 pub const ATTEMPTS_PER_MINUTE: usize = 5;
 pub const NOTES_MAX: usize = 8000;
 pub const BODY_MAX: usize = 64 * 1024;
@@ -127,6 +133,13 @@ pub trait Backend: Send + Sync {
         release_id: u64,
         body: &'a str,
     ) -> Fut<'a, Result<(), WriteError>>;
+    /// One run, on the read client.
+    fn run<'a>(&'a self, repo: &'a str, id: u64) -> Fut<'a, Result<RunInfo, SourceError>>;
+    /// One dispatch with a token made for it alone, on the write transport.
+    fn dispatch<'a>(
+        &'a self,
+        req: &'a DispatchRequest<'a>,
+    ) -> Fut<'a, Result<DispatchedRun, DispatchError>>;
 }
 
 /// The real backend: the hub's shared read transport (its token cache and ETag
@@ -219,6 +232,15 @@ impl Backend for RealBackend {
         body: &'a str,
     ) -> Fut<'a, Result<(), WriteError>> {
         Box::pin(self.write.patch_release_body(repo, release_id, body))
+    }
+    fn run<'a>(&'a self, repo: &'a str, id: u64) -> Fut<'a, Result<RunInfo, SourceError>> {
+        Box::pin(self.read.run(repo, id))
+    }
+    fn dispatch<'a>(
+        &'a self,
+        req: &'a DispatchRequest<'a>,
+    ) -> Fut<'a, Result<DispatchedRun, DispatchError>> {
+        Box::pin(self.write.dispatch(req))
     }
 }
 
@@ -1234,6 +1256,15 @@ impl Release {
                     step("ref", None, s),
                 ),
             ),
+            Err(WriteError::RefRuleset(code)) => (
+                "refused",
+                None,
+                github(
+                    StatusCode::BAD_GATEWAY,
+                    json!({"error": "ref_refused", "reason": "ruleset"}),
+                    step("ref", Some(code), s).text("reason", "ruleset"),
+                ),
+            ),
             Err(WriteError::RefRefused(code)) => (
                 "refused",
                 None,
@@ -1481,7 +1512,10 @@ impl Release {
             }
             body.clone()
         };
-        if body.get("latest_request") == Some(&self.latest_request_json(service).await) {
+        if body.get("latest_request") == Some(&self.latest_request_json(service).await)
+            && body.pointer("/prerelease/latest_request")
+                == Some(&self.latest_prerelease_json(service).await)
+        {
             Some(body)
         } else {
             self.forget(service);
@@ -1570,6 +1604,7 @@ impl Release {
             None => (Value::Null, Value::Null, false),
         };
         let latest_request = self.latest_request_json(&service.name).await;
+        let prerelease = self.prerelease_json(service, release, &reads, &value).await;
         Ok(json!({
             "service": service.name,
             "repo": service.repo,
@@ -1593,6 +1628,7 @@ impl Release {
             "proposals": {"patch": proposals[0], "minor": proposals[1], "major": proposals[2]},
             "results": results,
             "latest_request": latest_request,
+            "prerelease": prerelease,
         }))
     }
 }
@@ -1649,6 +1685,12 @@ pub fn router(r: Arc<Release>) -> (Router, Writes) {
             StepUp::Required,
             post(post_release),
         )
+        .write(
+            "/api/releases/prerelease",
+            "prerelease",
+            StepUp::Required,
+            post(prerelease::post_prerelease),
+        )
         .with_state(r.clone())
         .into_parts();
     let reads = Router::new()
@@ -1662,6 +1704,10 @@ pub fn router(r: Arc<Release>) -> (Router, Writes) {
 impl Release {
     /// Rows left in `tagging` by a stop become `unconfirmed`.
     pub fn resume(&self, now_ms: u64) -> Result<usize, String> {
+        let lost = self.db.prerelease_recover(now_ms)?;
+        if lost > 0 {
+            tracing::warn!(lost, "alpha requests interrupted by a stop are marked lost");
+        }
         let n = self.db.release_recover(now_ms)?;
         if n > 0 {
             tracing::warn!(n, "releases interrupted by a stop are checked on GitHub");
@@ -1834,6 +1880,7 @@ pub async fn run_follower(r: Arc<Release>, mut stop: watch::Receiver<bool>) {
             return;
         }
         r.pass(r.clock.now_ms()).await;
+        r.prerelease_pass(r.clock.now_ms()).await;
         tokio::select! {
             () = tokio::time::sleep(FOLLOW_EVERY) => {}
             () = r.notify.notified() => {}

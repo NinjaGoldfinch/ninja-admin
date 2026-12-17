@@ -41,7 +41,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::deploy_checks::VERSION_MAX;
-use crate::registry::Service;
+use crate::registry::{ReleaseConfig, Service};
 use crate::sources::github::{CheckRun, RefStatuses, StatusState, Tag, is_full_commit_id};
 
 /// The most characters a tag pattern's prefix may have.
@@ -85,6 +85,19 @@ fn parse_core(text: &str) -> Option<Version> {
         minor,
         patch,
     })
+}
+
+/// The version of plain `MAJOR.MINOR.PATCH` text, by the rule the tag
+/// pattern uses.
+pub fn parse_version(text: &str) -> Option<Version> {
+    parse_core(text)
+}
+
+impl Version {
+    /// `MAJOR.MINOR.PATCH`, written again from the three numbers.
+    pub fn text(&self) -> String {
+        format!("{}.{}.{}", self.major, self.minor, self.patch)
+    }
 }
 
 /// Why a tag pattern was refused. The text is fixed and never holds the value.
@@ -311,6 +324,40 @@ fn run_green(run: &CheckRun) -> bool {
     )
 }
 
+/// The checks rule of a release: no failed check, none pending, and the
+/// required checks (or any one check run) present. The first refusal wins.
+pub fn checks(release: &ReleaseConfig, candidate: &Candidate<'_>) -> Result<(), Refusal> {
+    let runs = candidate.check_runs;
+    let statuses = &candidate.statuses.statuses;
+    let run_failed = |r: &CheckRun| r.status == "completed" && !run_green(r);
+    if runs.iter().any(run_failed)
+        || statuses.iter().any(|s| {
+            matches!(
+                s.state,
+                StatusState::Failure | StatusState::Error | StatusState::Other
+            )
+        })
+    {
+        return Err(Refusal::ChecksFailed);
+    }
+    if runs.iter().any(|r| r.status != "completed")
+        || statuses.iter().any(|s| s.state == StatusState::Pending)
+    {
+        return Err(Refusal::ChecksPending);
+    }
+    let missing = if release.required_checks.is_empty() {
+        runs.is_empty()
+    } else {
+        release.required_checks.iter().any(|name| {
+            !runs.iter().any(|r| &r.name == name) && !statuses.iter().any(|s| &s.context == name)
+        })
+    };
+    if missing {
+        return Err(Refusal::ChecksMissing);
+    }
+    Ok(())
+}
+
 /// Decides whether `requested`, the whole tag name as typed, may be released at
 /// `candidate`. `tags` is every tag of the repository, read whole. The first
 /// refusal wins. Nothing here creates, moves or deletes a tag.
@@ -346,34 +393,7 @@ pub fn check(
         return Err(Refusal::NotOnDefaultBranch);
     }
 
-    let runs = candidate.check_runs;
-    let statuses = &candidate.statuses.statuses;
-    let run_failed = |r: &CheckRun| r.status == "completed" && !run_green(r);
-    if runs.iter().any(run_failed)
-        || statuses.iter().any(|s| {
-            matches!(
-                s.state,
-                StatusState::Failure | StatusState::Error | StatusState::Other
-            )
-        })
-    {
-        return Err(Refusal::ChecksFailed);
-    }
-    if runs.iter().any(|r| r.status != "completed")
-        || statuses.iter().any(|s| s.state == StatusState::Pending)
-    {
-        return Err(Refusal::ChecksPending);
-    }
-    let missing = if release.required_checks.is_empty() {
-        runs.is_empty()
-    } else {
-        release.required_checks.iter().any(|name| {
-            !runs.iter().any(|r| &r.name == name) && !statuses.iter().any(|s| &s.context == name)
-        })
-    };
-    if missing {
-        return Err(Refusal::ChecksMissing);
-    }
+    checks(release, candidate)?;
 
     Ok(Allowed {
         tag: requested.to_string(),
@@ -381,4 +401,40 @@ pub fn check(
         commit: candidate.commit.to_string(),
         previous: stable.first().map(|t| t.name.clone()),
     })
+}
+
+/// A pre-release tag of one declared version, such as `v0.1.0-alpha.23`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreTag {
+    pub name: String,
+    pub label: String,
+    pub number: u64,
+    pub sha: String,
+}
+
+/// The pre-release tags of `core`: exactly the pattern's prefix, the core,
+/// `-`, a label of 1 to 20 ASCII letters, `.` and a number with no leading
+/// zero that fits `u64`; at most 64 bytes. Newest first by the label as text,
+/// then by the number as a number (semver's order).
+pub fn prereleases_of(pattern: &TagPattern, core: &Version, tags: &[Tag]) -> Vec<PreTag> {
+    let head = format!("{}{}-", pattern.prefix(), core.text());
+    let mut out: Vec<PreTag> = tags
+        .iter()
+        .filter(|t| t.name.len() <= 64)
+        .filter_map(|t| {
+            let rest = t.name.strip_prefix(head.as_str())?;
+            let (label, n) = rest.split_once('.')?;
+            if !(1..=20).contains(&label.len()) || !label.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return None;
+            }
+            Some(PreTag {
+                name: t.name.clone(),
+                label: label.to_string(),
+                number: number(n)?,
+                sha: t.sha.clone(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| (&b.label, b.number, &b.name).cmp(&(&a.label, a.number, &a.name)));
+    out
 }

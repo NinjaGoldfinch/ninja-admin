@@ -171,6 +171,11 @@ impl Checked {
         .then(|| Checked(tag.to_string()))
     }
 
+    /// A declared version, written again from its three numbers.
+    pub fn declared(version: &crate::release_rules::Version) -> Checked {
+        Checked(version.text())
+    }
+
     /// A version that passes [`is_release_tag`].
     pub fn version(version: &str) -> Option<Checked> {
         is_release_tag(version).then(|| Checked(version.to_string()))

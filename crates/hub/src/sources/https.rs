@@ -64,7 +64,7 @@ use super::github_app::{self, GitHubApp, TokenCache};
 use super::github_rest::{
     self, DispatchError, DispatchRequest, DispatchedRun, HttpAnswer, TagMade, Transport,
     WriteError, dispatch_body, dispatch_path, judge_tag_answer, notes_body, parse_dispatch_answer,
-    ref_answer_matches, ref_body, ref_exists_answer, tag_body,
+    ref_answer_matches, ref_body, ref_exists_answer, ruleset_answer, tag_body,
 };
 use crate::build_info::VERSION;
 use crate::signing::SignedTag;
@@ -727,6 +727,7 @@ impl<W: Wire + Sync> HttpsTransport<W> {
                 }
                 201 => Err(unconfirmed(Some(201))),
                 422 if ref_exists_answer(&raw.body) => Err(WriteError::RefExists),
+                400..=499 if ruleset_answer(&raw.body) => Err(WriteError::RefRuleset(raw.status)),
                 400..=499 => Err(WriteError::RefRefused(raw.status)),
                 other => Err(unconfirmed(Some(other))),
             },

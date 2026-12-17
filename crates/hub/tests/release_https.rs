@@ -472,6 +472,25 @@ async fn the_ref_answers_map_as_asked() {
         ),
         (raw(403, "{}"), WriteError::RefRefused(403)),
         (raw(404, "{}"), WriteError::RefRefused(404)),
+        // A ruleset's refusal, written by hand: the text is only compared.
+        (
+            raw(
+                422,
+                r#"{"message":"Repository rule violations found\n\nCannot create ref due to creations being restricted.\n"}"#,
+            ),
+            WriteError::RefRuleset(422),
+        ),
+        (
+            raw(403, r#"{"message":"Repository rule violations found"}"#),
+            WriteError::RefRuleset(403),
+        ),
+        (
+            raw(
+                403,
+                r#"{"message":"Resource not accessible by integration"}"#,
+            ),
+            WriteError::RefRefused(403),
+        ),
         (
             raw(201, &other),
             WriteError::Unconfirmed {

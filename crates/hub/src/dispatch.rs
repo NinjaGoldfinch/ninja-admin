@@ -42,8 +42,8 @@ use crate::sources::github::GitHub;
 use crate::sources::github::RefStatuses;
 use crate::sources::github_app::GitHubApp;
 use crate::sources::github_rest::{
-    Annotation, DispatchError, DispatchRequest, DispatchedRun, RestGitHub, RunInfo, RunJob, Runs,
-    check_ref,
+    Annotation, DispatchError, DispatchInputs, DispatchRequest, DispatchedRun, RestGitHub, RunInfo,
+    RunJob, Runs, check_ref,
 };
 use crate::sources::https::HttpsTransport;
 use crate::stream::{Clock, is_stale};
@@ -1048,9 +1048,11 @@ impl Dispatch {
             repo: &job.repo,
             workflow: &job.workflow,
             git_ref: &job.git_ref,
-            env: &job.env,
-            version: &job.version,
-            break_glass: job.break_glass.as_deref(),
+            inputs: DispatchInputs::Deploy {
+                env: &job.env,
+                version: &job.version,
+                break_glass: job.break_glass.as_deref(),
+            },
         };
         let result = backend.dispatch(&request).await;
         let s = job.summary.clone();

@@ -21,7 +21,9 @@ use hub::sources::github::{
     BranchHead, CheckRun, CommitLine, CommitStatus, CommitsSince, CompareStatus, Comparison,
     FileAt, GhRelease, RefStatuses, StatusState, Tag, TagRef,
 };
-use hub::sources::github_rest::{TagMade, WriteError};
+use hub::sources::github_rest::{
+    DispatchError, DispatchRequest, DispatchedRun, RunInfo, TagMade, WriteError, dispatch_body,
+};
 use serde_json::{Value, json};
 
 const T0: u64 = 1_797_411_600_000;
@@ -63,6 +65,10 @@ struct Fake {
     delay: Mutex<Duration>,
     events: Mutex<Vec<String>>,
     in_flight: Mutex<(usize, usize)>,
+    /// The workflow, the ref and the exact body of each dispatch.
+    dispatches: Mutex<Vec<(String, String, String)>>,
+    dispatch_answer: Mutex<Result<DispatchedRun, DispatchError>>,
+    run: Mutex<Result<RunInfo, SourceError>>,
 }
 
 impl Fake {
@@ -98,6 +104,13 @@ impl Fake {
             delay: Mutex::new(Duration::ZERO),
             events: Mutex::new(vec![]),
             in_flight: Mutex::new((0, 0)),
+            dispatches: Mutex::new(vec![]),
+            dispatch_answer: Mutex::new(Ok(DispatchedRun { run_id: 7001 })),
+            run: Mutex::new(Ok(RunInfo {
+                status: "queued".into(),
+                conclusion: None,
+                head_sha: None,
+            })),
         })
     }
     fn log(&self, what: &str) {
@@ -268,6 +281,22 @@ impl Backend for Fake {
         self.log("patch_release_body");
         self.patches.lock().unwrap().push((id, body.to_string()));
         ready(self.patch.lock().unwrap().clone())
+    }
+    fn run<'a>(&'a self, _: &'a str, _: u64) -> Fut<'a, Result<RunInfo, SourceError>> {
+        self.log("run");
+        ready(self.run.lock().unwrap().clone())
+    }
+    fn dispatch<'a>(
+        &'a self,
+        req: &'a DispatchRequest<'a>,
+    ) -> Fut<'a, Result<DispatchedRun, DispatchError>> {
+        self.log("dispatch");
+        self.dispatches.lock().unwrap().push((
+            req.workflow.to_string(),
+            req.git_ref.to_string(),
+            dispatch_body(req).unwrap(),
+        ));
+        ready(*self.dispatch_answer.lock().unwrap())
     }
 }
 
@@ -1418,4 +1447,543 @@ async fn a_row_left_in_tagging_is_unconfirmed_after_a_restart_and_lost_with_no_s
     r2.hub.release.pass(r2.now()).await;
     assert_eq!(r2.state(1).as_deref(), Some("lost"));
     assert_eq!(r2.fake.count("tag_ref"), 1);
+}
+
+// ---- alpha builds (the prerelease route, preview and follower) ----
+
+const ALPHA_SERVICES: &str = "\n[release_signing]\ntagger_name = \"ninja-admin-hub\"\ntagger_email = \"tagger@example.com\"\n\
+\n[[service]]\nname = \"svc\"\nrepo = \"NinjaGoldfinch/svc\"\nrelease = { required_checks = [\"check\"], prerelease = { workflow = \"ci.yml\", input = \"publish_release\" } }\n";
+const BODY_OK: &str =
+    r#"{"inputs":{"publish_release":"true"},"ref":"main","return_run_details":true}"#;
+
+fn abody(n: u32) -> Value {
+    json!({"service": "svc", "commit": head(), "request_id": rid(n)})
+}
+
+fn tag_at(name: &str, sha: &str) -> Tag {
+    Tag {
+        name: name.into(),
+        sha: sha.into(),
+    }
+}
+
+impl Rig {
+    async fn alpha_named(name: &str) -> Rig {
+        Rig::with(name, true, ALPHA_SERVICES).await
+    }
+    async fn post_alpha(&self, body: &Value) -> common::Reply {
+        post_as(
+            &self.hub.public,
+            "/api/releases/prerelease",
+            Some(&self.cookie),
+            body,
+        )
+        .await
+    }
+    fn alpha_audit(&self) -> Vec<(String, Option<String>, i64, Value)> {
+        let c = self.conn();
+        let mut stmt = c
+            .prepare("SELECT outcome, reason, status, summary FROM audit WHERE action = 'prerelease' ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let s: String = r.get(3)?;
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                serde_json::from_str(&s).unwrap(),
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+    fn alpha_rows(&self) -> i64 {
+        self.conn()
+            .query_row("SELECT count(*) FROM prereleases", [], |r| r.get(0))
+            .unwrap()
+    }
+    fn alpha_row(&self, n: u32) -> (String, Option<String>, Option<String>, i64) {
+        self.conn()
+            .query_row(
+                "SELECT state, tag, run_commit_id, passes FROM prereleases WHERE request_id = ?1",
+                [rid(n)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+    async fn alpha_outcome(&self) -> Value {
+        self.get("?service=svc&fresh=1").await.json()["prerelease"].clone()
+    }
+}
+
+#[tokio::test]
+async fn the_preview_says_whether_an_alpha_may_be_asked_for_and_each_refusal() {
+    let r = Rig::alpha_named("alpha_preview").await;
+    let p = r.alpha_outcome().await;
+    assert_eq!(p["configured"], true);
+    assert_eq!(p["outcome"], "allowed");
+    assert_eq!(p["declared"], "1.1.0");
+    assert_eq!(p["workflow"], "ci.yml");
+    assert_eq!(p["newest"], Value::Null);
+    assert_eq!(p["latest_request"], Value::Null);
+    // The newest alpha of the declared version, by number and not by text.
+    r.fake.tags.lock().unwrap().extend([
+        tag_at("v1.1.0-alpha.4", &"c3".repeat(32)),
+        tag_at("v1.1.0-alpha.12", &head()),
+        tag_at("v1.1.0-alpha.9", &"d4".repeat(32)),
+        tag_at("v1.2.0-alpha.99", &"e5".repeat(32)),
+    ]);
+    let p = r.alpha_outcome().await;
+    assert_eq!(
+        p["newest"],
+        json!({"tag": "v1.1.0-alpha.12", "commit": head()})
+    );
+
+    // Already released: the declared version is at or below the latest stable.
+    r.fake
+        .tags
+        .lock()
+        .unwrap()
+        .push(tag_at("v1.1.0", &"b2".repeat(32)));
+    assert_eq!(r.alpha_outcome().await["outcome"], "already_released");
+    r.fake.tags.lock().unwrap().pop();
+    // Commit: the statuses are for another commit.
+    *r.fake.statuses.lock().unwrap() = Some(RefStatuses {
+        sha: "f6".repeat(32),
+        statuses: vec![],
+    });
+    assert_eq!(r.alpha_outcome().await["outcome"], "commit");
+    *r.fake.statuses.lock().unwrap() = None;
+    // The checks, as for a stable release.
+    let run = |status: &str, conclusion: Option<&str>| {
+        vec![CheckRun {
+            name: "check".into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_string),
+        }]
+    };
+    *r.fake.runs.lock().unwrap() = run("completed", Some("failure"));
+    assert_eq!(r.alpha_outcome().await["outcome"], "checks_failed");
+    *r.fake.runs.lock().unwrap() = run("in_progress", None);
+    assert_eq!(r.alpha_outcome().await["outcome"], "checks_pending");
+    *r.fake.runs.lock().unwrap() = vec![];
+    assert_eq!(r.alpha_outcome().await["outcome"], "checks_missing");
+    // The version file's own refusals.
+    *r.fake.runs.lock().unwrap() = run("completed", Some("success"));
+    *r.fake.file.lock().unwrap() = Ok(FileAt::Missing);
+    assert_eq!(r.alpha_outcome().await["outcome"], "version_file_missing");
+    *r.fake.file.lock().unwrap() = Ok(cargo("1.1"));
+    assert_eq!(r.alpha_outcome().await["outcome"], "version");
+    // Not configured.
+    let r = Rig::new("alpha_preview_off").await;
+    let p = r.alpha_outcome().await;
+    assert_eq!(
+        (p["configured"].clone(), p["outcome"].clone()),
+        (json!(false), json!("no_prerelease"))
+    );
+}
+
+#[tokio::test]
+async fn the_alpha_preview_adds_no_github_read() {
+    let on = Rig::alpha_named("alpha_reads_on").await;
+    let off = Rig::new("alpha_reads_off").await;
+    assert_eq!(on.get("?service=svc").await.status, StatusCode::OK);
+    assert_eq!(off.get("?service=svc").await.status, StatusCode::OK);
+    assert_eq!(on.fake.calls(), off.fake.calls());
+}
+
+#[tokio::test]
+async fn an_alpha_is_dispatched_on_the_default_branch_and_recorded() {
+    let r = Rig::alpha_named("alpha_ok").await;
+    let res = r.post_alpha(&abody(1)).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.text());
+    assert_eq!(
+        res.json(),
+        json!({
+            "request_id": rid(1), "service": "svc", "commit": head(), "version": "1.1.0",
+            "state": "queued", "run_id": 7001,
+            "run_url": "https://github.com/NinjaGoldfinch/svc/actions/runs/7001",
+        })
+    );
+    let sent = r.fake.dispatches.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec![(
+            "ci.yml".to_string(),
+            "main".to_string(),
+            BODY_OK.to_string()
+        )]
+    );
+    assert_eq!(r.alpha_row(1).0, "queued");
+    // No compare, no tag, no signing.
+    assert_eq!(r.fake.count("compare"), 0);
+    assert_eq!(r.fake.count("create_signed_tag"), 0);
+    let rows = r.alpha_audit();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].0.as_str(), rows[0].2), ("allowed", 202));
+    assert_eq!(rows[0].3["service"], "svc");
+    assert_eq!(rows[0].3["commit"], head());
+    assert_eq!(rows[0].3["version"], "1.1.0");
+    // The preview now carries the request.
+    let p = r.alpha_outcome().await;
+    assert_eq!(p["latest_request"]["state"], "queued");
+    assert_eq!(p["latest_request"]["run_id"], 7001);
+    // A replay gets the stored answer and starts nothing.
+    let again = r.post_alpha(&abody(1)).await;
+    assert_eq!(
+        (again.status, again.json()["run_id"].clone()),
+        (StatusCode::ACCEPTED, json!(7001))
+    );
+    assert_eq!(r.fake.dispatches.lock().unwrap().len(), 1);
+    // The same id with another commit.
+    let mut other = abody(1);
+    other["commit"] = json!("b3".repeat(32));
+    let reused = r.post_alpha(&other).await;
+    assert_eq!(
+        (reused.status, reused.json()["error"].clone()),
+        (StatusCode::CONFLICT, json!("request_id_reused"))
+    );
+    // Another request while one is live.
+    let live = r.post_alpha(&abody(2)).await;
+    assert_eq!(
+        (live.status, live.json()["error"].clone()),
+        (StatusCode::CONFLICT, json!("under_way"))
+    );
+    assert_eq!(r.alpha_rows(), 1);
+}
+
+#[tokio::test]
+async fn an_alpha_works_without_the_signing_key() {
+    let r = Rig::with("alpha_nokey", false, ALPHA_SERVICES).await;
+    let res = r.post_alpha(&abody(1)).await;
+    assert_eq!(res.status, StatusCode::ACCEPTED, "{}", res.text());
+}
+
+#[tokio::test]
+async fn an_alpha_needs_a_fresh_step_up_and_a_good_body() {
+    let r = Rig::alpha_named("alpha_stepup").await;
+    r.clock.advance(11 * MIN);
+    let res = r.post_alpha(&abody(1)).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert_eq!(res.text(), r#"{"error":"step_up_required"}"#);
+    assert!(r.fake.calls().is_empty());
+    assert_eq!(r.alpha_rows(), 0);
+    let rows = r.alpha_audit();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.as_deref(), Some("step_up_required"));
+
+    let r = Rig::alpha_named("alpha_body").await;
+    let mut extra = abody(1);
+    extra["version"] = json!("1.1.0");
+    let mut short_commit = abody(2);
+    short_commit["commit"] = json!("a1b2");
+    let mut bad_id = abody(3);
+    bad_id["request_id"] = json!("short");
+    for b in [extra, short_commit, bad_id, json!({"service": "svc"})] {
+        let res = r.post_alpha(&b).await;
+        assert_eq!(
+            (res.status, res.json()["error"].clone()),
+            (StatusCode::BAD_REQUEST, json!("bad_request"))
+        );
+    }
+    assert!(r.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_alpha_is_refused_for_each_rule_and_a_moved_head() {
+    let r = Rig::alpha_named("alpha_refuse").await;
+    // The head is not the asked commit.
+    let mut moved = abody(1);
+    moved["commit"] = json!("b3".repeat(32));
+    let res = r.post_alpha(&moved).await;
+    assert_eq!(
+        (res.status, res.json()["error"].clone()),
+        (StatusCode::CONFLICT, json!("head_moved"))
+    );
+    assert_eq!(r.alpha_rows(), 0);
+    assert_eq!(r.fake.count("dispatch"), 0);
+    // The attempt slot was not kept: five more requests are not limited.
+    r.fake
+        .tags
+        .lock()
+        .unwrap()
+        .push(tag_at("v1.1.0", &"b2".repeat(32)));
+    for n in 2..8 {
+        let res = r.post_alpha(&abody(n)).await;
+        assert_eq!(
+            (res.status, res.json()["error"].clone()),
+            (StatusCode::CONFLICT, json!("already_released"))
+        );
+    }
+    r.fake.tags.lock().unwrap().pop();
+    *r.fake.runs.lock().unwrap() = vec![];
+    let res = r.post_alpha(&abody(9)).await;
+    assert_eq!(
+        (res.status, res.json()["error"].clone()),
+        (StatusCode::CONFLICT, json!("checks_missing"))
+    );
+    *r.fake.runs.lock().unwrap() = vec![CheckRun {
+        name: "check".into(),
+        status: "completed".into(),
+        conclusion: Some("success".into()),
+    }];
+    *r.fake.file.lock().unwrap() = Ok(cargo("1.1"));
+    let res = r.post_alpha(&abody(10)).await;
+    assert_eq!(
+        (res.status, res.json()["error"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("version"))
+    );
+    assert_eq!(r.alpha_rows(), 0);
+    assert_eq!(r.fake.count("dispatch"), 0);
+    assert!(r.alpha_audit().iter().all(|a| a.0 == "refused"));
+    // A service with no prerelease key.
+    let off = Rig::new("alpha_refuse_off").await;
+    let res = off.post_alpha(&abody(1)).await;
+    assert_eq!(
+        (res.status, res.json()["error"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("no_prerelease"))
+    );
+    assert!(off.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn each_dispatch_failure_has_its_fixed_answer_and_row() {
+    let cases: Vec<(DispatchError, StatusCode, &str, &str)> = vec![
+        (
+            DispatchError::AppCannotDispatch(403),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "app_cannot_dispatch",
+            "refused",
+        ),
+        (
+            DispatchError::TokenTooWide,
+            StatusCode::BAD_GATEWAY,
+            "token_refused",
+            "refused",
+        ),
+        (
+            DispatchError::TokenUnavailable(Some(500)),
+            StatusCode::BAD_GATEWAY,
+            "github_unavailable",
+            "refused",
+        ),
+        (
+            DispatchError::Refused(422),
+            StatusCode::BAD_GATEWAY,
+            "dispatch_refused",
+            "refused",
+        ),
+        (
+            DispatchError::Unknown(Some(502)),
+            StatusCode::BAD_GATEWAY,
+            "dispatch_unknown",
+            "lost",
+        ),
+    ];
+    for (i, (err, status, name, state)) in cases.into_iter().enumerate() {
+        let r = Rig::alpha_named(&format!("alpha_err_{i}")).await;
+        *r.fake.dispatch_answer.lock().unwrap() = Err(err);
+        let res = r.post_alpha(&abody(1)).await;
+        assert_eq!(
+            (res.status, res.json()["error"].as_str()),
+            (status, Some(name)),
+            "{name}"
+        );
+        assert_eq!(r.alpha_row(1).0, state, "{name}");
+        if state == "lost" {
+            assert_eq!(res.json()["maybe_started"], true);
+        }
+        // A final row frees the service and a repeat gets the stored answer.
+        let again = r.post_alpha(&abody(1)).await;
+        assert_eq!(again.status, status, "{name}");
+        assert_eq!(r.fake.dispatches.lock().unwrap().len(), 1, "{name}");
+    }
+}
+
+/// An alpha request that is queued, with the fake's run answer set.
+async fn followed(name: &str, prior: bool) -> Rig {
+    let r = Rig::alpha_named(name).await;
+    if prior {
+        r.fake
+            .tags
+            .lock()
+            .unwrap()
+            .push(tag_at("v1.1.0-alpha.5", &head()));
+    }
+    assert_eq!(r.post_alpha(&abody(1)).await.status, StatusCode::ACCEPTED);
+    r
+}
+
+fn set_run(r: &Rig, status: &str, conclusion: Option<&str>, sha: Option<&str>) {
+    *r.fake.run.lock().unwrap() = Ok(RunInfo {
+        status: status.into(),
+        conclusion: conclusion.map(str::to_string),
+        head_sha: sha.map(str::to_string),
+    });
+}
+
+#[tokio::test]
+async fn the_follower_takes_a_request_from_queued_to_published() {
+    let r = followed("alpha_follow", false).await;
+    // The preview is cached; a change of the row empties it.
+    let before = r.get("?service=svc").await.json();
+    assert_eq!(before["prerelease"]["latest_request"]["state"], "queued");
+    for (status, state) in [("waiting", "waiting"), ("in_progress", "running")] {
+        set_run(&r, status, None, None);
+        r.hub.release.prerelease_pass(r.now()).await;
+        assert_eq!(r.alpha_row(1).0, state);
+        let after = r.get("?service=svc").await.json();
+        assert_eq!(after["prerelease"]["latest_request"]["state"], state);
+    }
+    // Success with no tag yet: it stays, then the tag appears.
+    set_run(&r, "completed", Some("success"), Some(&head()));
+    r.hub.release.prerelease_pass(r.now()).await;
+    let row = r.alpha_row(1);
+    assert_eq!((row.0.as_str(), row.3), ("running", 1));
+    assert_eq!(row.2.as_deref(), Some(head().as_str()));
+    r.fake
+        .tags
+        .lock()
+        .unwrap()
+        .push(tag_at("v1.1.0-alpha.7", &head()));
+    r.hub.release.prerelease_pass(r.now()).await;
+    let row = r.alpha_row(1);
+    assert_eq!(
+        (row.0.as_str(), row.1.as_deref()),
+        ("published", Some("v1.1.0-alpha.7"))
+    );
+    let p = r.alpha_outcome().await;
+    assert_eq!(p["latest_request"]["republished"], false);
+    assert_eq!(p["newest"]["tag"], "v1.1.0-alpha.7");
+    // A final row frees the service and is not followed again.
+    let calls = r.fake.count("run");
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert_eq!(r.fake.count("run"), calls);
+}
+
+#[tokio::test]
+async fn the_same_alpha_published_again_is_republished() {
+    let r = followed("alpha_republish", true).await;
+    set_run(&r, "completed", Some("success"), Some(&head()));
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert_eq!(r.alpha_row(1).0, "published");
+    let p = r.alpha_outcome().await;
+    assert_eq!(p["latest_request"]["tag"], "v1.1.0-alpha.5");
+    assert_eq!(p["latest_request"]["republished"], true);
+}
+
+#[tokio::test]
+async fn the_tag_is_looked_for_on_the_commit_the_run_built() {
+    let r = followed("alpha_run_commit", false).await;
+    let built = "c3".repeat(32);
+    r.fake
+        .tags
+        .lock()
+        .unwrap()
+        .push(tag_at("v1.1.0-alpha.8", &built));
+    set_run(&r, "completed", Some("success"), Some(&built));
+    r.hub.release.prerelease_pass(r.now()).await;
+    let row = r.alpha_row(1);
+    assert_eq!(
+        (row.0.as_str(), row.1.as_deref(), row.2.as_deref()),
+        ("published", Some("v1.1.0-alpha.8"), Some(built.as_str()))
+    );
+    let p = r.alpha_outcome().await;
+    assert_eq!(p["latest_request"]["commit"], head());
+    assert_eq!(p["latest_request"]["run_commit"], built);
+}
+
+#[tokio::test]
+async fn a_failed_run_a_run_with_no_tag_and_refused_reads_end_apart() {
+    let r = followed("alpha_failed", false).await;
+    set_run(&r, "completed", Some("failure"), None);
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert_eq!(r.alpha_row(1).0, "failed");
+
+    let r = followed("alpha_nottag", false).await;
+    set_run(&r, "completed", Some("success"), None);
+    for _ in 0..2 {
+        r.hub.release.prerelease_pass(r.now()).await;
+        assert_ne!(r.alpha_row(1).0, "not_published");
+    }
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert_eq!(r.alpha_row(1).0, "not_published");
+
+    let r = followed("alpha_lost", false).await;
+    *r.fake.run.lock().unwrap() = Err(SourceError::Unavailable("down".into()));
+    for _ in 0..2 {
+        r.hub.release.prerelease_pass(r.now()).await;
+        assert_eq!(r.alpha_row(1).0, "queued");
+    }
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert_eq!(r.alpha_row(1).0, "lost");
+
+    // A row older than 35 days is given up.
+    let r = followed("alpha_old", false).await;
+    r.clock.advance(36 * DAY);
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert_eq!(r.alpha_row(1).0, "lost");
+}
+
+#[tokio::test]
+async fn with_no_live_row_the_follower_makes_no_call_and_a_dropped_key_loses_the_row() {
+    let r = Rig::alpha_named("alpha_idle").await;
+    r.hub.release.prerelease_pass(r.now()).await;
+    assert!(r.fake.calls().is_empty());
+    assert_eq!(r.post_alpha(&abody(1)).await.status, StatusCode::ACCEPTED);
+    // The service no longer has the key.
+    let r2 = r.reopen();
+    r2.hub.release.prerelease_pass(r2.now()).await;
+    assert_eq!(r2.alpha_row(1).0, "lost");
+    assert_eq!(r2.fake.count("run"), 0);
+}
+
+#[tokio::test]
+async fn a_row_left_in_dispatching_is_lost_after_a_restart_with_its_answer() {
+    let r = Rig::alpha_named("alpha_restart").await;
+    let n = r
+        .hub
+        .db
+        .prerelease_insert(&rid(1), "svc", &head(), "1.1.0", None, None, T0)
+        .unwrap();
+    assert!(matches!(n, hub::release::prerelease::PreInserted::New));
+    let r2 = r.reopen();
+    assert_eq!(r2.alpha_row(1).0, "lost");
+    // A repeat of the request would get this stored answer.
+    let (status, body): (i64, String) = r2
+        .conn()
+        .query_row(
+            "SELECT answer_status, answer_body FROM prereleases WHERE request_id = ?1",
+            [rid(1)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, 502);
+    assert!(body.contains("dispatch_unknown") && body.contains("maybe_started"));
+}
+
+#[tokio::test]
+async fn a_ruleset_refusal_of_the_stable_tag_says_so_in_the_answer_and_the_audit() {
+    let r = Rig::new("rel_ruleset").await;
+    *r.fake.create.lock().unwrap() = Err(WriteError::RefRuleset(422));
+    let res = r.post(&body(1, "v1.1.0")).await;
+    assert_eq!(res.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        res.json(),
+        json!({"error": "ref_refused", "reason": "ruleset"})
+    );
+    let a = &r.audit()[0];
+    assert_eq!(
+        (a.4["step"].clone(), a.4["reason"].clone()),
+        (json!("ref"), json!("ruleset"))
+    );
+    assert_eq!(a.4["github_status"], 422);
+    // Another refusal keeps the plain answer.
+    let r = Rig::new("rel_ruleset_plain").await;
+    *r.fake.create.lock().unwrap() = Err(WriteError::RefRefused(403));
+    assert_eq!(
+        r.post(&body(1, "v1.1.0")).await.json(),
+        json!({"error": "ref_refused"})
+    );
 }

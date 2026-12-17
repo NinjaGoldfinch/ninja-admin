@@ -1,0 +1,17 @@
+{
+  "name": "example-recorder",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "example-lib": "0.1.0"
+  },
+  "meta": {
+    "version": "0.1.0"
+  }
+}

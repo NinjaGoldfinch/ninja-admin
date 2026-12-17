@@ -65,3 +65,9 @@ that real git (with `gpg.format=ssh`) made with the throwaway key in
 `crates/hub/tests/keys`: one for a 40-character commit and one for a
 64-character commit, both for tag `v1.2.3`, tagger `ninja-admin-hub
 <tagger@example.com>` and 1797411600 seconds. The key is never in `fixtures/`.
+
+`bump/` holds hand-written files for the version-bump edits (P3-05), in the shape
+of the real ones with made-up content: `kage-api/pyproject.toml`,
+`kage-api/uv.lock` and `kage-api/openapi.json`, and `kage-recorder/package.json`.
+kage-api is a private repository, so none of its real files is copied. For
+ninja-admin the test reads the repository's own `Cargo.toml` and `Cargo.lock`.

@@ -175,3 +175,5 @@ Status: Answered.
 
 2026-12-16: the panel starts a release-prep.yml workflow in each service's repository that opens the version-bump pull request, so that CI runs on it (P3-05 builds this; the exact token arrangement is decided in P3-05's plan).
 
+2026-12-17: Sam's update to the earlier answer. The hub opens the version-bump pull request itself through its GitHub App (contents and pull requests write, for the one repository, with a token made for each request). There is no `release-prep.yml` in the service repositories. A pull request opened with a workflow's own `GITHUB_TOKEN` starts no CI without approval, while one opened with an App installation token runs the repository's `pull_request` workflows.
+

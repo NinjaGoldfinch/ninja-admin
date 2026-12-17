@@ -1,0 +1,28 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Example API",
+    "description": "A made-up document used as a test fixture",
+    "version": "0.6.0"
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "Build": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ]
+      }
+    }
+  }
+}

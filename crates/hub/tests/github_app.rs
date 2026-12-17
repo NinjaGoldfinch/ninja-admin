@@ -260,3 +260,181 @@ fn a_token_and_its_cache_print_nothing() {
     cache.store(token("tok-secret"), NOW);
     assert_eq!(format!("{cache:?}"), "TokenCache(<set>)");
 }
+
+// ---- the per-bump token (P3-05) ----
+
+mod bump_token {
+    use hub::sources::github_app::{
+        DispatchTokenError, bump_token_request_body, parse_bump_token_answer,
+        parse_contents_token_answer, parse_dispatch_token_answer, parse_token_answer,
+    };
+
+    const REPO: &str = "NinjaGoldfinch/riot-proxy";
+
+    fn body(token: &str, permissions: &str, selection: &str, repos: &str) -> Vec<u8> {
+        format!(
+            r#"{{"token":"{token}","permissions":{permissions},"repository_selection":"{selection}","repositories":{repos}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn one(name: &str) -> String {
+        format!(r#"[{{"id":1,"name":"x","full_name":"{name}"}}]"#)
+    }
+
+    const BOTH: &str = r#"{"contents":"write","pull_requests":"write"}"#;
+
+    #[test]
+    fn the_request_body_asks_for_one_repository_and_the_two_writes() {
+        let v: serde_json::Value =
+            serde_json::from_str(&bump_token_request_body("riot-proxy")).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "repositories": ["riot-proxy"],
+                "permissions": { "contents": "write", "pull_requests": "write" }
+            })
+        );
+    }
+
+    #[test]
+    fn both_writes_pass_with_and_without_metadata_read() {
+        let t = parse_bump_token_answer(&body("tok-b", BOTH, "selected", &one(REPO)), REPO);
+        assert_eq!(t.unwrap().expose(), "tok-b");
+        let with = r#"{"contents":"write","pull_requests":"write","metadata":"read"}"#;
+        assert!(parse_bump_token_answer(&body("t", with, "selected", &one(REPO)), REPO).is_ok());
+        // The repository name is compared without regard to ASCII case.
+        let lower = one("ninjagoldfinch/RIOT-proxy");
+        assert!(parse_bump_token_answer(&body("t", BOTH, "selected", &lower), REPO).is_ok());
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let sel = one(REPO);
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "pull_requests read only",
+                body(
+                    "t",
+                    r#"{"contents":"write","pull_requests":"read"}"#,
+                    "selected",
+                    &sel,
+                ),
+            ),
+            (
+                "pull_requests missing",
+                body("t", r#"{"contents":"write"}"#, "selected", &sel),
+            ),
+            (
+                "contents missing",
+                body("t", r#"{"pull_requests":"write"}"#, "selected", &sel),
+            ),
+            (
+                "contents read",
+                body(
+                    "t",
+                    r#"{"contents":"read","pull_requests":"write"}"#,
+                    "selected",
+                    &sel,
+                ),
+            ),
+            (
+                "an extra permission",
+                body(
+                    "t",
+                    r#"{"contents":"write","pull_requests":"write","actions":"write"}"#,
+                    "selected",
+                    &sel,
+                ),
+            ),
+            (
+                "metadata write",
+                body(
+                    "t",
+                    r#"{"contents":"write","pull_requests":"write","metadata":"write"}"#,
+                    "selected",
+                    &sel,
+                ),
+            ),
+            ("selection all", body("t", BOTH, "all", &sel)),
+            (
+                "two repositories",
+                body(
+                    "t",
+                    BOTH,
+                    "selected",
+                    &format!(
+                        r#"[{{"full_name":"{REPO}"}},{{"full_name":"NinjaGoldfinch/other"}}]"#
+                    ),
+                ),
+            ),
+            (
+                "another repository",
+                body("t", BOTH, "selected", &one("NinjaGoldfinch/other")),
+            ),
+            ("no repositories", body("t", BOTH, "selected", "[]")),
+            (
+                "no permissions",
+                format!(
+                    r#"{{"token":"t","repository_selection":"selected","repositories":{}}}"#,
+                    one(REPO)
+                )
+                .into_bytes(),
+            ),
+            (
+                "no selection",
+                format!(
+                    r#"{{"token":"t","permissions":{BOTH},"repositories":{}}}"#,
+                    one(REPO)
+                )
+                .into_bytes(),
+            ),
+            (
+                "no repositories field",
+                format!(
+                    r#"{{"token":"t","permissions":{BOTH},"repository_selection":"selected"}}"#
+                )
+                .into_bytes(),
+            ),
+        ];
+        for (what, b) in cases {
+            let r = parse_bump_token_answer(&b, REPO);
+            assert_eq!(r.err(), Some(DispatchTokenError::TooWide), "{what}");
+        }
+        for b in [&b"not json"[..], b"{}", b"[]"] {
+            let r = parse_bump_token_answer(b, REPO);
+            assert_eq!(r.err(), Some(DispatchTokenError::Malformed));
+        }
+        let r = parse_bump_token_answer(&body("a b", BOTH, "selected", &sel), REPO);
+        assert_eq!(r.err(), Some(DispatchTokenError::Malformed));
+    }
+
+    #[test]
+    fn the_other_checks_refuse_each_others_answers() {
+        let sel = one(REPO);
+        let contents = body("t", r#"{"contents":"write"}"#, "selected", &sel);
+        let bump = body("t", BOTH, "selected", &sel);
+        assert!(parse_bump_token_answer(&contents, REPO).is_err());
+        assert!(parse_contents_token_answer(&bump, REPO).is_err());
+        assert!(parse_dispatch_token_answer(&bump, REPO).is_err());
+        // The everyday check refuses any write.
+        assert!(parse_token_answer(&bump).is_err());
+        let read = body(
+            "t",
+            r#"{"contents":"read","pull_requests":"read"}"#,
+            "selected",
+            &sel,
+        );
+        assert!(parse_token_answer(&read).is_ok());
+        assert!(parse_bump_token_answer(&read, REPO).is_err());
+    }
+
+    #[test]
+    fn the_everyday_request_still_asks_for_read_only() {
+        let v: serde_json::Value = serde_json::from_str(&super::token_request_body()).unwrap();
+        let p = v["permissions"].as_object().unwrap();
+        assert_eq!(p["pull_requests"], "read");
+        assert!(p.values().all(|l| l == "read"));
+        assert_eq!(p.len(), super::READ_PERMISSIONS.len());
+    }
+}

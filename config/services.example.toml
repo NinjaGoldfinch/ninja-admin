@@ -52,3 +52,14 @@ release = { tag_pattern = "v<semver>", version_file = { path = "Cargo.toml", kin
 # pre-release and its boolean input (a bare file name and a plain input name;
 # the workflow must not be the deploy workflow):
 # release = { prerelease = { workflow = "ci.yml", input = "publish_release" } }
+# bump_files lists the other files a version bump changes with the version
+# file (P3-05): up to 4 entries of { path = "...", kind = "..." }, each path
+# different and not the version_file path. kind is `cargo-lock` (only with a
+# `cargo` version file), `uv-lock` (only with `pyproject`; at most one of each)
+# or `openapi` (any version file; the `info.version` of an OpenAPI document).
+# Absent: only the version file changes. An older hub refuses the key.
+# ninja-admin:
+# release = { bump_files = [{ path = "Cargo.lock", kind = "cargo-lock" }] }
+# kage-api:
+# release = { version_file = { path = "pyproject.toml", kind = "pyproject" }, bump_files = [{ path = "uv.lock", kind = "uv-lock" }, { path = "openapi.json", kind = "openapi" }] }
+# kage-recorder: none (only package.json changes).

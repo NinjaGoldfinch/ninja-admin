@@ -412,12 +412,25 @@ impl Db {
     }
 }
 
+/// The step is always `unknown`: after a panic or a restart the hub cannot say
+/// which step the job had reached. It is never written to `failed_step`.
 fn unknown_bump_body() -> Value {
     json!({
-        "error": "bump_unknown", "branch_left": true,
+        "error": "bump_unknown", "branch_left": true, "step": "unknown",
         "message": "GitHub did not say whether the branch or the pull request was made; \
                     check GitHub and delete the branch by hand if it is not wanted",
     })
+}
+
+/// The `409 bump_open` answer, with the open bump's number and, when known, its URL.
+fn bump_open_answer(row: &StoredBump, repo: &str, base: Summary) -> Answer {
+    let r = BumpRefusal::BumpOpen;
+    let mut a = Answer::check_failed(StatusCode::CONFLICT, r.name(), base);
+    a.body = json!({"error": r.name(), "message": r.meaning(), "pr_number": row.pr_number});
+    if let Some(n) = row.pr_number {
+        a.body["pr_url"] = json!(pr_url(repo, n));
+    }
+    a
 }
 
 // ---- the preview ----
@@ -646,8 +659,7 @@ pub(super) async fn post_bump(State(r): State<Arc<Release>>, req: Request) -> Re
 
 impl Release {
     fn bump_repeat(rec: &StoredBump, service: &Service, b: &BumpBody, base: Summary) -> Answer {
-        let _ = service;
-        if rec.service != b.service || rec.version != b.version || rec.commit_id != b.commit {
+        if rec.service != service.name || rec.version != b.version || rec.commit_id != b.commit {
             return Answer::check_failed(StatusCode::CONFLICT, "request_id_reused", base);
         }
         let under_way = || Answer::check_failed(StatusCode::CONFLICT, "under_way", base.clone());
@@ -833,12 +845,7 @@ impl Release {
             Err(()) => return database_unavailable(base).into_response(),
         };
         if let Some(row) = live {
-            let r = BumpRefusal::BumpOpen;
-            let mut a = Answer::check_failed(StatusCode::CONFLICT, r.name(), base);
-            a.body = json!({
-                "error": r.name(), "message": r.meaning(), "pr_number": row.pr_number,
-            });
-            return a.into_response();
+            return bump_open_answer(&row, &service.repo, base).into_response();
         }
         let latest = release_rules::stable_tags(&release.tag_pattern, &reads.tags)
             .first()
@@ -946,11 +953,15 @@ impl Release {
             }
             Ok(BumpInserted::Live) => {
                 self.release_attempt(now);
-                BumpDone::Answer(Box::new(Answer::check_failed(
-                    StatusCode::CONFLICT,
-                    "under_way",
-                    job.summary,
-                )))
+                // Lost the race on the one-live index: read the winner again.
+                let svc = job.service.clone();
+                let answer = match self.on_db(move |d| d.bump_live_for(&svc)).await {
+                    Ok(Some(row)) => bump_open_answer(&row, &job.repo, job.summary),
+                    Ok(None) | Err(()) => {
+                        Answer::check_failed(StatusCode::CONFLICT, "under_way", job.summary)
+                    }
+                };
+                BumpDone::Answer(Box::new(answer))
             }
             Err(()) => {
                 self.release_attempt(now);

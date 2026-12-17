@@ -427,14 +427,22 @@ version of the tag:
 | `ninja-admin` | `release = { required_checks = ["check"] }` (the default `Cargo.toml`, `cargo` fits) |
 | `riot-proxy` | `release = { required_checks = ["<CI_CHECK_NAME>"] }` (read the name from the commit's checks page; the default `Cargo.toml`, `cargo` fits) |
 | `ninjagoldfinch-lol` | `release = { version_file = { path = "package.json", kind = "npm" } }` (its root `package.json` holds the version; it has no release workflow, so no GitHub release appears and notes stay pending until they are given up after 24 hours) |
-| `kage-api` | a Node service, so the npm form above; its repository is not public, so confirm that its root `package.json` holds the version |
+| `kage-api` | `release = { required_checks = ["check"], version_file = { path = "pyproject.toml", kind = "pyproject" } }` (a Python service: its version is `version` in the `[project]` table of `pyproject.toml`, and its CI gate is the job `check`. Its own build reads the version line by line, so the line must stay in the plain form `version = "X.Y.Z"` directly under `[project]`. `uv.lock` is not read here, but main's `check` fails when `uv.lock` does not match) |
+| `kage-recorder` | `release = { required_checks = ["Version", "Test (windows-latest)", "Third-party notices", "Build (windows-latest)", "Build (windows-latest, devtools)"], version_file = { path = "package.json", kind = "npm" } }` (these are the check runs that its CI starts on a push to main) |
 
 Check the result with `ninja-admin-hub --check`: it prints `release signing key
 set (SHA256:...)` and `release tagger set`, never the name or the email.
 Without the key and the table every release answers `signing_not_set`.
 
-Things to know. The panel makes stable versions only (`kage-recorder` has only
-alpha tags today). A tag made with an App token does start the release
+Things to know. The panel makes stable versions only. `kage-recorder`'s stable
+release is the panel's signed tag: its CI publishes a release when a pushed
+`vX.Y.Z` tag equals the version in `package.json`. The panel ignores its alpha
+tags, and publishing alphas is a separate action coming in a later task.
+`kage-recorder` has a tag ruleset named `release tags` that lets only
+repository admins create a stable `v*` tag. Before its first release from the
+panel, add the hub's GitHub App to that ruleset's bypass list (repository
+Settings, Rules, Rulesets). Until then GitHub refuses the tag and no release is
+made. This has not been tried yet. A tag made with an App token does start the release
 workflow. If you add a tag ruleset later, it must let the App create `v*`
 tags. A ruleset on the default branches and on `v*` tags is also the way to
 narrow what a contents-write token could do.

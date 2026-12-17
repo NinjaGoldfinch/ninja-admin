@@ -880,8 +880,11 @@ differences listed below.
   `Cargo.toml` and `cargo`. The default keeps `release = {}` working for a Rust
   service, and a wrong default refuses the release (`version_file_missing`)
   instead of skipping the check, so there is no "none". A Node service writes
-  `{ path = "package.json", kind = "npm" }`; kage-recorder must. `kind` is
-  exactly `cargo` or `npm`. `path` is 1 to 200 bytes in parts joined by `/`,
+  `{ path = "package.json", kind = "npm" }`; kage-recorder must. A Python
+  service writes `{ path = "pyproject.toml", kind = "pyproject" }`, which reads
+  `version` of the top-level `[project]` table; a version listed in
+  `project.dynamic` is `version_file_no_version`. `kind` is exactly `cargo`,
+  `npm` or `pyproject`. `path` is 1 to 200 bytes in parts joined by `/`,
   each of ASCII letters, digits, `.`, `_` and `-`, with no empty part, no `.` or
   `..` part and no `..` anywhere, so no leading `/`. Both are checked when the
   config is read, and the errors name the key and never hold the value. One file
@@ -906,7 +909,10 @@ differences listed below.
     workflow uses. Otherwise the version is W, or else a non-empty string P.
     `version.workspace = true` is a table, so it resolves only through W.
     `npm`: the file is JSON, a top-level object, and `version` must be a
-    non-empty string. A version is returned exactly as written, never trimmed.
+    non-empty string. `pyproject`: the file is TOML, the top-level `project`
+    must be a table, a `dynamic` that is present must be an array of strings
+    without `version` (also when a static version is there), and `version` must
+    be a non-empty string; each failure is `version_file_no_version`. A version is returned exactly as written, never trimmed.
     No refusal holds the parser's text or any text from the file.
   - **The refusals,** in order: `version_file_missing`, `version_file_too_large`
     (over 64 KiB decoded), `version_file_not_utf8`, `version_file_unparseable`,
@@ -952,7 +958,11 @@ differences listed below.
   For the version file: the hub reads TOML and JSON by their grammar, while
   riot-proxy's workflow takes the first line that is exactly `version = "..."`,
   so a file the two read differently can pass here and still fail in CI after
-  the tag. One file is checked for each service, so a service whose workflow
+  the tag. For `pyproject` the same holds against kage-api's build, which takes
+  the first `version =` line under a line that is exactly `[project]`: a dotted
+  key, an inline table, single quotes, an indent or a comment on the header
+  passes here and fails in CI after the tag. A version in a PEP 440 form other
+  than MAJOR.MINOR.PATCH never matches, and `uv.lock` is not read. One file is checked for each service, so a service whose workflow
   checks more than one (ninja-monitor's release.yml checks `Cargo.toml` and
   `ingest/Cargo.toml`) is checked here on the one it names. The check believes
   the text it is given: P3-03 must read the file at the commit of the `Allowed`,

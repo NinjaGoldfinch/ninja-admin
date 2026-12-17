@@ -1,4 +1,5 @@
 <script lang="ts">
+import { alphaConfirmText } from "./releases";
 import { BUTTON_CLASS } from "./signin";
 
 // The confirmation for a release. It names the service, the version and the
@@ -10,6 +11,9 @@ let {
 	version,
 	commit,
 	notes,
+	kind = "stable",
+	branch = "",
+	existing = null,
 	onconfirm,
 	oncancel,
 }: {
@@ -18,11 +22,37 @@ let {
 	commit: string;
 	// The cleaned text that will be sent, or null for none.
 	notes: string | null;
+	// An alpha has no notes box and no version tag: CI names it.
+	kind?: "stable" | "alpha";
+	branch?: string;
+	// The newest alpha when it is already on this commit.
+	existing?: string | null;
 	onconfirm: () => void;
 	oncancel: () => void;
 } = $props();
 </script>
 
+{#if kind === "alpha"}
+<div
+	class="mt-2 rounded-md border border-border-strong bg-raised p-3 text-sm text-text"
+	data-confirm
+	data-confirm-alpha
+>
+	<p class="font-medium">Publish an {alphaConfirmText(version, branch, commit)}?</p>
+	<p class="mt-2 text-2">
+		CI names the alpha and publishes it. A fresh passkey check is needed.
+	</p>
+	{#if existing !== null}
+		<p class="mt-2 text-13 text-warn" data-confirm-existing>
+			This commit already has {existing}. CI builds it again and replaces that alpha's files.
+		</p>
+	{/if}
+	<div class="mt-3 flex gap-2">
+		<button type="button" class={BUTTON_CLASS} onclick={onconfirm}>Publish alpha</button>
+		<button type="button" class={BUTTON_CLASS} onclick={oncancel}>Cancel</button>
+	</div>
+</div>
+{:else}
 <div
 	class="mt-2 rounded-md border border-border-strong bg-raised p-3 text-sm text-text"
 	data-confirm
@@ -42,3 +72,4 @@ let {
 		<button type="button" class={BUTTON_CLASS} onclick={oncancel}>Cancel</button>
 	</div>
 </div>
+{/if}

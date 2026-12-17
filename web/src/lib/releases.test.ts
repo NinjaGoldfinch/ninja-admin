@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import {
+	ALPHA_LIVE,
+	ALPHA_STEP_UP_TEXT,
+	alphaConfirmText,
+	alphaReasonText,
+	alphaTagLink,
+	builtOtherText,
 	cleanNotes,
 	clockTime,
 	FOLLOWING,
@@ -8,12 +14,16 @@ import {
 	NOTES_MAX,
 	notesStateText,
 	notVerifiedText,
+	PRERELEASE_REFUSAL_TEXT,
+	PRERELEASE_STATE_TEXT,
 	parsePreview,
 	previewReasonText,
 	RELEASE_REFUSAL_TEXT,
 	RELEASE_STEP_UP_TEXT,
+	refRefusedText,
 	releaseReasonText,
 	requestStateText,
+	runLink,
 	SIGNING_NOT_SET_TEXT,
 	tagLink,
 } from "./releases";
@@ -379,4 +389,369 @@ test("the last read time is HH:MM:SS in local time, zero-padded", () => {
 	expect(
 		lastReadText(new Date(2026, 11, 14, 12, 3, 41), "GitHub did not answer."),
 	).toBe("Last read 12:03:41. GitHub did not answer.");
+});
+
+// ---- alpha builds ----
+
+const SHA64 = "0123456789abcdef".repeat(4);
+
+const goodPre = () => ({
+	configured: true,
+	workflow: "ci.yml",
+	branch: "main",
+	declared: "0.1.0",
+	outcome: "allowed",
+	message: "an alpha may be asked for",
+	newest: { tag: "v0.1.0-alpha.23", commit: SHA },
+	latest_request: {
+		request_id: "r",
+		commit: SHA,
+		run_commit: SHA,
+		version: "0.1.0",
+		state: "published",
+		run_id: 123,
+		tag: "v0.1.0-alpha.23",
+		republished: false,
+	},
+});
+
+test("parsePreview reads the prerelease object, with 40 or 64 character commits", () => {
+	const p = parsePreview({ ...good(), prerelease: goodPre() });
+	expect(p?.prerelease).toEqual({
+		configured: true,
+		branch: "main",
+		declared: "0.1.0",
+		outcome: "allowed",
+		newest: { tag: "v0.1.0-alpha.23", commit: SHA },
+		latestRequest: {
+			requestId: "r",
+			commit: SHA,
+			runCommit: SHA,
+			version: "0.1.0",
+			state: "published",
+			runId: 123,
+			tag: "v0.1.0-alpha.23",
+			republished: false,
+		},
+	});
+	const q = parsePreview({
+		...good(),
+		commit: SHA64,
+		prerelease: {
+			...goodPre(),
+			newest: { tag: "v0.1.0-alpha.1", commit: SHA64 },
+			latest_request: {
+				...goodPre().latest_request,
+				commit: SHA64,
+				run_commit: null,
+				run_id: null,
+				tag: null,
+				state: "dispatching",
+			},
+		},
+	});
+	expect(q?.prerelease?.newest?.commit).toBe(SHA64);
+	expect(q?.prerelease?.latestRequest?.runCommit).toBeNull();
+	expect(q?.prerelease?.latestRequest?.runId).toBeNull();
+});
+
+test("an absent or malformed prerelease gives null and leaves the stable card alone", () => {
+	const stable = parsePreview(good());
+	expect(stable?.prerelease).toBeNull();
+	for (const bad of [
+		null,
+		[],
+		"x",
+		{ ...goodPre(), configured: "yes" },
+		{ ...goodPre(), branch: 3 },
+		{ ...goodPre(), outcome: "Bad Name" },
+		{ ...goodPre(), declared: 5 },
+		{ ...goodPre(), declared: "1".repeat(65) },
+	]) {
+		const p = parsePreview({ ...good(), prerelease: bad });
+		expect(p, JSON.stringify(bad)).not.toBeNull();
+		expect(p?.prerelease).toBeNull();
+		expect({ ...p, prerelease: null }).toEqual(stable);
+	}
+});
+
+test("a malformed newest or latest_request is null on its own", () => {
+	for (const newest of [
+		{ tag: "v1.0.0", commit: SHA },
+		{ tag: "v0.1.0-alpha.1", commit: "abc" },
+		{ tag: "v0.1.0-alpha.1", commit: SHA.toUpperCase() },
+		"x",
+		{},
+	]) {
+		const p = parsePreview({ ...good(), prerelease: { ...goodPre(), newest } });
+		expect(p?.prerelease?.newest, JSON.stringify(newest)).toBeNull();
+		expect(p?.prerelease?.latestRequest).not.toBeNull();
+	}
+	const lr = goodPre().latest_request;
+	for (const bad of [
+		"x",
+		{ ...lr, request_id: 1 },
+		{ ...lr, commit: "abc" },
+		{ ...lr, run_commit: "abc" },
+		{ ...lr, version: 3 },
+		{ ...lr, state: "Bad State" },
+		{ ...lr, run_id: 0 },
+		{ ...lr, run_id: 1.5 },
+		{ ...lr, run_id: 2 ** 53 },
+		{ ...lr, run_id: "7" },
+		{ ...lr, tag: 5 },
+		{ ...lr, republished: "yes" },
+	]) {
+		const p = parsePreview({
+			...good(),
+			prerelease: { ...goodPre(), latest_request: bad },
+		});
+		expect(p?.prerelease?.latestRequest, JSON.stringify(bad)).toBeNull();
+		expect(p?.prerelease?.newest).not.toBeNull();
+	}
+	// A missing republished counts as false.
+	const { republished: _r, ...noRep } = lr;
+	const p = parsePreview({
+		...good(),
+		prerelease: { ...goodPre(), latest_request: noRep },
+	});
+	expect(p?.prerelease?.latestRequest?.republished).toBe(false);
+});
+
+test("the hub's alpha message and workflow are never read", () => {
+	const p = parsePreview({
+		...good(),
+		prerelease: {
+			...goodPre(),
+			message: "evil message",
+			workflow: "evil.yml",
+			run_url: "https://evil.example/run",
+			tag_url: "https://evil.example/tag",
+		},
+	});
+	expect(JSON.stringify(p)).not.toContain("evil");
+});
+
+// Every name and state the alpha code can send, read from prerelease.rs.
+function alphaNames(src: {
+	pre: string;
+	file: string;
+	release: string;
+}): Set<string> {
+	const names = new Set<string>();
+	const add = (re: RegExp, text: string) => {
+		for (const m of text.matchAll(re)) names.add(m[1] as string);
+	};
+	if (src.pre === "") return names;
+	add(new RegExp(`"error":\\s*"(${NAMED})"`, "g"), src.pre);
+	add(
+		new RegExp(
+			`check_failed\\(\\s*(?:StatusCode::[A-Z_]+,\\s*)?"(${NAMED})"`,
+			"g",
+		),
+		src.pre,
+	);
+	// PrereleaseRefusal::name(): Variant => "name",
+	const fn = /pub fn name\(self\) -> &'static str \{([\s\S]*?)\n {4}\}/.exec(
+		src.pre,
+	);
+	add(new RegExp(`=>\\s*"(${NAMED})",`, "g"), fn?.[1] ?? "");
+	// The version file's names, which PrereleaseRefusal::File passes on.
+	const vf = /pub fn name\(self\) -> &'static str \{([\s\S]*?)\n {4}\}/.exec(
+		src.file,
+	);
+	add(new RegExp(`=>\\s*"(version_file_${NAMED})",`, "g"), vf?.[1] ?? "");
+	// bad_request() and database_unavailable() in release.rs, used here.
+	if (
+		/\bbad_request\(\)/.test(src.pre) &&
+		/"error": "bad_request"/.test(src.release)
+	) {
+		names.add("bad_request");
+	}
+	if (
+		/\bdatabase_unavailable\(/.test(src.pre) &&
+		/"error": "unavailable"/.test(src.release)
+	) {
+		names.add("unavailable");
+	}
+	return names;
+}
+
+function alphaStates(pre: string): Set<string> {
+	const out = new Set<string>();
+	for (const c of ["LIVE", "FINAL"]) {
+		const m = new RegExp(`const ${c}: &str = "\\(([^)]*)\\)";`).exec(pre);
+		for (const x of (m?.[1] ?? "").matchAll(/'([a-z_]+)'/g)) {
+			out.add(x[1] as string);
+		}
+	}
+	return out;
+}
+
+const alphaSource = () => ({
+	pre: read("prerelease.rs"),
+	file: read("version_file.rs"),
+	release: read("release.rs"),
+});
+
+test("the alpha scan finds the names and states it should", () => {
+	const names = alphaNames(alphaSource());
+	for (const n of [
+		"head_moved",
+		"dispatch_unknown",
+		"dispatch_refused",
+		"app_cannot_dispatch",
+		"token_refused",
+		"no_prerelease",
+		"already_released",
+		"version",
+		"commit",
+		"checks_failed",
+		"version_file_missing",
+		"request_id_reused",
+		"under_way",
+		"rate_limited",
+		"github_not_set",
+		"unknown_service",
+		"github_unavailable",
+		"bad_request",
+		"unavailable",
+	]) {
+		expect(names.has(n), n).toBe(true);
+	}
+	const states = alphaStates(alphaSource().pre);
+	for (const st of [
+		"dispatching",
+		"queued",
+		"waiting",
+		"running",
+		"published",
+		"not_published",
+		"failed",
+		"refused",
+		"lost",
+	]) {
+		expect(states.has(st), st).toBe(true);
+	}
+	// A scan that reads nothing must fail, not pass.
+	expect(alphaNames({ pre: "", file: "", release: "" }).size).toBe(0);
+	expect(alphaStates("").size).toBe(0);
+});
+
+test("every alpha name and state has a fixed text", () => {
+	const names = [...alphaNames(alphaSource())];
+	expect(names.length).toBeGreaterThanOrEqual(20);
+	expect(names.filter((n) => !PRERELEASE_REFUSAL_TEXT.has(n))).toEqual([]);
+	const states = [...alphaStates(alphaSource().pre)];
+	expect(states).toHaveLength(9);
+	expect(states.filter((n) => !PRERELEASE_STATE_TEXT.has(n))).toEqual([]);
+	for (const st of ALPHA_LIVE) expect(states).toContain(st);
+	// Only names the hub sends, bar the step-up one.
+	const extra = [...PRERELEASE_REFUSAL_TEXT.keys()].filter(
+		(n) => !names.includes(n) && n !== "step_up_required",
+	);
+	expect(extra).toEqual([]);
+});
+
+test("'No run was started.' is never said where a run may have started", () => {
+	for (const n of ["dispatch_unknown"]) {
+		expect(alphaReasonText(n)).not.toContain("No run was started");
+		expect(alphaReasonText(n)).toContain("may have started");
+	}
+	expect(PRERELEASE_STATE_TEXT.get("lost")).not.toContain("No run was started");
+	expect(PRERELEASE_STATE_TEXT.get("lost")).toContain("may have started");
+	expect(alphaReasonText("already_released")).toBe(
+		"Declare the next version to publish alphas.",
+	);
+	expect(alphaReasonText("__proto__")).toBe("__proto__");
+	expect(alphaReasonText("odd")).toBe("odd");
+});
+
+test("the alpha step-up texts have the keys of the shared ones", () => {
+	expect(Object.keys(ALPHA_STEP_UP_TEXT).sort()).toEqual(
+		Object.keys(STEP_UP_TEXT).sort(),
+	);
+	for (const v of Object.values(ALPHA_STEP_UP_TEXT)) {
+		expect(v).toContain("No run was started.");
+	}
+});
+
+test("runLink needs a good repository and a whole run id above 0", () => {
+	expect(runLink("o/r", 123)).toBe("https://github.com/o/r/actions/runs/123");
+	for (const id of [
+		0,
+		-1,
+		1.5,
+		Number.NaN,
+		2 ** 53,
+		Number.POSITIVE_INFINITY,
+	]) {
+		expect(runLink("o/r", id), String(id)).toBeNull();
+	}
+	for (const repo of [null, "o", "../r", "o/..", "o/r?x", "o/r/x", "o/r\n"]) {
+		expect(runLink(repo, 5), String(repo)).toBeNull();
+	}
+});
+
+test("alphaTagLink has its own strict rule, and tagLink stays stable-only", () => {
+	const goodTags = ["v0.1.0-alpha.23", "0.1.0-alpha.0", "app-v10.0.2-beta.7"];
+	for (const t of goodTags) {
+		expect(alphaTagLink("o/r", t), t).toBe(
+			`https://github.com/o/r/releases/tag/${t}`,
+		);
+		expect(tagLink("o/r", t), t).toBeNull();
+	}
+	const bad = [
+		"v0.1.0-alpha.023",
+		"v0.01.0-alpha.1",
+		"v0.1.0-alpha",
+		"v0.1.0-.1",
+		"v0.1.0-alpha1.1",
+		"v0.1.0-al1pha.1",
+		`v0.1.0-${"a".repeat(21)}.1`,
+		`${"a".repeat(33)}0.1.0-alpha.1`,
+		`v0.1.0-alpha.${"1".repeat(52)}`,
+		"v0.1.0-alpha.1?x=1",
+		"v0.1.0-alpha.1#a",
+		"v0.1.0-alpha.1/x",
+		"v0.1.0-alpha.1/../x",
+		"..",
+		"v0.1.0-alpha.1+b",
+		"v0.1.0-alpha.1.2",
+		"",
+		"v1.2.3",
+		"1.2.3",
+	];
+	for (const t of bad) expect(alphaTagLink("o/r", t), t).toBeNull();
+	expect(alphaTagLink(null, "v0.1.0-alpha.1")).toBeNull();
+	expect(alphaTagLink("../r", "v0.1.0-alpha.1")).toBeNull();
+	expect(alphaTagLink("o/r", `${"a".repeat(32)}0.1.0-alpha.1`)).not.toBeNull();
+	expect(tagLink("o/r", "v1.2.3")).not.toBeNull();
+	expect(alphaTagLink("o/r", "v1.2.3")).toBeNull();
+});
+
+test("the confirm and state texts are exact", () => {
+	expect(
+		alphaConfirmText("0.1.0", "main", `1a2b3c4d5e6f${"0".repeat(28)}`),
+	).toBe("alpha of 0.1.0 from main at 1a2b3c4d5e6f");
+	expect(builtOtherText("main", `fedcba9876543210${"0".repeat(24)}`)).toBe(
+		"main moved before the run started; CI built fedcba987654",
+	);
+	expect(PRERELEASE_STATE_TEXT.get("waiting")).toBe(
+		"The run is waiting for an approval on GitHub.",
+	);
+	expect(PRERELEASE_STATE_TEXT.get("failed")).toContain(
+		"Re-run its failed jobs on GitHub, or land a commit: until then this commit's checks count as failed.",
+	);
+});
+
+test("ref_refused has two texts, and only exactly 'ruleset' picks the first", () => {
+	expect(refRefusedText("ruleset")).toBe(
+		"GitHub refused the tag: a ruleset blocks it. Add the hub's GitHub App to the ruleset's bypass list.",
+	);
+	for (const r of [undefined, "Ruleset", "ruleset ", "other", ""]) {
+		expect(refRefusedText(r), String(r)).toBe(
+			"GitHub refused to create the tag's reference. If the repository has a tag ruleset, add the hub's GitHub App to its bypass list.",
+		);
+	}
 });

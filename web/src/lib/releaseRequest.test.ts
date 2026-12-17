@@ -1,5 +1,11 @@
 import { expect, test } from "vitest";
-import { getPreview, postRelease, releaseBody } from "./releaseRequest";
+import {
+	getPreview,
+	postPrerelease,
+	postRelease,
+	prereleaseBody,
+	releaseBody,
+} from "./releaseRequest";
 
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 
@@ -158,4 +164,106 @@ test("the preview answers map to their kinds", async () => {
 		error: "rate_limited",
 	});
 	expect(await getPreview("s", reply(500))).toEqual({ kind: "no_answer" });
+});
+
+test("the alpha body has exactly three keys", () => {
+	const b = prereleaseBody("s", SHA, "id");
+	expect(Object.keys(b).sort()).toEqual(["commit", "request_id", "service"]);
+	expect(b).toEqual({ service: "s", commit: SHA, request_id: "id" });
+});
+
+const alpha = (status: number, body?: unknown) =>
+	postPrerelease(prereleaseBody("s", SHA, "id"), reply(status, body));
+
+test("the alpha post goes to its own route with the given text", async () => {
+	const seen: { path: string; init?: RequestInit }[] = [];
+	const body = prereleaseBody("s", SHA, "id");
+	const text = JSON.stringify(body);
+	const f = async (path: string, init?: RequestInit) => {
+		seen.push({ path, init });
+		throw new TypeError("down");
+	};
+	expect((await postPrerelease(body, f, text)).kind).toBe("no_answer");
+	await postPrerelease(body, f, text);
+	expect(seen[0]?.path).toBe("/api/releases/prerelease");
+	expect(seen[0]?.init?.method).toBe("POST");
+	expect(seen[0]?.init?.body).toBe(text);
+	expect(seen[1]?.init?.body).toBe(seen[0]?.init?.body);
+});
+
+test("202 is started, with a checked run id and never run_url", async () => {
+	expect(
+		await alpha(202, { run_id: 55, run_url: "https://evil.example" }),
+	).toEqual({ kind: "started", runId: 55 });
+	for (const id of [0, -1, 1.5, "7", 2 ** 53, null]) {
+		expect(await alpha(202, { run_id: id }), String(id)).toEqual({
+			kind: "started",
+			runId: null,
+		});
+	}
+	const unreadable = async () => new Response("<html", { status: 202 });
+	expect(
+		await postPrerelease(prereleaseBody("s", SHA, "id"), unreadable),
+	).toEqual({ kind: "started", runId: null });
+});
+
+test("alpha answers: step_up, signed_out, refused and no_answer", async () => {
+	expect(await alpha(403, { error: "step_up_required" })).toEqual({
+		kind: "step_up",
+	});
+	expect(await alpha(401, { error: "step_up_required" })).toEqual({
+		kind: "signed_out",
+	});
+	expect(await alpha(409, { error: "head_moved", message: "evil" })).toEqual({
+		kind: "refused",
+		error: "head_moved",
+		maybeStarted: false,
+	});
+	expect(
+		await alpha(502, { error: "dispatch_unknown", maybe_started: true }),
+	).toEqual({ kind: "refused", error: "dispatch_unknown", maybeStarted: true });
+	expect(await alpha(502, { error: "x", maybe_started: "true" })).toEqual({
+		kind: "refused",
+		error: "x",
+		maybeStarted: false,
+	});
+	expect(await alpha(500, { error: "Bad Name" })).toEqual({
+		kind: "no_answer",
+	});
+	expect(await alpha(500, {})).toEqual({ kind: "no_answer" });
+	expect(await alpha(500)).toEqual({ kind: "no_answer" });
+	expect(await alpha(200, { error: "step_up_required" })).toEqual({
+		kind: "refused",
+		error: "step_up_required",
+		maybeStarted: false,
+	});
+});
+
+test("postRelease keeps reason for ref_refused only when exactly ruleset", async () => {
+	expect(await post(502, { error: "ref_refused", reason: "ruleset" })).toEqual({
+		kind: "refused",
+		error: "ref_refused",
+		reason: "ruleset",
+		maybeCreated: false,
+	});
+	for (const r of ["Ruleset", "ruleset ", "other", 5, null]) {
+		expect(
+			await post(502, { error: "ref_refused", reason: r }),
+			String(r),
+		).toEqual({ kind: "refused", error: "ref_refused", maybeCreated: false });
+	}
+	expect(await post(502, { error: "ref_refused" })).toEqual({
+		kind: "refused",
+		error: "ref_refused",
+		maybeCreated: false,
+	});
+	// A ruleset reason on another error is dropped.
+	expect(await post(502, { error: "tag_refused", reason: "ruleset" })).toEqual({
+		kind: "refused",
+		error: "tag_refused",
+		maybeCreated: false,
+	});
+	expect(
+		await post(502, { error: "tag_not_verified", reason: "unknown_key" }),
+	).toMatchObject({ reason: "unknown_key" });
 });

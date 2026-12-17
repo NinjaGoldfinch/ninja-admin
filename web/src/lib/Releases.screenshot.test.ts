@@ -5,8 +5,15 @@ import "../styles";
 import { FakeSource, item } from "./fakeSource";
 import Releases from "./Releases.svelte";
 import {
+	ALPHA_STEP_UP_TEXT,
+	ALPHA_WAITING_TEXT,
+	alphaReasonText,
+	builtOtherText,
 	NOTES_REFUSED_TEXT,
+	PRERELEASE_STATE_TEXT,
+	PUBLISHED_AGAIN_TEXT,
 	previewReasonText,
+	REF_REFUSED_RULESET_TEXT,
 	RELEASE_STEP_UP_TEXT,
 	releaseReasonText,
 	SIGNING_NOT_SET_TEXT,
@@ -42,6 +49,32 @@ const ALLOWED = [
 	{ version: "v1.0.0", outcome: "version_mismatch", file_matches: false },
 ];
 
+// The preview's alpha object: kage-recorder's shape, with an alpha on another
+// commit than the head.
+const PRE = (extra: Record<string, unknown> = {}) => ({
+	configured: true,
+	workflow: "ci.yml",
+	branch: "main",
+	declared: "0.4.1",
+	outcome: "allowed",
+	message: "an alpha may be asked for",
+	newest: { tag: "v0.4.1-alpha.2", commit: OTHER },
+	latest_request: null,
+	...extra,
+});
+
+const PRE_REQ = (state: string, extra: Record<string, unknown> = {}) => ({
+	request_id: "request-id-0000000001",
+	commit: COMMIT,
+	run_commit: null,
+	version: "0.4.1",
+	state,
+	run_id: 777,
+	tag: null,
+	republished: false,
+	...extra,
+});
+
 const pv = (service: string, extra: Record<string, unknown> = {}) => ({
 	service,
 	repo: `o/${service}`,
@@ -67,6 +100,7 @@ const pv = (service: string, extra: Record<string, unknown> = {}) => ({
 	proposals: { patch: "v0.4.1", minor: "v0.5.0", major: "v1.0.0" },
 	results: ALLOWED,
 	latest_request: null,
+	prerelease: PRE(),
 	...extra,
 });
 
@@ -126,10 +160,12 @@ const STEP_ROUTES: Record<string, Reply> = {
 function hub(
 	previews: Record<string, Reply[]>,
 	posts: Reply[] = [{ status: 500 }],
+	alphaPosts: Reply[] = [{ status: 500 }],
 ) {
 	const calls: { path: string; body: string }[] = [];
 	const seen: Record<string, number> = {};
 	let n = 0;
+	let na = 0;
 	const f = async (path: string, init: RequestInit = {}) => {
 		calls.push({ path, body: String(init.body ?? "") });
 		let r: Reply = { status: 500 };
@@ -138,6 +174,8 @@ function hub(
 			"";
 		if (path === "/api/releases") {
 			r = posts[Math.min(n++, posts.length - 1)] ?? { status: 500 };
+		} else if (path === "/api/releases/prerelease") {
+			r = alphaPosts[Math.min(na++, alphaPosts.length - 1)] ?? { status: 500 };
 		} else if (path.startsWith("/api/releases?service=")) {
 			const s = serviceOf();
 			const list = previews[s] ?? [NO_RELEASE];
@@ -157,6 +195,8 @@ function hub(
 		f,
 		calls,
 		posts: () => calls.filter((c) => c.path === "/api/releases"),
+		alphaPosts: () =>
+			calls.filter((c) => c.path === "/api/releases/prerelease"),
 		gets: (s?: string) =>
 			calls.filter(
 				(c) =>
@@ -210,6 +250,7 @@ type Opts = {
 	onsignedout?: () => void;
 	open?: boolean;
 	followMs?: number;
+	alphaFollowMs?: number;
 	ready?: boolean;
 	now?: () => Date;
 };
@@ -235,6 +276,7 @@ async function setup(
 			newId: opts.newId ?? makeIds().newId,
 			onsignedout: opts.onsignedout ?? (() => {}),
 			followMs: opts.followMs ?? 60000,
+			alphaFollowMs: opts.alphaFollowMs ?? 60000,
 			...(opts.now ? { now: opts.now } : {}),
 		},
 	});
@@ -287,9 +329,9 @@ async function confirmRelease() {
 	button(confirmEl(), "Release")?.click();
 }
 
-async function shot(name: string) {
+async function shot(name: string, height = 760) {
 	// The whole card, with the button and what follows it.
-	await page.viewport(960, 760);
+	await page.viewport(960, height);
 	await document.fonts.ready;
 	(document.activeElement as HTMLElement | null)?.blur();
 	await expect
@@ -993,4 +1035,623 @@ test("the page has no style attribute", async () => {
 	for (const b of document.querySelectorAll("button")) {
 		expect(b.getAttribute("type")).toBe("button");
 	}
+});
+
+// ---- alpha builds ----
+
+const alphaBtn = () =>
+	button(card(), "Publish alpha") as HTMLButtonElement | undefined;
+const alphaConfirm = () =>
+	card()?.querySelector("[data-confirm-alpha]") ?? null;
+const alphaRow = () => txt(card()?.querySelector("[data-alpha]"));
+const alphaReason = () => txt(card()?.querySelector("[data-alpha-reason]"));
+const alphaAttempt = () => txt(card()?.querySelector("[data-alpha-attempt]"));
+const alphaLine = () => txt(card()?.querySelector("[data-alpha-request]"));
+const hrefIn = (sel: string) =>
+	card()?.querySelector<HTMLAnchorElement>(`${sel} a`)?.href ?? null;
+const only = (p: unknown) => hub({ "ninja-admin": [ok(p)] });
+
+async function openAlpha() {
+	alphaBtn()?.click();
+	await expect.poll(alphaConfirm).not.toBeNull();
+}
+
+const qs = (path: string) => new URLSearchParams(path.split("?")[1] ?? "");
+const previewPaths = (h: ReturnType<typeof hub>) =>
+	h.paths().filter((p) => p.startsWith("/api/releases?"));
+
+test("the card has two rows, Stable and Alpha, and the page is plain", async () => {
+	const h = only(pv("ninja-admin"));
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(txt(card()?.querySelector("[data-latest-stable]"))).toBe(
+		"Stable: v0.4.0",
+	);
+	expect(alphaRow()).toBe("Alpha: v0.4.1-alpha.2 at fedcba987654");
+	expect(card()?.querySelector("[style]")).toBeNull();
+	expect(document.querySelector("form")).toBeNull();
+});
+
+test("a card with no stable tag and no alpha says so", async () => {
+	const h = only(
+		pv("ninja-admin", {
+			latest_stable: null,
+			commits: null,
+			prerelease: PRE({ newest: null }),
+		}),
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(txt(card()?.querySelector("[data-latest-stable]"))).toBe(
+		"Stable: No stable tag yet",
+	);
+	expect(alphaRow()).toBe("Alpha: No alpha yet");
+});
+
+test("no alpha object, or one not configured, shows a fixed line and no button", async () => {
+	const { prerelease: _p, ...bare } = pv("ninja-admin");
+	await setup(only(bare).f, { services: ["ninja-admin"] });
+	expect(alphaRow()).toBe("Alpha: The hub sent no alpha details.");
+	expect(alphaBtn()).toBeUndefined();
+	expect(release()?.disabled).toBe(false);
+	cleanup?.();
+	document.body.innerHTML = "";
+	await setup(
+		only(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					configured: false,
+					outcome: "no_prerelease",
+					workflow: null,
+					declared: null,
+					newest: null,
+				}),
+			}),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(alphaRow()).toBe(`Alpha: ${alphaReasonText("no_prerelease")}`);
+	expect(alphaBtn()).toBeUndefined();
+});
+
+test("the button is on without a signing key", async () => {
+	const h = only(pv("ninja-admin", { signing_set: false }));
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(release()).toBeUndefined();
+	expect(alphaBtn()?.disabled).toBe(false);
+	expect(card()?.querySelector("[data-alpha-reason]")).toBeNull();
+});
+
+test("the button is off, with a reason, when the outcome is not allowed", async () => {
+	await setup(
+		only(
+			pv("ninja-admin", { prerelease: PRE({ outcome: "already_released" }) }),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(alphaBtn()?.disabled).toBe(true);
+	expect(alphaReason()).toBe("Declare the next version to publish alphas.");
+	cleanup?.();
+	document.body.innerHTML = "";
+	await setup(
+		only(pv("ninja-admin", { prerelease: PRE({ outcome: "checks_failed" }) }))
+			.f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(alphaReason()).toBe(alphaReasonText("checks_failed"));
+});
+
+test("the button is off while an alpha request is live", async () => {
+	const h = only(
+		pv("ninja-admin", {
+			prerelease: PRE({ latest_request: PRE_REQ("running") }),
+		}),
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	expect(alphaBtn()?.disabled).toBe(true);
+	expect(alphaReason()).toBe("An alpha run is under way for this service.");
+});
+
+test("the alpha confirm names the version, branch and 12 characters of the commit", async () => {
+	await setup(only(pv("ninja-admin")).f, { services: ["ninja-admin"] });
+	await openAlpha();
+	const t = txt(alphaConfirm());
+	expect(t).toContain("Publish an alpha of 0.4.1 from main at 0123456789ab?");
+	expect(t).toContain(
+		"CI names the alpha and publishes it. A fresh passkey check is needed.",
+	);
+	expect(t).not.toContain("already has");
+	expect(alphaConfirm()?.querySelector("[data-confirm-notes]")).toBeNull();
+	expect(alphaConfirm()?.querySelector("textarea")).toBeNull();
+	expect(document.querySelector("form")).toBeNull();
+	expect(alphaBtn()?.disabled).toBe(true);
+	await shot("releases-alpha-confirm", 900);
+});
+
+test("the confirm warns when the head already has the newest alpha", async () => {
+	await setup(
+		only(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					newest: { tag: "v0.4.1-alpha.23", commit: COMMIT },
+				}),
+			}),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	await openAlpha();
+	expect(txt(alphaConfirm())).toContain(
+		"This commit already has v0.4.1-alpha.23. CI builds it again and replaces that alpha's files.",
+	);
+	button(alphaConfirm(), "Cancel")?.click();
+	await expect.poll(alphaConfirm).toBeNull();
+	expect(alphaBtn()?.disabled).toBe(false);
+});
+
+test("an alpha attempt steps up once, keeps one id, and stays apart from the stable one", async () => {
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				ok(
+					pv("ninja-admin", {
+						prerelease: PRE({ latest_request: PRE_REQ("queued") }),
+					}),
+				),
+			],
+		},
+		[{ status: 500, body: { error: "unavailable" } }],
+		[
+			STEP,
+			{ status: 202, body: { run_id: 777, run_url: "https://evil.example/r" } },
+		],
+	);
+	const ids = makeIds();
+	const creds = fakeCreds();
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		newId: ids.newId,
+		credentials: creds.c,
+	});
+	// Both confirms open on one card.
+	release()?.click();
+	await expect
+		.poll(() =>
+			card()?.querySelector("[data-confirm]:not([data-confirm-alpha])"),
+		)
+		.not.toBeNull();
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(() => txt(card())).toContain("queued");
+	expect(creds.k.gets).toBe(1);
+	expect(ids.used).toEqual(["request-id-0000000001"]);
+	const sent = h.alphaPosts();
+	expect(sent).toHaveLength(2);
+	expect(sent[1]?.body).toBe(sent[0]?.body);
+	expect(JSON.parse(sent[0]?.body ?? "")).toEqual({
+		service: "ninja-admin",
+		commit: COMMIT,
+		request_id: "request-id-0000000001",
+	});
+	// The stable confirm is still open and has sent nothing.
+	expect(h.posts()).toHaveLength(0);
+	const stableConfirm = card()?.querySelector(
+		"[data-confirm]:not([data-confirm-alpha])",
+	);
+	expect(stableConfirm).not.toBeNull();
+	button(stableConfirm, "Release")?.click();
+	await expect.poll(() => h.posts().length).toBe(1);
+	expect(ids.used).toEqual(["request-id-0000000001", "request-id-0000000002"]);
+	expect(JSON.parse(h.posts()[0]?.body ?? "").request_id).toBe(
+		"request-id-0000000002",
+	);
+	expect(alphaLine()).toContain(PRERELEASE_STATE_TEXT.get("queued"));
+	expect(hrefIn("[data-alpha-request]")).toBe(
+		"https://github.com/o/ninja-admin/actions/runs/777",
+	);
+	expect(txt(card())).not.toContain("evil");
+});
+
+test("a failed passkey check sends nothing and says no run was started", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [], [STEP]);
+	await setup(h.f, {
+		services: ["ninja-admin"],
+		credentials: fakeCreds(true).c,
+	});
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toBe(ALPHA_STEP_UP_TEXT.cancelled);
+});
+
+test("with no answer, Try again sends the same id and the same text", async () => {
+	const h = hub(
+		{ "ninja-admin": [ok(pv("ninja-admin"))] },
+		[],
+		["network", { status: 202, body: { run_id: 9 } }],
+	);
+	const ids = makeIds();
+	await setup(h.f, { services: ["ninja-admin"], newId: ids.newId });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toContain("No answer from the hub");
+	expect(alphaBtn()?.disabled).toBe(true);
+	button(card(), "Try again")?.click();
+	await expect.poll(() => h.alphaPosts().length).toBe(2);
+	expect(h.alphaPosts()[1]?.body).toBe(h.alphaPosts()[0]?.body);
+	expect(ids.used).toHaveLength(1);
+});
+
+test("a dispatch the hub cannot place says a run may have started", async () => {
+	const h = hub(
+		{ "ninja-admin": [ok(pv("ninja-admin"))] },
+		[],
+		[{ status: 502, body: { error: "dispatch_unknown", maybe_started: true } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toBe(alphaReasonText("dispatch_unknown"));
+	expect(alphaAttempt()).not.toContain("No run was started");
+});
+
+test("a refused alpha shows its fixed text, never the hub's message", async () => {
+	const h = hub(
+		{ "ninja-admin": [ok(pv("ninja-admin"))] },
+		[],
+		[{ status: 409, body: { error: "head_moved", message: "evil text" } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toBe(alphaReasonText("head_moved"));
+	expect(txt(card())).not.toContain("evil");
+});
+
+test("the button is off while the request is being sent", async () => {
+	let release: () => void = () => {};
+	const gate = new Promise<void>((r) => {
+		release = r;
+	});
+	const h = hub(
+		{ "ninja-admin": [ok(pv("ninja-admin"))] },
+		[],
+		[
+			async () => {
+				await gate;
+				return { status: 202, body: { run_id: 5 } };
+			},
+		],
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toContain("sending");
+	expect(alphaBtn()?.disabled).toBe(true);
+	expect(alphaReason()).toBe("A request is being sent for this service.");
+	release();
+	await expect.poll(alphaAttempt).toContain("Alpha requested");
+});
+
+test("the follow runs from queued to running to published, with run link then release link, and never fresh", async () => {
+	const states = [
+		ok(pv("ninja-admin")),
+		ok(
+			pv("ninja-admin", {
+				prerelease: PRE({ latest_request: PRE_REQ("queued") }),
+			}),
+		),
+		ok(
+			pv("ninja-admin", {
+				prerelease: PRE({ latest_request: PRE_REQ("running") }),
+			}),
+		),
+		ok(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					newest: { tag: "v0.4.1-alpha.3", commit: COMMIT },
+					latest_request: PRE_REQ("published", {
+						tag: "v0.4.1-alpha.3",
+						run_commit: COMMIT,
+					}),
+				}),
+			}),
+		),
+	];
+	const h = hub(
+		{ "ninja-admin": states },
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 250 });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaLine).toContain("queued");
+	expect(hrefIn("[data-alpha-request]")).toBe(
+		"https://github.com/o/ninja-admin/actions/runs/777",
+	);
+	await expect.poll(alphaLine).toContain("running");
+	await expect.poll(alphaLine).toContain("The alpha is published.");
+	expect(hrefIn("[data-alpha-request]")).toBe(
+		"https://github.com/o/ninja-admin/releases/tag/v0.4.1-alpha.3",
+	);
+	expect(card()?.querySelectorAll("[data-alpha-request] a")).toHaveLength(1);
+	expect(alphaRow()).toBe("Alpha: v0.4.1-alpha.3 at 0123456789ab");
+	// The follow stops once the request is final.
+	const n = previewPaths(h).length;
+	await wait(600);
+	expect(previewPaths(h)).toHaveLength(n);
+	for (const p of previewPaths(h)) expect(qs(p).has("fresh"), p).toBe(false);
+	expect(card()?.querySelector("[style]")).toBeNull();
+});
+
+test("a live alpha, running, looks right", async () => {
+	await setup(
+		only(
+			pv("ninja-admin", {
+				prerelease: PRE({ latest_request: PRE_REQ("running") }),
+			}),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(alphaLine()).toContain("The run is running on GitHub.");
+	await shot("releases-alpha-running");
+});
+
+test("a published alpha looks right", async () => {
+	await setup(
+		only(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					newest: { tag: "v0.4.1-alpha.3", commit: COMMIT },
+					latest_request: PRE_REQ("published", {
+						tag: "v0.4.1-alpha.3",
+						run_commit: COMMIT,
+					}),
+				}),
+			}),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(alphaLine()).toContain("The alpha is published.");
+	await shot("releases-alpha-published");
+});
+
+async function stateCase(
+	req: Record<string, unknown>,
+	extra: Record<string, unknown> = {},
+) {
+	cleanup?.();
+	document.body.innerHTML = "";
+	await setup(
+		only(
+			pv("ninja-admin", { prerelease: PRE({ latest_request: req, ...extra }) }),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+}
+
+test("each state has its text and its links", async () => {
+	await stateCase(PRE_REQ("waiting"));
+	expect(alphaLine()).toContain(
+		"The run is waiting for an approval on GitHub.",
+	);
+	expect(hrefIn("[data-alpha-request]")).toContain("/actions/runs/777");
+
+	await stateCase(
+		PRE_REQ("published", {
+			tag: "v0.4.1-alpha.2",
+			republished: true,
+			run_commit: COMMIT,
+		}),
+	);
+	expect(alphaLine()).toContain(PUBLISHED_AGAIN_TEXT);
+	expect(hrefIn("[data-alpha-request]")).toBe(
+		"https://github.com/o/ninja-admin/releases/tag/v0.4.1-alpha.2",
+	);
+
+	await stateCase(
+		PRE_REQ("published", { tag: "v0.4.1-alpha.3", run_commit: OTHER }),
+	);
+	expect(txt(card()?.querySelector("[data-alpha-built-other]"))).toBe(
+		builtOtherText("main", OTHER),
+	);
+	expect(txt(card()?.querySelector("[data-alpha-built-other]"))).toContain(
+		"main moved before the run started; CI built fedcba987654",
+	);
+
+	await stateCase(PRE_REQ("not_published", { run_commit: COMMIT }));
+	expect(alphaLine()).toContain(
+		"The run finished without publishing an alpha. Open the run.",
+	);
+	expect(hrefIn("[data-alpha-request]")).toContain("/actions/runs/777");
+
+	await stateCase(PRE_REQ("failed", { run_commit: COMMIT }));
+	expect(alphaLine()).toContain(
+		"Re-run its failed jobs on GitHub, or land a commit: until then this commit's checks count as failed.",
+	);
+	expect(hrefIn("[data-alpha-request]")).toContain("/actions/runs/777");
+	expect(alphaBtn()?.disabled).toBe(false);
+
+	await stateCase(PRE_REQ("refused", { run_id: null }));
+	expect(alphaLine()).toContain(PRERELEASE_STATE_TEXT.get("refused"));
+	expect(card()?.querySelector("[data-alpha-request] a")).toBeNull();
+
+	await stateCase(PRE_REQ("lost", { run_id: null }));
+	expect(alphaLine()).toContain(PRERELEASE_STATE_TEXT.get("lost"));
+	expect(alphaLine()).not.toContain("No run was started");
+
+	await stateCase(PRE_REQ("dispatching", { run_id: null }));
+	expect(alphaLine()).toContain(PRERELEASE_STATE_TEXT.get("dispatching"));
+	expect(alphaBtn()?.disabled).toBe(true);
+});
+
+test("a hub that sends odd text for message, workflow or urls shows none of it", async () => {
+	await setup(
+		only(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					message: "ODDTEXT",
+					workflow: "ODDFLOW.yml",
+					latest_request: PRE_REQ("running", {
+						run_url: "https://evil.example/x",
+					}),
+				}),
+			}),
+		).f,
+		{ services: ["ninja-admin"] },
+	);
+	expect(txt(card())).not.toContain("ODD");
+	expect(txt(card())).not.toContain("evil");
+	expect(card()?.querySelector('a[href*="evil"]')).toBeNull();
+});
+
+test("the alpha follow asks for Refresh after 45 re-reads, and Refresh starts it again", async () => {
+	const h = only(
+		pv("ninja-admin", {
+			prerelease: PRE({ latest_request: PRE_REQ("running") }),
+		}),
+	);
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 2 });
+	await expect
+		.poll(() => card()?.querySelector("[data-alpha-waiting]"), {
+			timeout: 5000,
+		})
+		.not.toBeNull();
+	expect(txt(card()?.querySelector("[data-alpha-waiting]"))).toBe(
+		ALPHA_WAITING_TEXT,
+	);
+	// One read to start, then 45 re-reads.
+	expect(h.gets("ninja-admin")).toBe(46);
+	await wait(60);
+	expect(h.gets("ninja-admin")).toBe(46);
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBeGreaterThan(47);
+	await expect.poll(() => h.gets("ninja-admin"), { timeout: 5000 }).toBe(92);
+});
+
+test("a 429, a 500 or a lost connection does not end the alpha follow", async () => {
+	const running = ok(
+		pv("ninja-admin", {
+			prerelease: PRE({ latest_request: PRE_REQ("running") }),
+		}),
+	);
+	const done = ok(
+		pv("ninja-admin", {
+			prerelease: PRE({
+				newest: { tag: "v0.4.1-alpha.3", commit: COMMIT },
+				latest_request: PRE_REQ("published", { tag: "v0.4.1-alpha.3" }),
+			}),
+		}),
+	);
+	const h = hub({
+		"ninja-admin": [
+			running,
+			{ status: 429, body: { error: "rate_limited" } },
+			{ status: 500 },
+			"network",
+			running,
+			done,
+		],
+	});
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 10 });
+	await expect
+		.poll(alphaLine, { timeout: 5000 })
+		.toContain("The alpha is published.");
+});
+
+test("a stable ref_refused with reason ruleset, or with none, has its own text", async () => {
+	const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [
+		{ status: 502, body: { error: "ref_refused", reason: "ruleset" } },
+		{ status: 502, body: { error: "ref_refused" } },
+	]);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await confirmRelease();
+	await expect.poll(attempt).toBe(REF_REFUSED_RULESET_TEXT);
+	expect(attempt()).not.toContain("No answer");
+	await confirmRelease();
+	await expect.poll(attempt).toBe(releaseReasonText("ref_refused"));
+	expect(attempt()).toContain("add the hub's GitHub App to its bypass list");
+	expect(attempt()).not.toContain("No answer");
+});
+
+test("a failed reload after a 202 does not end the follow, and the button stays off", async () => {
+	const queued = ok(
+		pv("ninja-admin", {
+			prerelease: PRE({ latest_request: PRE_REQ("queued") }),
+		}),
+	);
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				{ status: 429, body: { error: "rate_limited" } },
+				queued,
+			],
+		},
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 250 });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(alphaAttempt).toContain("Alpha requested");
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	expect(alphaBtn()?.disabled).toBe(true);
+	await expect.poll(alphaLine, { timeout: 3000 }).toContain("queued");
+});
+
+test("a later request from another client does not revive a finished attempt", async () => {
+	const published = (extra: Record<string, unknown> = {}) =>
+		ok(
+			pv("ninja-admin", {
+				prerelease: PRE({
+					newest: { tag: "v0.4.1-alpha.3", commit: COMMIT },
+					latest_request: PRE_REQ("published", {
+						tag: "v0.4.1-alpha.3",
+						...extra,
+					}),
+				}),
+			}),
+		);
+	const h = hub(
+		{
+			"ninja-admin": [
+				ok(pv("ninja-admin")),
+				published(),
+				published({ request_id: "request-id-other-device", run_id: 888 }),
+			],
+		},
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"] });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBe(2);
+	await expect.poll(alphaLine).toContain("The alpha is published.");
+	expect(alphaBtn()?.disabled).toBe(false);
+	expect(alphaAttempt()).toBe("");
+	button(card(), "Refresh")?.click();
+	await expect.poll(() => h.gets("ninja-admin")).toBe(3);
+	await wait(100);
+	expect(alphaAttempt()).toBe("");
+	expect(txt(card())).not.toContain("Alpha requested");
+	expect(alphaBtn()?.disabled).toBe(false);
+});
+
+test("with no request ever shown, giving up says so", async () => {
+	const h = hub(
+		{ "ninja-admin": [ok(pv("ninja-admin")), { status: 500 }] },
+		[],
+		[{ status: 202, body: { run_id: 777 } }],
+	);
+	await setup(h.f, { services: ["ninja-admin"], alphaFollowMs: 2 });
+	await openAlpha();
+	button(alphaConfirm(), "Publish alpha")?.click();
+	await expect
+		.poll(() => card()?.querySelector("[data-alpha-waiting]"), {
+			timeout: 5000,
+		})
+		.not.toBeNull();
+	expect(txt(card()?.querySelector("[data-alpha-waiting]"))).toBe(
+		ALPHA_WAITING_TEXT,
+	);
 });

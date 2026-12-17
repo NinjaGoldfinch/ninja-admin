@@ -442,8 +442,9 @@ workflow on the default branch with the input set to true, using a token made
 for that one dispatch (one repository, Actions write; the GitHub App already
 has Actions read and write from P2), and follows the run. The workflow names the
 alpha and makes its tag and release. The hub can start an alpha and follow it
-now (`POST /api/releases/prerelease`); the button on the Releases page comes
-with the next task, so there is nothing to press in the panel yet. This version
+now (`POST /api/releases/prerelease`). The "Publish alpha" button is on the
+Releases page, on the service's card, beside the stable controls; it does not
+need the release signing key, only the `prerelease` key above. This version
 adds a table (migration 10): copy the database first, as step 1 says. An older
 hub refuses the `prerelease` key, so remove it before you roll back.
 
@@ -469,7 +470,7 @@ Limits of alphas, said plainly:
   `waiting`); and that a boolean input takes the string "true" from an App
   token as it does from the `gh` tool.
 
-Things to know. The panel makes stable versions, and (with the key above) asks
+Things to know. The panel makes stable versions, and (with the `prerelease` config key above, not the signing key) asks
 for alphas. `kage-recorder`'s stable
 release is the panel's signed tag: its CI publishes a release when a pushed
 `vX.Y.Z` tag equals the version in `package.json`. The panel ignores its alpha

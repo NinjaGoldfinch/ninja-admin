@@ -28,11 +28,15 @@
 #   the service's version, and how it is read; both keys are needed inside it.
 #   One file is named for each service. kind is `cargo` (the version under
 #   [workspace.package], else under [package]; two different values are
-#   refused) or `npm` (the top-level version of package.json). path is a
+#   refused), `npm` (the top-level version of package.json) or `pyproject`
+#   (the version string of the top-level [project] table of pyproject.toml; a
+#   version listed in project.dynamic is refused). path is a
 #   relative path of up to 200 letters, digits, `.`, `_`, `-` and `/`, with no
 #   leading `/`, no empty part and no `..`. The default is
 #   { path = "Cargo.toml", kind = "cargo" }, so a Node service must write
-#   version_file = { path = "package.json", kind = "npm" }. There is no "none".
+#   version_file = { path = "package.json", kind = "npm" }, and a Python
+#   service writes version_file = { path = "pyproject.toml", kind = "pyproject" }.
+#   There is no "none".
 [[service]]
 name = "riot-proxy"
 repo = "NinjaGoldfinch/riot-proxy"
@@ -42,3 +46,5 @@ deploy = { workflow = "deploy.yml", environments = ["staging", "prod"] }
 release = { tag_pattern = "v<semver>", version_file = { path = "Cargo.toml", kind = "cargo" } }
 # To name the CI check, write the release table as:
 # release = { tag_pattern = "v<semver>", required_checks = ["<check name>"] }
+# For a Python service such as kage-api, write the release table as:
+# release = { required_checks = ["check"], version_file = { path = "pyproject.toml", kind = "pyproject" } }

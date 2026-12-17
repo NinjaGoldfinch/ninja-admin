@@ -1427,6 +1427,7 @@ impl Release {
                 "kind": match release.version_file.kind {
                     version_file::VersionKind::Cargo => "cargo",
                     version_file::VersionKind::Npm => "npm",
+                    version_file::VersionKind::Pyproject => "pyproject",
                 },
                 "value": shown, "value_cut": value_cut, "refusal": refusal,
             },

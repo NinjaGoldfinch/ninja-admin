@@ -655,6 +655,17 @@ fn an_absent_version_file_is_cargo_toml_read_as_cargo() {
 }
 
 #[test]
+fn a_pyproject_table_is_read() {
+    let c = release(
+        "{ required_checks = [\"check\"], version_file = { path = \"pyproject.toml\", kind = \"pyproject\" } }",
+    )
+    .unwrap();
+    assert_eq!(version_file(&c), ("pyproject.toml", VersionKind::Pyproject));
+    let r = c.services[0].release.as_ref().unwrap();
+    assert_eq!(r.required_checks, vec!["check".to_string()]);
+}
+
+#[test]
 fn an_npm_table_and_a_nested_path_are_read() {
     let c = release("{ version_file = { path = \"package.json\", kind = \"npm\" } }").unwrap();
     assert_eq!(version_file(&c), ("package.json", VersionKind::Npm));
@@ -699,10 +710,23 @@ fn a_bad_version_file_path_is_refused_by_key_and_not_echoed() {
 
 #[test]
 fn a_bad_version_file_kind_is_refused_by_key_and_not_echoed() {
-    for bad in [MARKER, "Cargo", "CARGO", "npm ", "", "yarn"] {
+    for bad in [
+        MARKER,
+        "Cargo",
+        "CARGO",
+        "npm ",
+        "",
+        "yarn",
+        "Pyproject",
+        "pyproject ",
+        "python",
+        "poetry",
+        "uv",
+    ] {
         let table = format!("{{ version_file = {{ path = \"a\", kind = \"{bad}\" }} }}");
         let err = release(&table).unwrap_err();
         assert!(err.contains("release.version_file.kind"), "{err} for {bad}");
+        assert!(err.contains("cargo, npm or pyproject"), "{err} for {bad}");
         no_echo(&err);
     }
 }
@@ -715,6 +739,8 @@ fn an_unknown_missing_or_misplaced_version_file_key_is_refused() {
     .unwrap_err();
     assert!(err.contains("unknown field"), "{err}");
     let err = release("{ version_file = { kind = \"npm\" } }").unwrap_err();
+    assert!(err.contains("missing field `path`"), "{err}");
+    let err = release("{ version_file = { kind = \"pyproject\" } }").unwrap_err();
     assert!(err.contains("missing field `path`"), "{err}");
     let err = release("{ version_file = { path = \"package.json\" } }").unwrap_err();
     assert!(err.contains("missing field `kind`"), "{err}");

@@ -52,6 +52,44 @@ fn npm(text: &str) -> Result<String, FileRefusal> {
     read_version(VersionKind::Npm, text.as_bytes())
 }
 
+fn pyproject(text: &str) -> Result<String, FileRefusal> {
+    read_version(VersionKind::Pyproject, text.as_bytes())
+}
+
+/// Shaped like kage-api's pyproject.toml at 0.6.0: the same table order and key
+/// forms. The real file was read in the plan review; this text is not a copy of
+/// it, and its description and dependencies are examples.
+const KAGE_API_PYPROJECT: &str = r#"[project]
+name = "kage-api"
+version = "0.6.0"
+description = "An example backend."
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+]
+
+[project.scripts]
+kage-api = "kage_api.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "ruff",
+]
+
+[tool.uv]
+constraint-dependencies = ["example<2"]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+"#;
+
 // ---- Box 1: reading a version from a file ----
 
 #[test]
@@ -133,8 +171,8 @@ fn cargo_bad_toml_is_unparseable_and_a_duplicate_key_too() {
 }
 
 #[test]
-fn invalid_utf8_is_not_utf8_and_a_big_file_is_too_large_for_both_kinds() {
-    for kind in [VersionKind::Cargo, VersionKind::Npm] {
+fn invalid_utf8_is_not_utf8_and_a_big_file_is_too_large_for_all_kinds() {
+    for kind in [VersionKind::Cargo, VersionKind::Npm, VersionKind::Pyproject] {
         assert_eq!(
             read_version(kind, &[0xff, 0xfe, b'a']),
             Err(FileRefusal::NotUtf8)
@@ -149,6 +187,10 @@ fn invalid_utf8_is_not_utf8_and_a_big_file_is_too_large_for_both_kinds() {
     text.push_str(&" ".repeat(FILE_MAX - text.len()));
     assert_eq!(text.len(), FILE_MAX);
     assert_eq!(cargo(&text).as_deref(), Ok("1.0.0"));
+    let mut text = String::from("[project]\nversion = \"1.0.0\"\n");
+    text.push_str(&" ".repeat(FILE_MAX - text.len()));
+    assert_eq!(text.len(), FILE_MAX);
+    assert_eq!(pyproject(&text).as_deref(), Ok("1.0.0"));
 }
 
 #[test]
@@ -226,6 +268,14 @@ fn a_refusal_never_holds_text_from_the_file_or_the_parser() {
         )),
         npm(&format!("{{\"version\": \"{planted}\"")),
         npm(&format!("[\"{planted}\"]")),
+        pyproject(&format!("[project\nversion = \"{planted}\"")),
+        pyproject(&format!(
+            "[project]\nversion = 1\nname = \"{planted}\"\nversion = 2"
+        )),
+        pyproject(&format!(
+            "[project]\nname = \"{planted}\"\ndynamic = [\"version\"]\n"
+        )),
+        pyproject(&format!("project = \"{planted}\"")),
     ] {
         let text = format!("{:?}", result.unwrap_err());
         assert!(!text.contains(planted), "{text}");
@@ -354,7 +404,15 @@ fn no_meaning_holds_a_tag_a_version_or_a_path() {
     for r in FileRefusal::ALL {
         let m = r.meaning();
         assert!(!m.is_empty());
-        for word in ["2.14.0", "v2.14", "Cargo.toml", "package.json", "rel-", "/"] {
+        for word in [
+            "2.14.0",
+            "v2.14",
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "rel-",
+            "/",
+        ] {
             assert!(!m.contains(word), "{m}");
         }
     }
@@ -393,5 +451,182 @@ fn matched_has_no_way_in_but_check() {
         "Deserialize for Matched",
     ] {
         assert!(!text.contains(word), "{word}");
+    }
+}
+
+// ---- pyproject ----
+
+#[test]
+fn pyproject_reads_the_kage_api_header_and_check_matches_it() {
+    assert_eq!(pyproject(KAGE_API_PYPROJECT).as_deref(), Ok("0.6.0"));
+    let m = check(&allowed("v<semver>", "v0.6.0"), "0.6.0").unwrap();
+    assert_eq!(m.tag(), "v0.6.0");
+    assert_eq!(
+        check(&allowed("v<semver>", "v0.6.1"), "0.6.0").unwrap_err(),
+        FileRefusal::Mismatch
+    );
+}
+
+#[test]
+fn pyproject_a_poetry_version_without_a_project_version_is_no_version() {
+    let poetry = "[tool.poetry]\nversion = \"1.2.3\"\n";
+    assert_eq!(pyproject(poetry), Err(FileRefusal::NoVersion));
+    let named = "[project]\nname = \"a\"\n[tool.poetry]\nversion = \"1.2.3\"\n";
+    assert_eq!(pyproject(named), Err(FileRefusal::NoVersion));
+}
+
+#[test]
+fn pyproject_dynamic_version_is_refused_and_other_dynamic_is_fine() {
+    let p = |dynamic: &str, version: &str| {
+        pyproject(&format!("[project]\nname = \"a\"\n{version}{dynamic}\n"))
+    };
+    assert_eq!(
+        p("dynamic = [\"version\"]", ""),
+        Err(FileRefusal::NoVersion)
+    );
+    assert_eq!(
+        p("dynamic = [\"version\"]", "version = \"0.6.0\"\n"),
+        Err(FileRefusal::NoVersion)
+    );
+    assert_eq!(
+        p(
+            "dynamic = [\"readme\", \"version\"]",
+            "version = \"0.6.0\"\n"
+        ),
+        Err(FileRefusal::NoVersion)
+    );
+    assert_eq!(
+        p("dynamic = [\"readme\"]", "version = \"0.6.0\"\n").as_deref(),
+        Ok("0.6.0")
+    );
+    assert_eq!(
+        p("dynamic = []", "version = \"0.6.0\"\n").as_deref(),
+        Ok("0.6.0")
+    );
+    assert_eq!(
+        p("dynamic = \"version\"", "version = \"0.6.0\"\n"),
+        Err(FileRefusal::NoVersion)
+    );
+    assert_eq!(
+        p("dynamic = [1]", "version = \"0.6.0\"\n"),
+        Err(FileRefusal::NoVersion)
+    );
+}
+
+#[test]
+fn pyproject_a_version_that_is_not_a_non_empty_string_is_no_version() {
+    for v in ["0.6", "6", "\"\"", "{ x = 1 }"] {
+        assert_eq!(
+            pyproject(&format!("[project]\nversion = {v}\n")),
+            Err(FileRefusal::NoVersion),
+            "{v}"
+        );
+    }
+}
+
+#[test]
+fn pyproject_reads_a_version_before_a_urls_table_and_the_dotted_form() {
+    let text = "[project]\nname = \"a\"\nversion = \"0.6.0\"\n[project.urls]\nHome = \"https://example.invalid\"\n";
+    assert_eq!(pyproject(text).as_deref(), Ok("0.6.0"));
+    assert_eq!(
+        pyproject("project.version = \"0.6.0\"\n").as_deref(),
+        Ok("0.6.0")
+    );
+    assert_eq!(
+        pyproject("[project]\nversion = '0.6.0'\n").as_deref(),
+        Ok("0.6.0")
+    );
+}
+
+#[test]
+fn pyproject_reads_only_the_top_level_lower_case_project_table() {
+    let no = Err(FileRefusal::NoVersion);
+    assert_eq!(pyproject("[[project]]\nversion = \"0.6.0\"\n"), no);
+    assert_eq!(pyproject("project = \"x\"\n"), no);
+    assert_eq!(pyproject("[Project]\nversion = \"0.6.0\"\n"), no);
+    assert_eq!(pyproject("[project]\nVersion = \"0.6.0\"\n"), no);
+    assert_eq!(pyproject("[tool.project]\nversion = \"0.6.0\"\n"), no);
+    let other = "[project]\nname = \"a\"\n[project.optional-dependencies]\nversion = \"9.9.9\"\n[tool.x]\nversion = \"8.8.8\"\n";
+    assert_eq!(pyproject(other), no);
+}
+
+#[test]
+fn pyproject_a_multi_line_decoy_does_not_fool_the_reader() {
+    let text = "[project]\ndescription = \"\"\"\n[project]\nversion = \"9.9.9\"\n\"\"\"\nversion = \"0.6.0\"\n";
+    assert_eq!(pyproject(text).as_deref(), Ok("0.6.0"));
+}
+
+#[test]
+fn pyproject_bad_toml_and_a_duplicate_key_are_unparseable() {
+    assert_eq!(
+        pyproject("[project\nversion"),
+        Err(FileRefusal::Unparseable)
+    );
+    assert_eq!(
+        pyproject("[project]\nversion = \"1.0.0\"\nversion = \"1.0.1\"\n"),
+        Err(FileRefusal::Unparseable)
+    );
+}
+
+#[test]
+fn pyproject_returns_the_version_exactly_as_written() {
+    assert_eq!(
+        pyproject("[project]\nversion = \" 0.6.0 \"\n").as_deref(),
+        Ok(" 0.6.0 ")
+    );
+}
+
+#[test]
+fn the_kinds_do_not_read_each_others_files() {
+    assert_eq!(cargo(KAGE_API_PYPROJECT), Err(FileRefusal::NoVersion));
+    assert_eq!(
+        pyproject("[package]\nname = \"a\"\nversion = \"0.6.0\"\n"),
+        Err(FileRefusal::NoVersion)
+    );
+}
+
+#[test]
+fn pyproject_version_of_maps_missing_too_large_and_found() {
+    let kind = VersionKind::Pyproject;
+    assert_eq!(
+        version_of(kind, &FileAt::Missing),
+        Err(FileRefusal::Missing)
+    );
+    assert_eq!(
+        version_of(kind, &FileAt::TooLarge),
+        Err(FileRefusal::TooLarge)
+    );
+    assert_eq!(
+        version_of(kind, &FileAt::Found(KAGE_API_PYPROJECT.as_bytes().to_vec())).as_deref(),
+        Ok("0.6.0")
+    );
+}
+
+#[test]
+fn build_metadata_is_read_as_written_and_refused_by_the_check_for_every_kind() {
+    let a = allowed("v<semver>", "v0.6.0");
+    let reads = [
+        cargo("[package]\nversion = \"0.6.0+build.1\"\n"),
+        npm(r#"{"version":"0.6.0+build.1"}"#),
+        pyproject("[project]\nversion = \"0.6.0+build.1\"\n"),
+    ];
+    let pattern = hub::release_rules::TagPattern::parse("v<semver>").unwrap();
+    for read in reads {
+        let v = read.unwrap();
+        assert_eq!(v, "0.6.0+build.1");
+        assert_eq!(check(&a, &v), Err(FileRefusal::Mismatch));
+        assert!(!matches(&pattern, "v0.6.0", &v));
+    }
+}
+
+#[test]
+fn pep_440_forms_and_stray_text_are_read_as_written_then_mismatch() {
+    let a = allowed("v<semver>", "v0.6.0");
+    let pattern = hub::release_rules::TagPattern::parse("v<semver>").unwrap();
+    for v in ["0.6", "0.6.0.post1", "0.6.0rc1", "v0.6.0", "0.6.0 "] {
+        let read = pyproject(&format!("[project]\nversion = \"{v}\"\n")).unwrap();
+        assert_eq!(read, v);
+        assert_eq!(check(&a, &read), Err(FileRefusal::Mismatch), "{v}");
+        assert!(!matches(&pattern, "v0.6.0", &read), "{v}");
     }
 }

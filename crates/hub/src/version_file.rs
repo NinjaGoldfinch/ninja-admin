@@ -21,6 +21,10 @@
 //!   table, so it resolves only through W.
 //! - `npm`: the file is JSON, an object, and the top-level `version` must be a
 //!   non-empty string.
+//! - `pyproject`: the file is TOML. The top-level `[project]` table must be a
+//!   table. If it has `dynamic`, that must be an array of strings without
+//!   `version`, else `version_file_no_version`. Then its `version` must be a
+//!   non-empty string. No other table is read.
 //!
 //! The version is returned exactly as written, never trimmed. No refusal holds
 //! text from the file or from the parser.
@@ -30,7 +34,7 @@
 //! The tag must be the pattern's prefix followed by the file's version, byte
 //! for byte, as the services' workflows compare (`v` and the version of
 //! `Cargo.toml`, or the tag after `refs/tags/v` against package.json's
-//! `version`). [`check`] takes the [`Allowed`], whose tag is the prefix and
+//! `version`, or the `[project]` `version` of `pyproject.toml`). [`check`] takes the [`Allowed`], whose tag is the prefix and
 //! `MAJOR.MINOR.PATCH` in plain decimal, so it compares the file's version with
 //! that text and needs no pattern. [`matches`] takes a pattern and a tag for a
 //! preview where there is no [`Allowed`] yet.
@@ -56,6 +60,8 @@ pub enum VersionKind {
     Cargo,
     /// JSON, the top-level `version`.
     Npm,
+    /// TOML, the `version` of the top-level `[project]` table.
+    Pyproject,
 }
 
 impl<'de> Deserialize<'de> for VersionKind {
@@ -64,8 +70,9 @@ impl<'de> Deserialize<'de> for VersionKind {
         match String::deserialize(d)?.as_str() {
             "cargo" => Ok(Self::Cargo),
             "npm" => Ok(Self::Npm),
+            "pyproject" => Ok(Self::Pyproject),
             _ => Err(serde::de::Error::custom(
-                "release.version_file.kind must be cargo or npm",
+                "release.version_file.kind must be cargo, npm or pyproject",
             )),
         }
     }
@@ -220,6 +227,22 @@ pub fn read_version(kind: VersionKind, bytes: &[u8]) -> Result<String, FileRefus
                 .get("version")
                 .and_then(serde_json::Value::as_str)
                 .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .ok_or(FileRefusal::NoVersion)
+        }
+        VersionKind::Pyproject => {
+            let table: toml::Table = toml::from_str(text).map_err(|_| FileRefusal::Unparseable)?;
+            let project = section(&table, &["project"]).ok_or(FileRefusal::NoVersion)?;
+            if let Some(dynamic) = project.get("dynamic") {
+                let names = dynamic.as_array().ok_or(FileRefusal::NoVersion)?;
+                for name in names {
+                    match name.as_str() {
+                        Some("version") | None => return Err(FileRefusal::NoVersion),
+                        Some(_) => {}
+                    }
+                }
+            }
+            text_of(project.get("version"))
                 .map(str::to_string)
                 .ok_or(FileRefusal::NoVersion)
         }

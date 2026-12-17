@@ -382,6 +382,52 @@ fn a_version_line_that_is_not_plain_is_refused_in_each_toml_kind() {
 }
 
 #[test]
+fn a_lock_version_line_that_is_not_plain_is_refused() {
+    let uv = text(&fixture("kage-api/uv.lock"));
+    let plain = "name = \"kage-api\"\nversion = \"0.6.0\"\n";
+    assert!(uv.contains(plain));
+    for line in [
+        "version = \"0.6.0\" # x",
+        "version = '0.6.0'",
+        "  version = \"0.6.0\"",
+    ] {
+        let f = uv.replace(plain, &format!("name = \"kage-api\"\n{line}\n"));
+        assert_ne!(f, uv, "{line}");
+        let r = edit_bump_file(
+            BumpKind::UvLock,
+            f.as_bytes(),
+            "0.6.0",
+            v(0, 6, 1),
+            Some("kage-api"),
+        );
+        assert_eq!(r.map(|_| ()), Err(EditRefusal::BumpFile), "uv-lock: {line}");
+    }
+    let lock = |line: &str| format!("version = 4\n\n[[package]]\nname = \"a\"\n{line}\n");
+    let ok = lock("version = \"1.2.3\"");
+    let r = edit_bump_file(
+        BumpKind::CargoLock,
+        ok.as_bytes(),
+        "1.2.3",
+        v(1, 2, 4),
+        None,
+    );
+    assert!(r.is_ok(), "the plain line in the template is edited");
+    for line in [
+        "version = \"1.2.3\" # x",
+        "version = '1.2.3'",
+        "  version = \"1.2.3\"",
+    ] {
+        let f = lock(line);
+        let r = edit_bump_file(BumpKind::CargoLock, f.as_bytes(), "1.2.3", v(1, 2, 4), None);
+        assert_eq!(
+            r.map(|_| ()),
+            Err(EditRefusal::BumpFile),
+            "cargo-lock: {line}"
+        );
+    }
+}
+
+#[test]
 fn cargo_allows_blanks_around_the_version_line() {
     let c = "[workspace.package]  \n\tversion\t=  \"1.2.3\"  \n";
     let e = edit_version_file(VersionKind::Cargo, c.as_bytes(), v(1, 2, 4)).unwrap();
@@ -462,6 +508,18 @@ fn json_strings_with_escapes_and_nesting_do_not_confuse_the_scanner() {
     );
 }
 
+#[test]
+fn the_parse_again_check_refuses_a_key_written_with_an_escape() {
+    // The scanner finds only the plainly written key. serde_json keeps the
+    // last of two equal keys, so the parsed values differ from the edit and
+    // only the parse-again check refuses this.
+    let c = r#"{"info": {"version": "1.2.3", "vers\u0069on": "1.2.3"}}"#;
+    assert!(c.contains('\\'), "the escape must really be in the input");
+    assert!(!c.contains(r#""version": "1.2.3", "version""#));
+    let r = edit_bump_file(BumpKind::Openapi, c.as_bytes(), "1.2.3", v(1, 2, 4), None);
+    assert_eq!(r.map(|_| ()), Err(EditRefusal::BumpFile));
+}
+
 // ---- the versions ----
 
 #[test]
@@ -516,6 +574,7 @@ fn files_that_are_not_utf8_or_over_the_cap_are_refused() {
 #[test]
 fn no_cut_of_any_fixture_makes_an_edit_panic() {
     let cargo = std::fs::read(root().join("Cargo.toml")).unwrap();
+    let cargo_old = read_version(VersionKind::Cargo, &cargo).unwrap();
     let cargo_lock = std::fs::read(root().join("Cargo.lock")).unwrap();
     let files: Vec<(&str, Vec<u8>)> = vec![
         ("cargo", cargo),
@@ -536,7 +595,7 @@ fn no_cut_of_any_fixture_makes_an_edit_panic() {
                 "py" => edit_version_file(VersionKind::Pyproject, cut, new).map(|_| ()),
                 "npm" => edit_version_file(VersionKind::Npm, cut, new).map(|_| ()),
                 "cargo-lock" => {
-                    edit_bump_file(BumpKind::CargoLock, cut, "0.5.2", new, None).map(|_| ())
+                    edit_bump_file(BumpKind::CargoLock, cut, &cargo_old, new, None).map(|_| ())
                 }
                 "uv" => edit_bump_file(BumpKind::UvLock, cut, "0.6.0", new, Some("kage-api"))
                     .map(|_| ()),

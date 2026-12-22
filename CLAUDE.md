@@ -44,6 +44,12 @@ newer with npm. `just setup` does not install them.
   Rust tests and clippy with warnings as errors, and it needs no network once
   `just setup` has run. The UI is built before the Rust steps because the hub
   embeds it.
+- `just check-ci` is what CI calls. It runs the steps of `just check`, except
+  that the Rust tests run once, under `cargo llvm-cov nextest`, writing
+  `reports/junit.xml` and `reports/coverage.xml`, and then the doctests run by
+  themselves. It also needs cargo-nextest, cargo-llvm-cov and the llvm-tools
+  component, which `just setup` does not install. `just check` stays the local
+  and factory gate.
 - `just screenshots` regenerates the reference image in `web/screenshots`.
   Review the PNG before you commit it.
 - `just dev` builds the UI and runs the hub (`ninja-admin-hub`).
@@ -68,7 +74,7 @@ justfile  CLAUDE.md  README.md  rust-toolchain.toml
 - **The gate is `just check`.** `just setup` installs what it needs, with
   network. `just check` then runs with no network. Model both on
   `kage-recorder`'s `justfile`, which runs lint, type checks, Vitest, screenshot
-  tests, a contract check, Rust tests and clippy. CI calls `just check`.
+  tests, a contract check, Rust tests and clippy. CI calls `just check-ci`.
 - **Pinned toolchains.** `rust-toolchain.toml` pins an exact Rust version, as
   `riot-proxy` and `kage-recorder` do. No floating channel.
 - **No network in tests.** Each outside system sits behind a trait with a fake

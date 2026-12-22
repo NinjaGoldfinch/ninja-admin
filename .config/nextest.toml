@@ -1,5 +1,5 @@
-# Used by CI only: `cargo nextest --profile ci` writes
-# target/nextest/ci/junit.xml for the test-report action.
+# Used by CI only: `just test-rust-ci` runs nextest with `--profile ci`, which
+# writes target/nextest/ci/junit.xml for the test-report action.
 [profile.ci]
 fail-fast = false
 

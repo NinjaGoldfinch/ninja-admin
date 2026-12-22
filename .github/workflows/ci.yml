@@ -45,18 +45,8 @@ jobs:
       - name: Setup
         run: just setup
 
-      - name: The gate (just check)
-        run: just check
-
-      - name: Test reports
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          mkdir -p reports
-          cargo llvm-cov nextest --workspace --all-features --locked --profile ci \
-            --ignore-run-fail --cobertura --output-path reports/coverage.xml
-          cp target/nextest/ci/junit.xml reports/junit.xml
-          ! grep -qE '<testsuites[^>]* (failures|errors)="[1-9]' reports/junit.xml
+      - name: The gate (just check-ci)
+        run: just check-ci
 
       - name: Report
         if: always()

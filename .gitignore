@@ -3,3 +3,4 @@
 /reports
 /web/dist
 /web/.vitest
+*.profraw

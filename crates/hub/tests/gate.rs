@@ -88,6 +88,99 @@ fn check_runs_every_step_in_order() {
     }
 }
 
+/// The recipes that one recipe depends on, from its header line.
+fn recipe_steps(justfile: &str, name: &str) -> Vec<String> {
+    let header = format!("{name}:");
+    justfile
+        .lines()
+        .find_map(|l| l.strip_prefix(&header))
+        .unwrap_or_else(|| panic!("recipe `{name}` is missing"))
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn check_ci_runs_the_steps_of_check_with_the_rust_tests_once() {
+    let justfile = repo_file("justfile");
+    let expected: Vec<String> = recipe_steps(&justfile, "check")
+        .into_iter()
+        .flat_map(|step| match step.as_str() {
+            "test-rust" => vec!["test-rust-ci".to_string(), "test-doc".to_string()],
+            _ => vec![step],
+        })
+        .collect();
+    let steps = recipe_steps(&justfile, "check-ci");
+    assert_eq!(steps, expected);
+    for step in steps {
+        // Panics if the recipe does not exist.
+        recipe_steps(&justfile, &step);
+    }
+}
+
+#[test]
+fn test_doc_is_the_rust_test_command_for_doctests() {
+    let justfile = repo_file("justfile");
+    let test = recipe_lines(&justfile, "test-rust");
+    assert_eq!(test.len(), 1, "{test:?}");
+    assert_eq!(
+        recipe_lines(&justfile, "test-doc"),
+        [format!("{} --doc", test[0])]
+    );
+}
+
+#[test]
+fn test_rust_ci_writes_fresh_reports_and_fails_on_a_failed_test() {
+    let justfile = repo_file("justfile");
+    let lines = recipe_lines(&justfile, "test-rust-ci");
+    let at = |prefix: &str| {
+        lines
+            .iter()
+            .position(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` line in {lines:?}"))
+    };
+    let cargo = at("cargo ");
+    assert_eq!(lines.iter().filter(|l| l.starts_with("cargo ")).count(), 1);
+    let command = format!("{} ", lines[cargo]);
+    let mut needed = vec![
+        "llvm-cov nextest".to_string(),
+        "--profile ci".to_string(),
+        "--ignore-run-fail".to_string(),
+        "--cobertura".to_string(),
+        "--output-path reports/coverage.xml".to_string(),
+    ];
+    let test = recipe_lines(&justfile, "test-rust");
+    needed.extend(
+        test[0]
+            .split_whitespace()
+            .filter(|w| w.starts_with("--"))
+            .map(String::from),
+    );
+    for flag in needed {
+        assert!(
+            command.contains(&format!(" {flag} ")),
+            "no {flag}: {command}"
+        );
+    }
+
+    let remove = at("rm -f ");
+    assert!(remove < cargo, "old reports are removed too late");
+    for report in [
+        "target/nextest/ci/junit.xml",
+        "reports/junit.xml",
+        "reports/coverage.xml",
+    ] {
+        assert!(lines[remove].contains(report), "{report} is not removed");
+    }
+    assert!(at("mkdir -p reports") < cargo);
+    assert!(at("cp target/nextest/ci/junit.xml reports/junit.xml") > cargo);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some(r#"! grep -qE '<testsuites[^>]* (failures|errors)="[1-9]' reports/junit.xml"#),
+        "the failure check must be the last line"
+    );
+}
+
 #[test]
 fn clippy_treats_warnings_as_errors() {
     let justfile = repo_file("justfile");
@@ -207,7 +300,18 @@ fn ci_runs_the_gate_on_pull_requests_and_main() {
     assert!(ci.contains("\n  pull_request:"), "no pull_request trigger");
     assert!(!ci.contains("pull_request_target"));
     assert!(ci.contains("branches: [main]"), "no push to main");
-    assert!(ci.contains("run: just check"), "no `just check` step");
+    assert!(
+        ci.lines().any(|l| l.trim() == "run: just check-ci"),
+        "no `just check-ci` step"
+    );
+    assert!(ci.lines().any(|l| l == "  check:"), "no job `check`");
+    for second_run in ["cargo llvm-cov", "cargo test"] {
+        assert!(!ci.contains(second_run), "ci.yml runs `{second_run}`");
+    }
+    assert!(
+        ci.contains("if: always()\n        uses: NinjaGoldfinch/ninja-actions/test-report@v1"),
+        "no test-report step under `if: always()`"
+    );
 }
 
 fn package_json() -> String {
@@ -307,17 +411,11 @@ fn installs_or_fetches(line: &str) -> bool {
 #[test]
 fn check_recipes_never_install_or_fetch() {
     let justfile = repo_file("justfile");
-    let header = justfile
-        .lines()
-        .find(|l| l.starts_with("check:"))
-        .expect("recipe `check` is missing");
-    let mut recipes = vec!["check".to_string()];
-    recipes.extend(
-        header
-            .trim_start_matches("check:")
-            .split_whitespace()
-            .map(String::from),
-    );
+    let mut recipes = Vec::new();
+    for gate in ["check", "check-ci"] {
+        recipes.push(gate.to_string());
+        recipes.extend(recipe_steps(&justfile, gate));
+    }
     for recipe in recipes {
         for line in recipe_lines(&justfile, &recipe) {
             assert!(!installs_or_fetches(&line), "{recipe}: {line}");

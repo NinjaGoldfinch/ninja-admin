@@ -27,6 +27,13 @@ playwright-browser:
 check: fmt lint typecheck test-frontend test-screenshots build-web test-rust clippy
     @echo "all gates passed"
 
+# The same steps as `just check`, but the Rust tests run once, under coverage.
+# It also needs cargo-nextest, cargo-llvm-cov and the llvm-tools component,
+# which `just setup` does not install.
+# CI's form of `just check`.
+check-ci: fmt lint typecheck test-frontend test-screenshots build-web test-rust-ci test-doc clippy
+    @echo "all CI gates passed"
+
 fmt:
     cargo fmt --all --check
 
@@ -57,6 +64,22 @@ build-web:
 
 test-rust:
     cargo test --workspace --all-features --locked --offline
+
+# Writes reports/junit.xml and reports/coverage.xml. Old reports are removed
+# first, so none is read as this run's. `--ignore-run-fail` writes the coverage
+# report but exits 0 when tests fail, so the JUnit counts on the last line
+# decide. A build failure stops at the cargo line.
+# `test-rust` for CI, with test and coverage reports.
+test-rust-ci:
+    mkdir -p reports
+    rm -f target/nextest/ci/junit.xml reports/junit.xml reports/coverage.xml
+    cargo llvm-cov nextest --workspace --all-features --locked --offline --profile ci --ignore-run-fail --cobertura --output-path reports/coverage.xml
+    cp target/nextest/ci/junit.xml reports/junit.xml
+    ! grep -qE '<testsuites[^>]* (failures|errors)="[1-9]' reports/junit.xml
+
+# nextest does not run doctests, so CI runs them here.
+test-doc:
+    cargo test --workspace --all-features --locked --offline --doc
 
 clippy:
     cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings

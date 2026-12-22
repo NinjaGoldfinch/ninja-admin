@@ -3,8 +3,8 @@
 # prod deploy by hand with deploy.yml.
 # A pull request that touches the release files runs the build job only and
 # publishes nothing.
-# Every job runs on the self-hosted Proxmox runner, except a pull request from a
-# fork, which runs on a hosted runner.
+# The gate and `build` run on a GitHub-hosted runner; `release` runs on the
+# self-hosted Proxmox runner. No Rust cache is used here, on purpose.
 # Outside actions are pinned by full commit SHA with a version comment;
 # NinjaGoldfinch/ninja-actions is pinned by its `v1` tag.
 name: release
@@ -40,7 +40,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   build:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","proxmox"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read

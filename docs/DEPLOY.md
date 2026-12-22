@@ -46,13 +46,15 @@ registered.
    Its value shows in the logs of a public repository, so it must be a private
    LAN address or the tailnet name, never a public address.
 5. Register the self-hosted runner with `ninja-actions`' `infra/runner-add.sh
-   ninja-admin` (see its README). Every job in `ci.yml`, `release.yml` and
-   `deploy.yml` runs on it (labels `self-hosted`, `linux`, `proxmox`). Only a
-   fork's pull request runs `ci` and the release build on GitHub's hosted
-   `ubuntu-24.04` runner instead.
+   ninja-admin` (see its README). It takes `release.yml`'s `release` job and
+   every job of `deploy.yml` (labels `self-hosted`, `linux`, `proxmox`).
+   `check` in `ci.yml` and `build` in `release.yml` run on GitHub's hosted
+   `ubuntu-24.04` runner for every event.
 6. Under Settings > Actions > General, require approval for pull requests from
-   outside collaborators (fork pull requests). That approval is what stands
-   between a fork and the hosted run.
+   outside collaborators (fork pull requests). No job that a pull request starts
+   uses the self-hosted runner, but a fork's pull request can change `runs-on`
+   in its own copy of a workflow, so that approval is what keeps a stranger's
+   code off the runner.
 
 ## 2. Tailscale
 

@@ -105,7 +105,7 @@ fn ci() -> String {
     repo_file(".github/workflows/ci.yml")
 }
 
-const FORK_GUARDED: &str = r#"runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","proxmox"]') }}"#;
+const HOSTED: &str = "runs-on: ubuntu-24.04";
 const SELF_HOSTED: &str = "runs-on: [self-hosted, linux, proxmox]";
 
 /// The trimmed `runs-on:` lines of a job.
@@ -352,20 +352,20 @@ fn only_pushes_run_ci_release_and_upload() {
 }
 
 #[test]
-fn build_runs_on_the_self_hosted_runner_with_read_rights() {
+fn build_runs_on_a_hosted_runner_with_read_rights() {
     let build = job(&release(), "build");
     assert!(
-        runs_on_lines(&build).contains(&FORK_GUARDED),
-        "build lacks the fork-guarded runs-on line"
+        runs_on_lines(&build).contains(&HOSTED),
+        "build lacks the hosted runs-on line"
     );
     assert!(build.contains("contents: read"));
     assert!(!build.contains("write"));
 }
 
-// Hosted minutes are paid once the repository is private, and a fork's pull
-// request must never run on the self-hosted runner.
+// Every job a pull request can reach runs on a hosted runner, so that its code
+// stays off the self-hosted one. All other jobs stay self-hosted.
 #[test]
-fn no_job_uses_a_hosted_runner() {
+fn only_jobs_a_pull_request_can_reach_use_a_hosted_runner() {
     let files = [("ci", ci()), ("release", release()), ("deploy", deploy())];
     assert!(!files[2].1.contains("pull_request"));
     let mut with_runner: Vec<(String, String, bool)> = Vec::new();
@@ -384,18 +384,21 @@ fn no_job_uses_a_hosted_runner() {
             let push_only = body.lines().any(|l| {
                 indent_of(l) == 4 && l.trim().starts_with("if: github.event_name == 'push'")
             });
-            let guarded = text.contains("pull_request") && !push_only;
-            let want = if guarded { FORK_GUARDED } else { SELF_HOSTED };
+            let hosted = text.contains("pull_request") && !push_only;
+            let want = if hosted { HOSTED } else { SELF_HOSTED };
             assert_eq!(runs_on[0], want, "{file}/{id}");
-            with_runner.push((file.to_string(), id, guarded));
+            with_runner.push((file.to_string(), id, hosted));
+        }
+        for bad in ["head.repo.fork", "fromJSON"] {
+            assert!(!text.contains(bad), "{file}: {bad}");
         }
         for line in text.lines().filter(|l| l.contains("ubuntu-")) {
-            assert_eq!(line.trim(), FORK_GUARDED, "{file}");
+            assert_eq!(line.trim(), HOSTED, "{file}");
         }
     }
     let got: Vec<(&str, &str, bool)> = with_runner
         .iter()
-        .map(|(f, i, g)| (f.as_str(), i.as_str(), *g))
+        .map(|(f, i, h)| (f.as_str(), i.as_str(), *h))
         .collect();
     assert_eq!(
         got,
@@ -409,7 +412,61 @@ fn no_job_uses_a_hosted_runner() {
     );
 }
 
-// The self-hosted runner user has no sudo.
+// Only `main` saves the Rust cache, and nothing that a tag builds reads it.
+#[test]
+fn the_rust_cache_is_in_ci_only_and_saved_from_main_only() {
+    const USES: &str =
+        "- uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3";
+    let wf = ci();
+    let lines: Vec<&str> = wf.lines().collect();
+    let found: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].contains("rust-cache"))
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let start = found[0];
+    let step: Vec<&str> = std::iter::once(lines[start])
+        .chain(
+            lines[start + 1..]
+                .iter()
+                .copied()
+                .take_while(|l| l.is_empty() || indent_of(l) > indent_of(lines[start])),
+        )
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        step,
+        [
+            USES,
+            "if: ${{ github.ref_type != 'tag' }}",
+            "with:",
+            "save-if: ${{ github.ref == 'refs/heads/main' }}",
+            "cache-bin: false",
+        ]
+    );
+
+    let cache = position(&wf, "rust-cache");
+    assert!(position(&wf, "name: Rust toolchain") < cache);
+    assert!(cache < position(&wf, "just setup"));
+    for bad in [
+        "cache-on-failure",
+        "cache-all-crates",
+        "cache-workspace-crates",
+        "shared-key",
+        "cache-directories",
+    ] {
+        assert!(!wf.contains(bad), "{bad}");
+    }
+
+    for (name, text) in [("release", release()), ("deploy", deploy())] {
+        for bad in ["rust-cache", "actions/cache"] {
+            assert!(!text.contains(bad), "{name}: {bad}");
+        }
+    }
+}
+
+// The self-hosted runner user has no sudo, so the step installs only where
+// musl-gcc is missing, as on a hosted runner.
 #[test]
 fn only_the_guarded_musl_tools_step_uses_sudo() {
     let wf = release();

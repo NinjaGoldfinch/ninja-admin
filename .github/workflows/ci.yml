@@ -2,6 +2,9 @@
 # The Rust toolchain comes from rust-toolchain.toml, so the version is written
 # once. Outside actions are pinned by full commit SHA with a version comment;
 # NinjaGoldfinch/ninja-actions is pinned by its `v1` tag.
+# The job runs on a GitHub-hosted runner for every event. Only `main` saves
+# the Rust cache; pull requests restore it. A run started by a tag builds
+# without it.
 name: ci
 
 on:
@@ -22,7 +25,7 @@ env:
 
 jobs:
   check:
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","linux","proxmox"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +40,12 @@ jobs:
 
       - name: Rust toolchain
         run: rustup toolchain install --no-self-update && rustup component add llvm-tools
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ github.ref_type != 'tag' }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-bin: false
 
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:

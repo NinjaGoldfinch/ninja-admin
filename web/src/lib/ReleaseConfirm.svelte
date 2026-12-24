@@ -1,5 +1,11 @@
 <script lang="ts">
-import { alphaConfirmText, bumpConfirmText } from "./releases";
+import {
+	alphaConfirmText,
+	bumpConfirmText,
+	NOT_ALPHA_TEXT,
+	stableButtonText,
+	stableConfirmText,
+} from "./releases";
 import { BUTTON_CLASS } from "./signin";
 
 // The confirmation for a release. It names the service, the version and the
@@ -14,6 +20,7 @@ let {
 	kind = "stable",
 	branch = "",
 	existing = null,
+	alphas = false,
 	onconfirm,
 	oncancel,
 }: {
@@ -27,6 +34,8 @@ let {
 	branch?: string;
 	// The newest alpha when it is already on this commit.
 	existing?: string | null;
+	// True when a stable confirmation's service can also publish alphas.
+	alphas?: boolean;
 	onconfirm: () => void;
 	oncancel: () => void;
 } = $props();
@@ -71,8 +80,12 @@ let {
 <div
 	class="mt-2 rounded-md border border-border-strong bg-raised p-3 text-sm text-text"
 	data-confirm
+	data-confirm-stable
 >
-	<p class="font-medium">Release {version} of {service} at commit {commit}?</p>
+	<p class="font-medium">{stableConfirmText(service, version, commit)}</p>
+	{#if alphas}
+		<p class="mt-2 text-warn" data-confirm-not-alpha>{NOT_ALPHA_TEXT}</p>
+	{/if}
 	<p class="mt-2 text-2">
 		This makes a signed tag on GitHub. A fresh passkey check is needed.
 	</p>
@@ -83,7 +96,7 @@ let {
 		<p class="mt-2 text-13 text-muted" data-confirm-notes>No notes</p>
 	{/if}
 	<div class="mt-3 flex gap-2">
-		<button type="button" class={BUTTON_CLASS} onclick={onconfirm}>Release</button>
+		<button type="button" class={BUTTON_CLASS} onclick={onconfirm}>{stableButtonText(version)}</button>
 		<button type="button" class={BUTTON_CLASS} onclick={oncancel}>Cancel</button>
 	</div>
 </div>

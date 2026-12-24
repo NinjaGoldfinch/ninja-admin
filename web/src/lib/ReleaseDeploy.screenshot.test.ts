@@ -20,6 +20,7 @@ import {
 	bumpConfirmText,
 	bumpReasonText,
 	HEAD_CHANGED_TEXT,
+	NOT_ALPHA_TEXT,
 	NOTES_REFUSED_TEXT,
 	PRERELEASE_STATE_TEXT,
 	PUBLISHED_AGAIN_TEXT,
@@ -1576,8 +1577,21 @@ describe("the releases cases and the page", () => {
 		[...(el?.querySelectorAll("button") ?? [])].find(
 			(b) => b.textContent?.trim() === name,
 		);
+	const part = (name: string) =>
+		card()?.querySelector<HTMLElement>(`[data-part="${name}"]`) ?? null;
+	// The stable button, never the one inside the confirmation.
 	const release = () =>
-		button(card(), "Release") as HTMLButtonElement | undefined;
+		[...(part("stable")?.querySelectorAll("button") ?? [])].find(
+			(b) =>
+				b.textContent?.trim().startsWith("Publish stable ") &&
+				b.closest("[data-confirm]") === null,
+		);
+	const stableConfirm = () =>
+		card()?.querySelector<HTMLElement>("[data-confirm-stable]") ?? null;
+	const confirmStable = () =>
+		[...(stableConfirm()?.querySelectorAll("button") ?? [])]
+			.find((b) => b.textContent?.trim().startsWith("Publish stable "))
+			?.click();
 	const confirmEl = () => card()?.querySelector("[data-confirm]") ?? null;
 	const attempt = () => txt(card()?.querySelector("[data-attempt]"));
 
@@ -1594,7 +1608,7 @@ describe("the releases cases and the page", () => {
 
 	async function confirmRelease() {
 		await openConfirm();
-		button(confirmEl(), "Release")?.click();
+		confirmStable();
 	}
 
 	async function shot(name: string, height = 760, width = 960) {
@@ -1703,7 +1717,7 @@ describe("the releases cases and the page", () => {
 		await shot("ship-releases-tagged");
 	});
 
-	test("without a signing key the page says so and offers no release button", async () => {
+	test("without a signing key the page says so and offers no stable button", async () => {
 		const h = hub({
 			"ninja-admin": [ok(pv("ninja-admin", { signing_set: false }))],
 		});
@@ -1743,12 +1757,12 @@ describe("the releases cases and the page", () => {
 		type("line one\r\nline two  \n\n");
 		await openConfirm();
 		expect(txt(confirmEl())).toContain(
-			`Release v0.4.1 of ninja-admin at commit ${COMMIT}?`,
+			`Publish stable v0.4.1 of ninja-admin at commit ${COMMIT}?`,
 		);
 		expect(
 			confirmEl()?.querySelector("[data-confirm-notes]")?.textContent,
 		).toBe("line one\nline two");
-		button(confirmEl(), "Release")?.click();
+		confirmStable();
 		await expect.poll(() => h.posts().length).toBe(1);
 		expect(JSON.parse(h.posts()[0]?.body ?? "")).toEqual({
 			service: "ninja-admin",
@@ -2011,7 +2025,7 @@ describe("the releases cases and the page", () => {
 		await expect.poll(attempt).toContain("Signing key");
 	});
 
-	test("the Release button is off, with a fixed reason, for each blocking state", async () => {
+	test("the stable button is off, with a fixed reason, for each blocking state", async () => {
 		// The stream is not live.
 		const h1 = hub({ "ninja-admin": [ok(pv("ninja-admin"))] });
 		await setup(h1.f, { services: ["ninja-admin"], open: false });
@@ -2367,7 +2381,7 @@ describe("the releases cases and the page", () => {
 	const previewPaths = (h: ReturnType<typeof hub>) =>
 		h.paths().filter((p) => p.startsWith("/api/releases?"));
 
-	test("the card has two rows, Stable and Alpha, and the page is plain", async () => {
+	test("the card has a Stable and an Alpha line, and the page is plain", async () => {
 		const h = only(pv("ninja-admin"));
 		await setup(h.f, { services: ["ninja-admin"] });
 		expect(txt(card()?.querySelector("[data-latest-stable]"))).toBe(
@@ -2521,14 +2535,11 @@ describe("the releases cases and the page", () => {
 			newId: ids.newId,
 			credentials: creds.c,
 		});
-		// Both confirms open on one card.
-		release()?.click();
-		await expect
-			.poll(() =>
-				card()?.querySelector("[data-confirm]:not([data-confirm-alpha])"),
-			)
-			.not.toBeNull();
+		// Opening the alpha confirmation closes the stable one and sends nothing.
+		await openConfirm();
 		await openAlpha();
+		expect(stableConfirm()).toBeNull();
+		expect(h.posts()).toHaveLength(0);
 		button(alphaConfirm(), "Publish alpha")?.click();
 		await expect.poll(() => txt(card())).toContain("queued");
 		expect(creds.k.gets).toBe(1);
@@ -2541,13 +2552,9 @@ describe("the releases cases and the page", () => {
 			commit: COMMIT,
 			request_id: "request-id-0000000001",
 		});
-		// The stable confirm is still open and has sent nothing.
 		expect(h.posts()).toHaveLength(0);
-		const stableConfirm = card()?.querySelector(
-			"[data-confirm]:not([data-confirm-alpha])",
-		);
-		expect(stableConfirm).not.toBeNull();
-		button(stableConfirm, "Release")?.click();
+		await openConfirm();
+		confirmStable();
 		await expect.poll(() => h.posts().length).toBe(1);
 		expect(ids.used).toEqual([
 			"request-id-0000000001",
@@ -3562,7 +3569,7 @@ describe("the releases cases and the page", () => {
 		expect(JSON.parse(h.posts()[0]?.body ?? "").version).toBe("v0.4.7");
 	});
 
-	test("a refused file proposal shows its outcome and keeps Release off", async () => {
+	test("a refused file proposal shows its outcome and keeps the stable button off", async () => {
 		const withFile = pv("ninja-admin", {
 			proposals: FILE_PROPOSALS,
 			results: [
@@ -3615,6 +3622,275 @@ describe("the releases cases and the page", () => {
 		);
 		expect(bumpLatest()).toContain(BUMP_STATE_TEXT.get("open"));
 		await shot("ship-releases-bump-open", 1000);
+	});
+
+	// ---- the stable release and the alpha build, apart ----
+
+	const stableText = () => release()?.textContent?.trim();
+	const choose = (kind: string) =>
+		card()
+			?.querySelector<HTMLInputElement>(`[data-choice=${kind}] input`)
+			?.click();
+	const anyConfirms = () => card()?.querySelectorAll("[data-confirm]").length;
+	const bumpOffers = () => card()?.querySelector("[data-bump-offers]") ?? null;
+	const releasePosts = (h: ReturnType<typeof hub>) =>
+		h.posts().length + h.alphaPosts().length + h.bumpPosts().length;
+
+	test("the stable and alpha buttons are in different ruled sections, never in one row", async () => {
+		await setup(only(withBump()).f, { services: ["ninja-admin"] });
+		expect(part("stable")?.contains(release() as Node)).toBe(true);
+		expect(part("alpha")?.contains(alphaBtn() as Node)).toBe(true);
+		expect(part("bump")?.contains(bumpBtn() as Node)).toBe(true);
+		expect(part("stable")?.contains(alphaBtn() as Node)).toBe(false);
+		expect(
+			["stable", "alpha", "bump"].map((n) => txt(part(n)?.querySelector("h3"))),
+		).toEqual(["Stable release", "Alpha build", "Version bump"]);
+		for (const n of ["stable", "alpha", "bump"]) {
+			const style = getComputedStyle(part(n) as HTMLElement);
+			expect(style.borderTopStyle).toBe("solid");
+			expect(Number.parseFloat(style.borderTopWidth)).toBeGreaterThan(0);
+		}
+		for (const width of [960, 600]) {
+			await page.viewport(width, 1200);
+			const stable = (release() as HTMLElement).getBoundingClientRect();
+			const alpha = (alphaBtn() as HTMLElement).getBoundingClientRect();
+			expect(stable.height).toBeGreaterThan(0);
+			expect(alpha.top).toBeGreaterThan(stable.bottom);
+		}
+	});
+
+	test("the stable button names the version the choice stands for", async () => {
+		const results = ["v0.4.1", "v0.5.0", "v0.6.0", "v1.0.0"].map((version) => ({
+			version,
+			outcome: "allowed",
+			file_matches: true,
+		}));
+		const h = only(
+			pv("ninja-admin", {
+				proposals: {
+					patch: "v0.4.1",
+					minor: "v0.5.0",
+					major: "v1.0.0",
+					file: "v0.6.0",
+				},
+				results,
+			}),
+		);
+		await setup(h.f, { services: ["ninja-admin"] });
+		expect(stableText()).toBe("Publish stable v0.4.1");
+		choose("minor");
+		await expect.poll(stableText).toBe("Publish stable v0.5.0");
+		choose("file");
+		await expect.poll(stableText).toBe("Publish stable v0.6.0");
+		choose("patch");
+		await expect.poll(stableText).toBe("Publish stable v0.4.1");
+	});
+
+	test("the stable confirmation names and sends the attempt's version and commit", async () => {
+		const results = ["v0.4.1", "v0.5.0"].map((version) => ({
+			version,
+			outcome: "allowed",
+			file_matches: true,
+		}));
+		const h = hub(
+			{
+				"ninja-admin": [
+					ok(pv("ninja-admin", { results })),
+					ok(pv("ninja-admin", { results, commit: OTHER })),
+				],
+			},
+			[TAGGED()],
+		);
+		await setup(h.f, { services: ["ninja-admin"] });
+		choose("minor");
+		await expect.poll(stableText).toBe("Publish stable v0.5.0");
+		await openConfirm();
+		choose("patch");
+		button(card(), "Refresh")?.click();
+		await expect
+			.poll(() => txt(card()?.querySelector("[data-head]")))
+			.toContain(OTHER);
+		expect(stableText()).toBe("Publish stable v0.4.1");
+		expect(txt(stableConfirm())).toContain(
+			`Publish stable v0.5.0 of ninja-admin at commit ${COMMIT}?`,
+		);
+		expect(button(stableConfirm(), "Publish stable v0.5.0")).toBeDefined();
+		confirmStable();
+		await expect.poll(() => h.posts().length).toBe(1);
+		const sent = JSON.parse(h.posts()[0]?.body ?? "");
+		expect(sent.version).toBe("v0.5.0");
+		expect(sent.commit).toBe(COMMIT);
+	});
+
+	test("the not-an-alpha line shows only when the service can publish alphas", async () => {
+		const { prerelease: _p, ...bare } = pv("ninja-admin");
+		const cases: [unknown, boolean][] = [
+			[pv("ninja-admin"), true],
+			[
+				pv("ninja-admin", {
+					prerelease: PRE({ configured: false, outcome: "no_prerelease" }),
+				}),
+				false,
+			],
+			[bare, false],
+		];
+		for (const [preview, shown] of cases) {
+			await setup(only(preview).f, { services: ["ninja-admin"] });
+			await openConfirm();
+			expect(txt(stableConfirm()).includes(NOT_ALPHA_TEXT)).toBe(shown);
+			expect(txt(stableConfirm())).toContain("This makes a signed tag");
+			reset();
+		}
+	});
+
+	test("Publish alpha opens only the alpha confirmation and POSTs only the prerelease", async () => {
+		const h = hub(
+			{ "ninja-admin": [ok(withBump())] },
+			[],
+			[{ status: 202, body: { run_id: 5 } }],
+		);
+		await setup(h.f, { services: ["ninja-admin"] });
+		await openAlpha();
+		expect(anyConfirms()).toBe(1);
+		expect(part("alpha")?.contains(alphaConfirm())).toBe(true);
+		expect(stableConfirm()).toBeNull();
+		button(alphaConfirm(), "Publish alpha")?.click();
+		await expect.poll(alphaAttempt).toContain("Alpha requested");
+		expect(h.alphaPosts()).toHaveLength(1);
+		expect(h.posts()).toHaveLength(0);
+		expect(h.bumpPosts()).toHaveLength(0);
+	});
+
+	test("opening one confirmation closes another that is only a panel", async () => {
+		const h = only(withBump());
+		await setup(h.f, { services: ["ninja-admin"] });
+		const bumpInChoose = async () => {
+			bumpBtn()?.click();
+			await expect.poll(bumpOffers).not.toBeNull();
+		};
+		const openers = {
+			stable: openConfirm,
+			alpha: openAlpha,
+			choose: bumpInChoose,
+			panel: () => openBump(),
+		};
+		const shown = () => [
+			...(stableConfirm() === null ? [] : ["stable"]),
+			...(alphaConfirm() === null ? [] : ["alpha"]),
+			...(bumpOffers() === null ? [] : ["choose"]),
+			...(bumpConfirm() === null ? [] : ["panel"]),
+		];
+		const pairs: (keyof typeof openers)[][] = [
+			["stable", "alpha"],
+			["stable", "choose"],
+			["stable", "panel"],
+			["alpha", "stable"],
+			["alpha", "choose"],
+			["alpha", "panel"],
+			["choose", "stable"],
+			["choose", "alpha"],
+			["panel", "stable"],
+			["panel", "alpha"],
+		];
+		for (const [first, second] of pairs as [
+			keyof typeof openers,
+			keyof typeof openers,
+		][]) {
+			await openers[first]();
+			expect(shown()).toEqual([first]);
+			await openers[second]();
+			await expect.poll(shown).toEqual([second]);
+			expect(releasePosts(h)).toBe(0);
+			// Close what is left, so the next pair starts clean.
+			const open =
+				stableConfirm() ?? alphaConfirm() ?? bumpConfirm() ?? bumpOffers();
+			button(open, "Cancel")?.click();
+			await expect.poll(shown).toEqual([]);
+		}
+	});
+
+	test("opening another confirmation leaves a sending alpha alone", async () => {
+		let answer: () => void = () => {};
+		const gate = new Promise<void>((r) => {
+			answer = r;
+		});
+		const h = hub(
+			{ "ninja-admin": [ok(pv("ninja-admin"))] },
+			[],
+			[
+				async () => {
+					await gate;
+					return { status: 202, body: { run_id: 5 } };
+				},
+			],
+		);
+		await setup(h.f, { services: ["ninja-admin"] });
+		await openAlpha();
+		button(alphaConfirm(), "Publish alpha")?.click();
+		await expect.poll(alphaAttempt).toContain("sending");
+		await openConfirm();
+		expect(alphaAttempt()).toContain("sending");
+		expect(part("alpha")?.querySelector("[data-alpha-attempt]")).not.toBeNull();
+		answer();
+		await expect.poll(alphaAttempt).toContain("Alpha requested");
+		expect(h.alphaPosts()).toHaveLength(1);
+		expect(h.posts()).toHaveLength(0);
+	});
+
+	test("opening the alpha leaves a stable attempt with no answer, or ended, alone", async () => {
+		const cases: [Reply, string][] = [
+			["network", "No answer from the hub"],
+			[{ status: 409, body: { error: "something_new" } }, "something_new"],
+		];
+		for (const [reply, text] of cases) {
+			const h = hub({ "ninja-admin": [ok(pv("ninja-admin"))] }, [reply]);
+			await setup(h.f, { services: ["ninja-admin"] });
+			await confirmRelease();
+			await expect.poll(attempt).toContain(text);
+			await openAlpha();
+			expect(attempt()).toContain(text);
+			expect(part("stable")?.querySelector("[data-attempt]")).not.toBeNull();
+			expect(h.posts()).toHaveLength(1);
+			expect(h.alphaPosts()).toHaveLength(0);
+			reset();
+		}
+	});
+
+	test("each confirmation and latest request is inside its own section", async () => {
+		const h = only(
+			withBump(
+				{},
+				{
+					latest_request: lastRequest("tagged"),
+					prerelease: PRE({ latest_request: PRE_REQ("failed") }),
+				},
+			),
+		);
+		await setup(h.f, { services: ["ninja-admin"] });
+		for (const sel of ["[data-latest-request]", "[data-notes-state]"]) {
+			expect(part("stable")?.querySelector(sel)).not.toBeNull();
+		}
+		for (const sel of ["[data-alpha]", "[data-alpha-request]"]) {
+			expect(part("alpha")?.querySelector(sel)).not.toBeNull();
+		}
+		await openConfirm();
+		expect(part("stable")?.contains(stableConfirm())).toBe(true);
+		await openAlpha();
+		expect(part("alpha")?.contains(alphaConfirm())).toBe(true);
+		await openBump();
+		expect(part("bump")?.contains(bumpConfirm())).toBe(true);
+	});
+
+	test("without a signing key the alpha confirmation still opens", async () => {
+		await setup(only(pv("ninja-admin", { signing_set: false })).f, {
+			services: ["ninja-admin"],
+		});
+		expect(txt(part("stable")?.querySelector("[data-signing]"))).toBe(
+			SIGNING_NOT_SET_TEXT,
+		);
+		expect(part("stable")?.querySelector("button")).toBeNull();
+		await openAlpha();
+		expect(part("alpha")?.contains(alphaConfirm())).toBe(true);
 	});
 
 	// ---- the Release and deploy page: the list, the detail and the switching ----

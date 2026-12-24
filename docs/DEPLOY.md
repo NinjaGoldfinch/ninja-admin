@@ -465,7 +465,8 @@ for that one dispatch (one repository, Actions write; the GitHub App already
 has Actions read and write from P2), and follows the run. The workflow names the
 alpha and makes its tag and release. The hub can start an alpha and follow it
 now (`POST /api/releases/prerelease`). The "Publish alpha" button is on the
-Release and deploy page, in the service's release panel, beside the stable controls; it does not
+Release and deploy page, in the service's release panel, in its own Alpha build section,
+apart from the stable release; it does not
 need the release signing key, only the `prerelease` key above. This version
 adds a table (migration 10): copy the database first, as step 1 says. An older
 hub refuses the `prerelease` key, so remove it before you roll back.

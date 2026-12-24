@@ -67,6 +67,7 @@ import {
 	refRefusedText,
 	releaseReasonText,
 	TOO_MANY_TEXT,
+	versionFor,
 } from "./releases";
 import type { CredentialsLike } from "./signin";
 import { STEP_UP_TEXT, withStepUp } from "./stepup";
@@ -424,19 +425,16 @@ function choiceOf(service: string): Kind {
 	return kinds[service] ?? "patch";
 }
 
-// The chosen version. A `file` choice the preview no longer offers falls back
-// to patch rather than sending nothing.
+// The chosen version, the one the stable button names.
 function versionOf(p: Preview): string {
-	const k = choiceOf(p.service);
-	if (k === "file") return p.proposals.file ?? p.proposals.patch;
-	return p.proposals[k];
+	return versionFor(p, choiceOf(p.service));
 }
 
 function outcomeOf(p: Preview, version: string): string | null {
 	return p.results.find((x) => x.version === version)?.outcome ?? null;
 }
 
-// The reason the Release button is off, or null when it is on.
+// The reason the stable button is off, or null when it is on.
 function blocked(p: Preview): string | null {
 	const s = p.service;
 	if (view.status !== "live") return NOT_LIVE_TEXT;
@@ -457,6 +455,9 @@ function openConfirm(p: Preview) {
 	if (blocked(p) !== null) return;
 	const c = cleanNotes(notes[p.service] ?? "");
 	if (!c.ok) return;
+	// One confirmation at a time: these close only a panel, never a send.
+	cancelAlpha(p.service);
+	cancelBump(p.service);
 	attempts[p.service] = {
 		service: p.service,
 		repo: p.repo,
@@ -609,6 +610,9 @@ function alphaBlocked(p: Preview, pr: Prerelease): string | null {
 function openAlpha(p: Preview) {
 	const pr = p.prerelease;
 	if (pr === null || !pr.configured || alphaBlocked(p, pr) !== null) return;
+	// One confirmation at a time: these close only a panel, never a send.
+	cancel(p.service);
+	cancelBump(p.service);
 	alphaAttempts[p.service] = {
 		service: p.service,
 		repo: p.repo,
@@ -772,6 +776,9 @@ function bumpBlocked(p: Preview, b: Bump): string | null {
 function openBump(p: Preview) {
 	const b = p.bump;
 	if (b === null || bumpBlocked(p, b) !== null) return;
+	// One confirmation at a time: these close only a panel, never a send.
+	cancel(p.service);
+	cancelAlpha(p.service);
 	bumpAttempts[p.service] = {
 		service: p.service,
 		repo: p.repo,

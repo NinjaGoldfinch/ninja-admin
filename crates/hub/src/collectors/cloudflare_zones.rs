@@ -23,6 +23,7 @@
 //!
 //! The key `zones`, the topic `traffic` and the marker are **Proposed**.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde_json::json;
@@ -30,6 +31,7 @@ use serde_json::json;
 use crate::collectors::cloudflare::{
     CLOCK_TEXT, HourChoice, SOURCE, choose_hour, hour_text, kind, ms, read_marker,
 };
+use crate::config::Zone;
 use crate::db::Db;
 use crate::sources::cloudflare::{Cloudflare, GraphqlRequest, ZONE_REQUESTS, zone_records};
 use crate::storage::{HOUR_MS, Period};
@@ -49,7 +51,10 @@ pub const QUERY: &str = "query Zones($zoneTags: [string!], $from: Time!, $to: Ti
 /// The zone half of the Cloudflare collector's state.
 pub struct ZonesPass {
     db: Db,
+    /// The zone ids: all that the request sends.
     zones: Vec<String>,
+    /// The configured names by id, for the snapshot body only.
+    names: BTreeMap<String, String>,
     last_newest: Option<u64>,
     failing: bool,
     announced: bool,
@@ -66,10 +71,15 @@ impl fmt::Debug for ZonesPass {
 }
 
 impl ZonesPass {
-    pub fn new(db: Db, zones: Vec<String>) -> Self {
+    pub fn new(db: Db, zones: Vec<Zone>) -> Self {
+        let names = zones
+            .iter()
+            .filter_map(|z| Some((z.id.clone(), z.name.clone()?)))
+            .collect();
         Self {
             db,
-            zones,
+            zones: zones.into_iter().map(|z| z.id).collect(),
+            names,
             last_newest: None,
             failing: false,
             announced: false,
@@ -193,7 +203,7 @@ impl ZonesPass {
         };
         // Only the zones now configured.
         rows.retain(|r| self.zones.contains(&r.zone));
-        let body = snapshot_body(newest, &rows);
+        let body = snapshot_body(newest, &rows, &self.names);
         if self
             .db
             .put_snapshot(SOURCE, KEY, &body, ms(now_ms))

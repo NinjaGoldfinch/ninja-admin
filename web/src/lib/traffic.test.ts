@@ -69,14 +69,25 @@ test("a zone shows by the start of its id, with requests, bytes and classes", ()
 		]),
 		null,
 	);
-	expect(v.rows.map((r) => r.name)).toEqual(["ab120000…", "cd340000…"]);
+	expect(v.rows.map((r) => r.label)).toEqual(["ab120000…", "cd340000…"]);
+	expect(v.unnamed).toBe(true);
 	expect(v.rows[0].zone).toBe(ZA);
 	expect(v.rows[1]).toMatchObject({
 		requests: "12,345",
 		bytes: "5.0 MiB",
-		statuses: "1xx 0, 2xx 12,000, 3xx 200, 4xx 100, 5xx 45",
+		c2xx: "12,000",
+		c3xx: "200",
+		c4xx: "100",
+		c5xx: "45",
+		has5xx: true,
+		extra: "",
 	});
-	expect(v.rows[0].statuses).toBe("1xx 0, 2xx 1, 3xx 0, 4xx 0, 5xx 0, other 3");
+	expect(v.rows[0]).toMatchObject({
+		c2xx: "1",
+		c5xx: "0",
+		has5xx: false,
+		extra: "other 3",
+	});
 	expect(v.caption).toBe("Hour 08:00–09:00 UTC, 2026-12-16");
 	expect(shortZone(ZA)).toBe("ab120000…");
 });
@@ -94,11 +105,16 @@ test("the day line leaves out a newest day of fewer than 24 hours; the hour line
 	];
 	const t = trendOf([{ zone: ZA, day, hour: [q(START - H, 4), q(START, 5)] }]);
 	const r = trafficView(snap([zone(ZA)]), t).rows[0];
-	expect(r.dayLine).toEqual([100, 120]);
-	expect(r.hourLine).toEqual([4, 5]);
+	expect(r.dayLine.map((p) => p.value)).toEqual([100, 120]);
+	expect(r.hourLine).toEqual([
+		{ start_ms: START - H, value: 4 },
+		{ start_ms: START, value: 5 },
+	]);
 	// A full newest day stays.
 	const full = trendOf([{ zone: ZA, day: [q(START, 9, 24)], hour: [] }]);
-	expect(trafficView(snap([zone(ZA)]), full).rows[0].dayLine).toEqual([9]);
+	expect(trafficView(snap([zone(ZA)]), full).rows[0].dayLine).toEqual([
+		{ start_ms: START, value: 9 },
+	]);
 	expect(completeDays([])).toEqual([]);
 });
 
@@ -133,4 +149,68 @@ test("an off-shape body or trend is refused", () => {
 		}),
 	).toBeNull();
 	expect(parseTrafficTrend({ zones: "x" })).toBeNull();
+});
+
+test("a name is shown, and a missing or null one falls back to the id", () => {
+	const v = trafficView(
+		snap([
+			zone(ZA),
+			zone(ZB, { name: "example.com" }),
+			zone(`ef56${"0".repeat(28)}`, { name: null }),
+		]),
+		null,
+	);
+	expect(v.rows.map((r) => r.label)).toEqual([
+		"ab120000…",
+		"ef560000…",
+		"example.com",
+	]);
+	expect(v.rows[2].zone).toBe(ZB);
+	expect(v.unnamed).toBe(true);
+});
+
+test("rows sort by the shown name, then the id; no note when all are named", () => {
+	const v = trafficView(
+		snap([
+			zone(ZA, { name: "www.example.com" }),
+			zone(ZB, { name: "api.example.com" }),
+		]),
+		null,
+	);
+	expect(v.rows.map((r) => r.zone)).toEqual([ZB, ZA]);
+	expect(v.unnamed).toBe(false);
+	const same = trafficView(
+		snap([
+			zone(ZB, { name: "example.com" }),
+			zone(ZA, { name: "example.com" }),
+		]),
+		null,
+	);
+	expect(same.rows.map((r) => r.zone)).toEqual([ZA, ZB]);
+});
+
+test("a name of the wrong shape makes the body off-shape", () => {
+	for (const name of [5, "", {}, [], false]) {
+		expect(
+			parseSnapshot({
+				start_ms: 1,
+				end_ms: 2,
+				zones: [zone(ZA, { name })],
+			}),
+		).toBeNull();
+	}
+});
+
+test("1xx and other show only when above 0", () => {
+	const statuses = {
+		"1xx": 2,
+		"2xx": 0,
+		"3xx": 0,
+		"4xx": 0,
+		"5xx": 0,
+		other: 1234,
+	};
+	expect(trafficView(snap([zone(ZA, { statuses })]), null).rows[0].extra).toBe(
+		"1xx 2, other 1,234",
+	);
 });

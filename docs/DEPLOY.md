@@ -297,9 +297,8 @@ The hub can read the size, the requests and the egress of your R2 buckets from
 Cloudflare's analytics, and the requests, bytes and status classes of the zones
 you choose, once every 5 minutes, and keep hourly and daily summaries. It is
 optional: without the token and the account id the hub runs as before, and
-without a `zones` list it does not read zones. Nothing shows on a screen until
-the Storage and Traffic screens (P4-04); until then you can only see it in the
-journal. The names and the interval here are proposed, not agreed.
+without a `zones` list it does not read zones. The Storage and Traffic screens
+show what it reads. The names and the interval here are proposed, not agreed.
 
 **The order matters.** The env line can go in at any time. The `[cloudflare]`
 table, and now its `zones` list, go into `/etc/ninja-admin/hub.toml` only after
@@ -340,8 +339,21 @@ restart.
    zones = ["<ZONE_ID>", "<ZONE_ID>"]
    ```
 
+   A zone can also have a name, which the Traffic screen shows in place of the
+   start of its id. Write its entry as a table; both forms may be mixed, and a
+   name is a lower-case DNS name, used once:
+
+   ```toml
+   zones = [{ id = "<ZONE_ID>", name = "example.com" }, "<ZONE_ID>"]
+   ```
+
+   A hub older than this form refuses it and does not start. So add the names
+   only after the release that knows them is live, and take them out of the file
+   before you roll back to an older one. The names show about 5 minutes after a
+   restart, at the next good read.
+
 5. Check that the new hub reads all of it. `--check` never prints the token or
-   an id:
+   an id or a name:
 
    ```sh
    systemd-run --pipe --wait -p User=ninja-admin -p EnvironmentFile=/etc/ninja-admin/env \
@@ -351,8 +363,9 @@ restart.
    The line holds `Cloudflare token set; Cloudflare account set; Cloudflare
    zones 2` (the number of zones in the list, 0 when there is none). A token
    that is not 1 to 4096 visible characters, an id that is not 32 lower-case hex
-   characters, more than 10 zones or a repeated zone stops the hub at start and
-   the error names the variable or key only.
+   characters, more than 10 zones, a repeated zone, a name that is not a
+   lower-case DNS name, a repeated name or an unknown key in a zone's table stops
+   the hub at start and the error names the variable or key only.
 6. Restart the hub: `systemctl restart ninja-admin-hub`.
 7. Check the journal: `journalctl -u ninja-admin-hub -n 80 --no-pager`. You
    should see "the Cloudflare collector runs", "the Cloudflare request collector
@@ -363,7 +376,7 @@ restart.
    line "cannot read Cloudflare's zone analytics; keeping the last values" with
    the kind `refused` usually means the token lacks Zone, Analytics, Read for
    that zone, or has ended; the R2 reads go on. The journal never holds the
-   token or an id.
+   token, an id or a name.
 
 The values are one to two hours old: the hub reads the newest whole UTC hour.
 Cloudflare leaves out transfers under 100 KiB from the R2 egress, so egress is a

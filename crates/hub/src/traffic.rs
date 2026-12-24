@@ -6,8 +6,9 @@
 //! table (migration 8), written by [`write_hour`], and its streamed form is
 //! the snapshot body of [`snapshot_body`]. It mirrors [`crate::storage`].
 //!
-//! A zone id is in the rows and the snapshot body, and nowhere else the hub
-//! writes: nothing in this module logs.
+//! A zone id is in the rows and the snapshot body, and a zone's configured name
+//! is in the snapshot body; neither is anywhere else the hub writes: nothing in
+//! this module logs.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -292,15 +293,18 @@ struct StatusBody {
     other: i64,
 }
 
-#[derive(Debug, Serialize)]
+// No `Debug`: it would print the id and the name.
+#[derive(Serialize)]
 struct ZoneBody<'a> {
     zone: &'a str,
+    /// The configured name, or null.
+    name: Option<&'a str>,
     requests: i64,
     bytes: i64,
     statuses: StatusBody,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct SnapshotBody<'a> {
     start_ms: i64,
     end_ms: i64,
@@ -308,13 +312,19 @@ struct SnapshotBody<'a> {
 }
 
 /// The body of the `cloudflare`/`zones` snapshot: the hour that starts at
-/// `hour_start_ms` and its zones, sorted by id. It holds no time from the
-/// hub's clock, so it changes only when the data does.
-pub fn snapshot_body(hour_start_ms: u64, rows: &[TrafficRow]) -> String {
+/// `hour_start_ms` and its zones, sorted by id, each with its name from
+/// `names` (by zone id). It holds no time from the hub's clock, so it changes
+/// only when the data or the names do.
+pub fn snapshot_body(
+    hour_start_ms: u64,
+    rows: &[TrafficRow],
+    names: &BTreeMap<String, String>,
+) -> String {
     let mut zones: Vec<ZoneBody<'_>> = rows
         .iter()
         .map(|r| ZoneBody {
             zone: &r.zone,
+            name: names.get(&r.zone).map(String::as_str),
             requests: r.requests,
             bytes: r.bytes,
             statuses: StatusBody {

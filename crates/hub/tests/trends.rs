@@ -76,7 +76,8 @@ async fn rig(name: &str, with_cloudflare: bool) -> Rig {
     let mut text = common::config_text(&db_path) + &common::auth_config_text();
     if with_cloudflare {
         text += &format!(
-            "\n[cloudflare]\naccount_id = \"{}\"\nzones = [\"{}\", \"{}\"]\n",
+            "\n[cloudflare]\naccount_id = \"{}\"\n\
+             zones = [{{ id = \"{}\", name = \"example.com\" }}, \"{}\"]\n",
             account(),
             za(),
             zb()
@@ -322,6 +323,12 @@ async fn the_traffic_answer_has_the_fixed_shape_and_only_configured_zones() {
     let zones = v["zones"].as_array().unwrap();
     let ids: Vec<&str> = zones.iter().map(|z| z["zone"].as_str().unwrap()).collect();
     assert_eq!(ids, [za().as_str(), zb().as_str()]);
+    // A configured name does not change the answer: it is in the snapshot only.
+    for z in zones {
+        let mut keys: Vec<&str> = z.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["day", "hour", "zone"]);
+    }
     let a = &zones[0];
     let hours: Vec<i64> = a["hour"]
         .as_array()

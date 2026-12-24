@@ -58,12 +58,13 @@ const days = (base: number) =>
 			bytes: (base + i * 3 + (i % 5)) * MIB,
 		}),
 	);
+// Six hours are missing: a gap in the line.
 const hours = (base: number) =>
 	Array.from({ length: 48 }, (_, i) =>
 		point(START - (47 - i) * H, {
 			operations_total: base + ((i * 7) % 23) + i,
 		}),
-	);
+	).filter((_, i) => i < 20 || i >= 26);
 
 const TREND = {
 	days: 30,
@@ -155,35 +156,62 @@ const BUCKETS = [
 	}),
 ];
 
-test("rows show size, objects, operations and egress; no size shows 'no size yet'", async () => {
+test("rows show size, objects, operations, downloaded and uploaded", async () => {
 	const h = newHub();
 	await setup(h, BUCKETS);
 	await expect.poll(() => rowsText().length).toBe(4);
-	await expect
-		.poll(() => document.querySelectorAll("svg").length)
-		.toBeGreaterThan(0);
+	await expect.poll(() => document.querySelectorAll("svg").length).toBe(4);
 	expect(h.paths).toEqual(["/api/storage/trend"]);
 	const rows = rowsText();
-	expect(rows[0]).toEqual([
+	expect(rows[0].slice(0, 6)).toEqual([
 		"assets-prod",
 		"512.0 MiB",
-		"",
 		"1,200",
-		"1,000 (GetObject 900, PutObject 50, ListObjects 40)",
-		"",
-		"down 3.0 MiB, up 20.0 MiB",
+		"1,000 GetObject 900, PutObject 50, ListObjects 40",
+		"3.0 MiB",
+		"20.0 MiB",
 	]);
 	// No size known at all: never 0.
-	expect(rows[1].slice(1, 4)).toEqual(["no size yet", "no trend yet", "—"]);
-	// Last known size, from the newest hour with one.
+	expect(rows[1].slice(1, 3)).toEqual(["no size yet", "—"]);
+	expect(rows[1][6]).toBe("no trend yet");
+	// Last known size, from the newest hour with one, on a second line.
 	expect(rows[2][1]).toBe("8.0 MiB (last known 2026-12-16 05:00 UTC)");
-	expect(rows[2][3]).toBe("80 (last known 2026-12-16 05:00 UTC)");
+	expect(rows[2][2]).toBe("80 (last known 2026-12-16 05:00 UTC)");
+	expect(rows[2][3]).toBe("0");
 	// Only in the trend: quiet this hour.
 	expect(rows[3][0]).toBe("media-quiet");
-	expect(rows[3][4]).toBe("—");
-	expect(rows[3][6]).toBe("—");
-	expect(rows[3][5]).toBe("no trend yet");
+	expect(rows[3].slice(3, 6)).toEqual(["—", "—", "—"]);
+	expect(rows[3][7]).toBe("no trend yet");
+	const labels = [...document.querySelectorAll("svg")].map((l) =>
+		l.getAttribute("aria-label"),
+	);
+	expect(labels[0]).toBe("size, 30 days: 300.0 MiB to 391.0 MiB");
+	expect(labels[1]).toMatch(/^operations, 48 hours: [\d,]+ to [\d,]+$/);
 	expect(document.querySelectorAll("[style]").length).toBe(0);
+});
+
+test("the table fits 960 pixels and scrolls in its box on a phone", async () => {
+	const { innerWidth, innerHeight } = window;
+	try {
+		await setup(newHub(), [
+			...BUCKETS,
+			bucket("release-artifacts-example", {
+				bytes: 31 * 1024 * MIB,
+				operations_total: 1_284_567,
+			}),
+		]);
+		await expect.poll(() => document.querySelectorAll("svg").length).toBe(4);
+		const box = () => document.querySelector("table")?.parentElement as Element;
+		const overflow = () => box().scrollWidth - box().clientWidth;
+		// The page has 24 pixels of padding on each side.
+		await page.viewport(912, 700);
+		await expect.poll(overflow).toBeLessThanOrEqual(0);
+		await page.viewport(390, 700);
+		await expect.poll(overflow).toBeGreaterThan(0);
+		expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+	} finally {
+		await page.viewport(innerWidth, innerHeight);
+	}
 });
 
 test("a stale item is marked in the caption", async () => {
@@ -206,6 +234,7 @@ test("a failed trend shows a fixed line and the table still shows", async () => 
 	await expect.poll(text).toContain(STORAGE_TEXT.trendFailed);
 	expect(text()).not.toContain("secret-body");
 	expect(rowsText()[1][1]).toBe("no size yet");
+	expect(rowsText()[0].slice(6)).toEqual(["no trend yet", "no trend yet"]);
 });
 
 test("a 401 on the trend calls onsignedout", async () => {
@@ -238,7 +267,7 @@ test("a new snapshot hour reads the trend again", async () => {
 
 test("the storage screen looks right", async () => {
 	await setup(newHub(), BUCKETS, { stale: true });
-	await expect.poll(() => document.querySelectorAll("svg").length).toBe(6);
+	await expect.poll(() => document.querySelectorAll("svg").length).toBe(4);
 	await document.fonts.ready;
 	await expect
 		.element(page.elementLocator(document.body))

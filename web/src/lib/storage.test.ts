@@ -54,10 +54,12 @@ test("a bucket shows size, objects, operations with the top three, and egress", 
 	expect(v.rows).toHaveLength(1);
 	expect(v.rows[0]).toMatchObject({
 		bucket: "alpha",
-		size: "5.0 MiB",
-		objects: "1,200",
-		operations: "1,000 (GetObject 900, PutObject 50, ListObjects 40)",
-		egress: "down 2.0 KiB, up 1.0 MiB",
+		size: { text: "5.0 MiB", note: "" },
+		objects: { text: "1,200", note: "" },
+		operations: "1,000",
+		actions: "GetObject 900, PutObject 50, ListObjects 40",
+		downloaded: "2.0 KiB",
+		uploaded: "1.0 MiB",
 	});
 	expect(v.caption).toBe("Hour 08:00–09:00 UTC, 2026-12-16");
 	expect(v.stale).toBe(false);
@@ -68,9 +70,10 @@ test("ties among action types go by name", () => {
 		operations: { B: 5, A: 5, C: 5, D: 5 },
 		operations_total: 20,
 	});
-	expect(storageView(snap([b]), null).rows[0].operations).toBe(
-		"20 (A 5, B 5, C 5)",
-	);
+	expect(storageView(snap([b]), null).rows[0]).toMatchObject({
+		operations: "20",
+		actions: "A 5, B 5, C 5",
+	});
 });
 
 test("a stale item shows on the view", () => {
@@ -80,8 +83,8 @@ test("a stale item shows on the view", () => {
 test("no size and no trend shows 'no size yet', never 0", () => {
 	const b = bucket("quiet", { bytes: null, objects: null });
 	const r = storageView(snap([b]), null).rows[0];
-	expect(r.size).toBe(STORAGE_TEXT.noSize);
-	expect(r.objects).toBe("—");
+	expect(r.size).toEqual({ text: STORAGE_TEXT.noSize, note: "" });
+	expect(r.objects).toEqual({ text: "—", note: "" });
 	// A trend with no size for it says the same.
 	const t = trendOf([
 		{
@@ -90,7 +93,7 @@ test("no size and no trend shows 'no size yet', never 0", () => {
 			hour: [],
 		},
 	]);
-	expect(storageView(snap([b]), t).rows[0].size).toBe("no size yet");
+	expect(storageView(snap([b]), t).rows[0].size.text).toBe("no size yet");
 });
 
 test("a null size takes the newest known size from the hours, then the days", () => {
@@ -107,8 +110,9 @@ test("a null size takes the newest known size from the hours, then the days", ()
 		},
 	]);
 	const r = storageView(snap([b]), hours).rows[0];
-	expect(r.size).toBe("4.0 KiB (last known 2026-12-16 05:00 UTC)");
-	expect(r.objects).toBe("9 (last known 2026-12-16 05:00 UTC)");
+	const at = "(last known 2026-12-16 05:00 UTC)";
+	expect(r.size).toEqual({ text: "4.0 KiB", note: at });
+	expect(r.objects).toEqual({ text: "9", note: at });
 	const days = trendOf([
 		{
 			bucket: "a",
@@ -117,8 +121,9 @@ test("a null size takes the newest known size from the hours, then the days", ()
 		},
 	]);
 	const d = storageView(snap([b]), days).rows[0];
-	expect(d.size).toBe("1.0 KiB (last known 2026-12-14 UTC)");
-	expect(d.objects).toBe("3 (last known 2026-12-14 UTC)");
+	const day = "(last known 2026-12-14 UTC)";
+	expect(d.size).toEqual({ text: "1.0 KiB", note: day });
+	expect(d.objects).toEqual({ text: "3", note: day });
 });
 
 test("a bucket only in the trend is a quiet row, sorted by name", () => {
@@ -133,8 +138,13 @@ test("a bucket only in the trend is a quiet row, sorted by name", () => {
 	expect(v.rows.map((r) => r.bucket)).toEqual(["quiet", "zeta"]);
 	const q = v.rows[0];
 	expect(q.operations).toBe("—");
-	expect(q.egress).toBe("—");
-	expect(q.size).toBe("2.0 KiB (last known 2026-12-16 08:00 UTC)");
+	expect(q.actions).toBe("");
+	expect(q.downloaded).toBe("—");
+	expect(q.uploaded).toBe("—");
+	expect(q.size).toEqual({
+		text: "2.0 KiB",
+		note: "(last known 2026-12-16 08:00 UTC)",
+	});
 });
 
 test("the day line keeps the partial newest day: a size is a level", () => {
@@ -149,8 +159,11 @@ test("the day line keeps the partial newest day: a size is a level", () => {
 		},
 	]);
 	const r = storageView(snap([bucket("a")]), t).rows[0];
-	expect(r.sizeLine).toEqual([10, 12]);
-	expect(r.operationsLine).toEqual([8]);
+	expect(r.sizeLine).toEqual([
+		{ start_ms: START - 24 * H, value: 10 },
+		{ start_ms: START, value: 12 },
+	]);
+	expect(r.operationsLine).toEqual([{ start_ms: START, value: 8 }]);
 });
 
 test("truncated shows on the view", () => {

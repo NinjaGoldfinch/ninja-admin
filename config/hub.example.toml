@@ -45,6 +45,7 @@ database = "/var/lib/ninja-admin/hub.sqlite3"
 # Request summaries (P4-03): up to 10 zone ids, each the "Zone ID" on the zone's
 # Overview page (32 lower-case hex). The token needs Zone > Analytics > Read.
 # zones = ["<ZONE_ID>"]
+# zones = [{ id = "<ZONE_ID>", name = "example.com" }]
 
 # Releases from the panel (P3-03). The tagger is written into each release tag
 # and is public in a public repository. The email must be a verified email of

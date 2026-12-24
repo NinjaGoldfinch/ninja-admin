@@ -33,6 +33,7 @@ hosts = ["@TAILNET_NAME@"]
 # Request summaries: up to 10 zone ids, each the "Zone ID" on the zone's Overview
 # page (32 lower-case hex). The token needs Zone > Analytics > Read.
 # zones = ["<ZONE_ID>"]
+# zones = [{ id = "<ZONE_ID>", name = "example.com" }]
 
 # The services the hub watches are `[[service]]` tables here. See
 # config/services.example.toml in the repository for every key. The hub's own

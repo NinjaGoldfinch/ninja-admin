@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, Request};
 use hub::collectors::cloudflare::{CATCH_UP_HOURS, CloudflareCollector, INTERVAL, hour_text};
 use hub::collectors::cloudflare::{KEY as R2_KEY, SOURCE};
 use hub::collectors::cloudflare_zones::{KEY, QUERY, ROW_LIMIT, ZonesPass};
-use hub::config::Config;
+use hub::config::{Config, Zone};
 use hub::db::Db;
 use hub::secrets::{CLOUDFLARE_TOKEN_VAR, Secrets};
 use hub::sources::SourceError;
@@ -233,10 +233,27 @@ fn db_path(name: &str) -> std::path::PathBuf {
     common::test_dir(name).join("hub.sqlite3")
 }
 
+/// Zones with no name.
+fn plain(ids: &[String]) -> Vec<Zone> {
+    ids.iter()
+        .map(|id| Zone {
+            id: id.clone(),
+            name: None,
+        })
+        .collect()
+}
+
+fn named(id: String, name: &str) -> Zone {
+    Zone {
+        id,
+        name: Some(name.to_string()),
+    }
+}
+
 fn collector(name: &str, fake: &Fake, zones: Vec<String>) -> (CloudflareCollector<Fake>, Db) {
     let db = Db::open(&db_path(name)).unwrap();
     (
-        CloudflareCollector::new(fake.clone(), db.clone(), account()).with_zones(zones),
+        CloudflareCollector::new(fake.clone(), db.clone(), account()).with_zones(plain(&zones)),
         db,
     )
 }
@@ -350,7 +367,10 @@ fn the_rows_and_the_snapshot_equal_the_records() {
     assert_eq!(b.zone, fb());
     assert_eq!((b.requests, b.bytes, b.c2xx, b.other), (0, 0, 0, 0));
     let snap = snapshot(&db);
-    assert_eq!(snap.body.as_deref(), Some(snapshot_body(L, &rows).as_str()));
+    assert_eq!(
+        snap.body.as_deref(),
+        Some(snapshot_body(L, &rows, &Default::default()).as_str())
+    );
     assert_eq!(snap.fetched_at_ms, Some(NOW as i64));
     let body = body(&db);
     assert_eq!(
@@ -374,6 +394,8 @@ fn the_rows_and_the_snapshot_equal_the_records() {
 struct CountWire {
     sent: Arc<AtomicU64>,
     zone_asks: Arc<AtomicU64>,
+    /// The body of each zone request, as sent.
+    zone_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Wire for CountWire {
@@ -385,6 +407,10 @@ impl Wire for CountWire {
         let text = String::from_utf8_lossy(request.body()).into_owned();
         let name = if text.contains("zoneTag_in") {
             self.zone_asks.fetch_add(1, Ordering::SeqCst);
+            self.zone_bodies
+                .lock()
+                .unwrap()
+                .push(request.body().clone());
             "zones_answer.json"
         } else {
             "r2_answer.json"
@@ -407,6 +433,7 @@ fn over_the_client_ten_zones_for_three_hours_are_never_refused_by_the_budget() {
     let wire = CountWire {
         sent: Arc::new(AtomicU64::new(0)),
         zone_asks: Arc::new(AtomicU64::new(0)),
+        zone_bodies: Arc::default(),
     };
     let secs = Arc::new(AtomicU64::new(NOW / 1000));
     let clock = secs.clone();
@@ -418,7 +445,7 @@ fn over_the_client_ten_zones_for_three_hours_are_never_refused_by_the_budget() {
     let db = Db::open(&db_path("cfz_budget")).unwrap();
     let mut zones = vec![fa(), fb()];
     zones.extend((0..8).map(|i| format!("{i:032x}")));
-    let mut c = CloudflareCollector::new(client, db.clone(), account()).with_zones(zones);
+    let mut c = CloudflareCollector::new(client, db.clone(), account()).with_zones(plain(&zones));
     assert_eq!(c.zone_count(), 10);
     let step = INTERVAL.as_millis() as u64;
     let passes = 3 * HOUR_MS / step;
@@ -879,8 +906,10 @@ fn a_clock_outside_the_range_sends_no_zone_request_and_records_one_error() {
 fn no_log_error_row_or_debug_holds_a_planted_id_token_or_query() {
     let g = begin();
     let fake = Fake::new();
-    let zones = vec![za(), zb()];
-    let (mut c, db) = collector("cfz_leaks", &fake, zones.clone());
+    let with_name = vec![named(za(), "planted.example.com"), plain(&[zb()]).remove(0)];
+    let db = Db::open(&db_path("cfz_leaks")).unwrap();
+    let mut c =
+        CloudflareCollector::new(fake.clone(), db.clone(), account()).with_zones(with_name.clone());
     fake.set_zones(Ok(answer_of(&[(za(), 4, 40, vec![(200, 4)])])));
     run(c.pass(NOW)); // good, with a missing zone, and the start of a catch-up
     run(c.pass(NOW));
@@ -894,15 +923,22 @@ fn no_log_error_row_or_debug_holds_a_planted_id_token_or_query() {
         .filter_map(|k| db.meta(k).unwrap())
         .collect();
     let error = snapshot(&db).error.unwrap_or_default();
-    let secrets = [za(), zb(), account(), token_text()];
-    let mut debug = format!("{c:?} {:?}", ZonesPass::new(db.clone(), zones.clone()));
+    let secrets = [
+        za(),
+        zb(),
+        account(),
+        token_text(),
+        "planted.example.com".to_string(),
+    ];
+    let mut debug = format!("{c:?} {:?}", ZonesPass::new(db.clone(), with_name.clone()));
     debug.push_str(&format!("{:?}", record(&za(), L, 1)));
     for row in rollup_rows(&db, "hour", L).unwrap() {
         debug.push_str(&format!("{row:?}"));
     }
     let config = Config::parse(
         &format!(
-            "{}\n[cloudflare]\naccount_id = \"{}\"\nzones = [\"{}\", \"{}\"]\n",
+            "{}\n[cloudflare]\naccount_id = \"{}\"\n\
+             zones = [{{ id = \"{}\", name = \"planted.example.com\" }}, \"{}\"]\n",
             common::config_text(&db_path("cfz_leaks_cfg")),
             account(),
             za(),
@@ -926,8 +962,11 @@ fn no_log_error_row_or_debug_holds_a_planted_id_token_or_query() {
         }
     }
     assert!(!log.contains("zoneTag_in"));
-    // The ids are in the rows and the snapshot body, and nowhere else.
-    assert!(snapshot(&db).body.unwrap().contains(&za()));
+    // The ids are in the rows and the snapshot body, and nowhere else; the
+    // name is in the snapshot body only.
+    let body = snapshot(&db).body.unwrap();
+    assert!(body.contains(&za()));
+    assert!(body.contains("planted.example.com"));
 }
 
 #[test]
@@ -960,6 +999,86 @@ fn the_snapshot_lists_only_the_configured_zones_and_the_rollups_keep_the_rest() 
     let rows = rollup_rows(&db, "hour", L).unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().any(|r| r.zone == fc() && r.requests == 9));
+}
+
+// ---- the names ----
+
+#[test]
+fn seven_zones_with_no_name_have_a_null_name_in_the_snapshot() {
+    let _g = begin();
+    let ids: Vec<String> = (0..7).map(|i| format!("{i:032x}")).collect();
+    let rows: Vec<ZoneRow> = ids
+        .iter()
+        .map(|id| (id.clone(), 1, 10, vec![(200, 1)]))
+        .collect();
+    let fake = Fake::new();
+    fake.set_zones(Ok(answer_of(&rows)));
+    let (mut c, db) = collector("cfz_plain_seven", &fake, ids);
+    run(c.pass(NOW));
+    let b = body(&db);
+    let zones = b["zones"].as_array().unwrap();
+    assert_eq!(zones.len(), 7);
+    for z in zones {
+        assert_eq!(z.as_object().unwrap().get("name"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn new_names_show_at_the_next_good_pass_after_a_restart() {
+    let _g = begin();
+    let fake = Fake::new();
+    let db = Db::open(&db_path("cfz_rename")).unwrap();
+    let start = |zones: Vec<Zone>| {
+        CloudflareCollector::new(fake.clone(), db.clone(), account()).with_zones(zones)
+    };
+    let names = |db: &Db| -> Vec<Value> {
+        body(db)["zones"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|z| z["name"].clone())
+            .collect()
+    };
+    run(start(plain(&fixture_zones())).pass(NOW));
+    assert_eq!(names(&db), [Value::Null, Value::Null]);
+    let mut zones = plain(&fixture_zones());
+    zones[1] = named(fb(), "example.com");
+    let mut c = start(zones);
+    // A failed read keeps the old body.
+    fake.set_zones(Err(SourceError::Unavailable("HTTP 503".into())));
+    run(c.pass(NOW + 1000));
+    assert_eq!(names(&db), [Value::Null, Value::Null]);
+    fake.set_zones(Ok(zones_answer()));
+    run(c.pass(NOW + 2000));
+    assert_eq!(names(&db), [Value::Null, json!("example.com")]);
+}
+
+#[test]
+fn the_zone_request_is_the_same_bytes_with_and_without_names() {
+    let _g = begin();
+    let send = |test: &str, zones: Vec<Zone>| {
+        let wire = CountWire {
+            sent: Arc::new(AtomicU64::new(0)),
+            zone_asks: Arc::new(AtomicU64::new(0)),
+            zone_bodies: Arc::default(),
+        };
+        let client = HttpCloudflare::with_wire(
+            AnalyticsToken::new(&token_text()).unwrap(),
+            wire.clone(),
+            Arc::new(|| NOW / 1000),
+        );
+        let db = Db::open(&db_path(test)).unwrap();
+        let mut c = CloudflareCollector::new(client, db, account()).with_zones(zones);
+        run(c.pass(NOW));
+        std::mem::take(&mut *wire.zone_bodies.lock().unwrap())
+    };
+    let without = send("cfz_bytes_plain", plain(&[fa(), fb()]));
+    let with = send(
+        "cfz_bytes_named",
+        vec![named(fa(), "example.com"), named(fb(), "www.example.com")],
+    );
+    assert_eq!(without.len(), 1);
+    assert_eq!(without, with);
 }
 
 // ---- the stream and start-up ----

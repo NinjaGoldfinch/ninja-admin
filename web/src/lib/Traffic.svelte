@@ -11,7 +11,9 @@ import {
 	trafficItem,
 	trafficView,
 } from "./traffic";
-import { hasPoints } from "./trend";
+import { formatCount } from "./trend";
+
+const HOUR_MS = 3_600_000;
 
 let {
 	stream,
@@ -91,42 +93,79 @@ $effect(() => {
 	{#if data.rows.length > 0}
 		<div class="mt-4 overflow-x-auto rounded-md border border-border">
 			<table class="w-full text-left text-sm text-2">
-				<thead class="text-xs text-muted">
+				<colgroup></colgroup>
+				<colgroup span="6"></colgroup>
+				<colgroup span="2"></colgroup>
+				<thead class="align-bottom text-xs text-muted">
 					<tr>
-						<th scope="col" class="px-3 py-2 font-medium">Zone</th>
-						<th scope="col" class="px-3 py-2 font-medium">Requests</th>
-						<th scope="col" class="px-3 py-2 font-medium">Per hour, 48 hours</th>
-						<th scope="col" class="px-3 py-2 font-medium">Per day, 30 days</th>
-						<th scope="col" class="px-3 py-2 font-medium">Bytes</th>
-						<th scope="col" class="px-3 py-2 font-medium">Status classes</th>
+						<th scope="col" rowspan="2" class="px-2 py-2 font-medium">Zone</th>
+						<th
+							scope="colgroup"
+							colspan="6"
+							class="border-b border-border px-2 pt-2 pb-1 text-center font-medium"
+						>
+							Newest hour
+						</th>
+						<th
+							scope="colgroup"
+							colspan="2"
+							class="border-b border-border px-2 pt-2 pb-1 text-center font-medium"
+						>
+							Trend
+						</th>
+					</tr>
+					<tr>
+						{#each ["Requests", "Bytes", "2xx", "3xx", "4xx", "5xx"] as head (head)}
+							<th scope="col" class="px-2 py-2 text-right font-medium tabular-nums">{head}</th>
+						{/each}
+						<th scope="col" class="px-2 py-2 font-medium">Requests per hour, 48 hours</th>
+						<th scope="col" class="px-2 py-2 font-medium">Requests per day, 30 days</th>
 					</tr>
 				</thead>
-				<tbody>
+				<tbody class="align-top">
 					{#each data.rows as r (r.zone)}
 						<tr class="border-t border-border" data-zone>
-							<td class="px-3 py-2 text-text" title={r.zone}>{r.name}</td>
-							<td class="px-3 py-2">{r.requests}</td>
-							<td class="px-3 py-2">
-								{#if hasPoints(r.hourLine)}
-									<Trend values={r.hourLine} label="requests, 48 hours" />
-								{:else}
-									<span class="text-xs text-muted">{TRAFFIC_TEXT.noTrend}</span>
+							<td class="px-2 py-2 text-text" title={r.zone}>
+								<div class="min-w-32 wrap-anywhere">{r.label}</div>
+							</td>
+							<td class="px-2 py-2 text-right tabular-nums">
+								<div class="whitespace-nowrap">{r.requests}</div>
+								{#if r.extra !== ""}
+									<div class="text-xs text-muted" data-extra>{r.extra}</div>
 								{/if}
 							</td>
-							<td class="px-3 py-2">
-								{#if hasPoints(r.dayLine)}
-									<Trend values={r.dayLine} label="requests, 30 days" />
-								{:else}
-									<span class="text-xs text-muted">{TRAFFIC_TEXT.noTrend}</span>
-								{/if}
+							<td class="px-2 py-2 text-right whitespace-nowrap tabular-nums">{r.bytes}</td>
+							<td class="px-2 py-2 text-right tabular-nums">{r.c2xx}</td>
+							<td class="px-2 py-2 text-right tabular-nums">{r.c3xx}</td>
+							<td class="px-2 py-2 text-right tabular-nums">{r.c4xx}</td>
+							<td class="px-2 py-2 text-right tabular-nums {r.has5xx ? 'text-loss' : ''}">
+								{r.c5xx}
 							</td>
-							<td class="px-3 py-2">{r.bytes}</td>
-							<td class="px-3 py-2">{r.statuses}</td>
+							<td class="px-2 py-2">
+								<Trend
+									points={r.hourLine}
+									stepMs={HOUR_MS}
+									base="zero"
+									format={formatCount}
+									label="requests, 48 hours"
+								/>
+							</td>
+							<td class="px-2 py-2">
+								<Trend
+									points={r.dayLine}
+									stepMs={24 * HOUR_MS}
+									base="zero"
+									format={formatCount}
+									label="requests, 30 days"
+								/>
+							</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 		</div>
-		<p class="mt-3 text-xs text-muted">{TRAFFIC_TEXT.zoneNote}</p>
+		{#if data.unnamed}
+			<p class="mt-3 text-xs text-muted">{TRAFFIC_TEXT.zoneNote}</p>
+		{/if}
 	{/if}
 </section>

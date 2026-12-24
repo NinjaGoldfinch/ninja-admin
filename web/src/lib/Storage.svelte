@@ -1,6 +1,7 @@
 <script lang="ts">
 import { untrack } from "svelte";
 import { type FetchLike, realFetch } from "./auth";
+import { formatBytes } from "./hosts";
 import {
 	loadStorageTrend,
 	parseSnapshot,
@@ -11,7 +12,12 @@ import {
 } from "./storage";
 import type { Stream, StreamState } from "./stream";
 import Trend from "./Trend.svelte";
-import { hasPoints } from "./trend";
+import { formatCount } from "./trend";
+
+const HOUR_MS = 3_600_000;
+
+// An action type and its count stay on one line.
+const unbroken = (text: string) => text.replace(/ (?=\d)/g, "\u00a0");
 
 let {
 	stream,
@@ -91,39 +97,94 @@ $effect(() => {
 	{#if data.rows.length > 0}
 		<div class="mt-4 overflow-x-auto rounded-md border border-border">
 			<table class="w-full text-left text-sm text-2">
-				<thead class="text-xs text-muted">
+				<colgroup></colgroup>
+				<colgroup span="2"></colgroup>
+				<colgroup span="3"></colgroup>
+				<colgroup span="2"></colgroup>
+				<thead class="align-bottom text-xs text-muted">
 					<tr>
-						<th scope="col" class="px-3 py-2 font-medium">Bucket</th>
-						<th scope="col" class="px-3 py-2 font-medium">Size</th>
-						<th scope="col" class="px-3 py-2 font-medium">Size, 30 days</th>
-						<th scope="col" class="px-3 py-2 font-medium">Objects</th>
-						<th scope="col" class="px-3 py-2 font-medium">Operations</th>
-						<th scope="col" class="px-3 py-2 font-medium">Requests, 48 hours</th>
-						<th scope="col" class="px-3 py-2 font-medium">Egress (at least)</th>
+						<th scope="col" rowspan="2" class="px-2 py-2 font-medium">Bucket</th>
+						<th
+							scope="colgroup"
+							colspan="2"
+							class="border-b border-border px-2 pt-2 pb-1 text-center font-medium"
+						>
+							Stored
+						</th>
+						<th
+							scope="colgroup"
+							colspan="3"
+							class="border-b border-border px-2 pt-2 pb-1 text-center font-medium"
+						>
+							Newest hour
+						</th>
+						<th
+							scope="colgroup"
+							colspan="2"
+							class="border-b border-border px-2 pt-2 pb-1 text-center font-medium"
+						>
+							Trend
+						</th>
+					</tr>
+					<tr>
+						{#each ["Size", "Objects", "Operations", "Downloaded (at least)", "Uploaded (at least)"] as head (head)}
+							<th scope="col" class="px-2 py-2 text-right font-medium tabular-nums">{head}</th>
+						{/each}
+						<th scope="col" class="px-2 py-2 font-medium">Size, 30 days</th>
+						<th scope="col" class="px-2 py-2 font-medium">Operations, 48 hours</th>
 					</tr>
 				</thead>
-				<tbody>
+				<tbody class="align-top">
 					{#each data.rows as r (r.bucket)}
 						<tr class="border-t border-border" data-bucket>
-							<td class="px-3 py-2 text-text wrap-anywhere">{r.bucket}</td>
-							<td class="px-3 py-2">{r.size}</td>
-							<td class="px-3 py-2">
-								{#if hasPoints(r.sizeLine)}
-									<Trend values={r.sizeLine} label="size, 30 days" />
-								{:else}
-									<span class="text-xs text-muted">{STORAGE_TEXT.noTrend}</span>
+							<td class="px-2 py-2 text-text">
+								<div class="min-w-28 wrap-anywhere">{r.bucket}</div>
+							</td>
+							{#each [r.size, r.objects] as v, i (i)}
+								<td class="px-2 py-2 text-right tabular-nums">
+									<div class="whitespace-nowrap">{v.text}</div>
+									{#if v.note !== ""}
+										<div class="text-xs text-muted" data-note>
+											<!-- A word at a time, so a date is never broken. -->
+											{#each v.note.split(" ") as word, j (j)}
+												{#if j > 0}{" "}{/if}<span class="whitespace-nowrap">{word}</span>
+											{/each}
+										</div>
+									{/if}
+								</td>
+							{/each}
+							<td class="px-2 py-2 text-right tabular-nums">
+								<div>{r.operations}</div>
+								{#if r.actions !== ""}
+									<div class="text-xs text-muted" data-actions>
+										{unbroken(r.actions)}
+									</div>
 								{/if}
 							</td>
-							<td class="px-3 py-2">{r.objects}</td>
-							<td class="px-3 py-2">{r.operations}</td>
-							<td class="px-3 py-2">
-								{#if hasPoints(r.operationsLine)}
-									<Trend values={r.operationsLine} label="requests, 48 hours" />
-								{:else}
-									<span class="text-xs text-muted">{STORAGE_TEXT.noTrend}</span>
-								{/if}
+							<td class="px-2 py-2 text-right whitespace-nowrap tabular-nums">
+								{r.downloaded}
 							</td>
-							<td class="px-3 py-2">{r.egress}</td>
+							<td class="px-2 py-2 text-right whitespace-nowrap tabular-nums">
+								{r.uploaded}
+							</td>
+							<td class="px-2 py-2">
+								<Trend
+									points={r.sizeLine}
+									stepMs={24 * HOUR_MS}
+									base="own"
+									format={formatBytes}
+									label="size, 30 days"
+								/>
+							</td>
+							<td class="px-2 py-2">
+								<Trend
+									points={r.operationsLine}
+									stepMs={HOUR_MS}
+									base="zero"
+									format={formatCount}
+									label="operations, 48 hours"
+								/>
+							</td>
 						</tr>
 					{/each}
 				</tbody>

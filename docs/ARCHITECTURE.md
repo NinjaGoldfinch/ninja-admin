@@ -1181,10 +1181,16 @@ own and so **Proposed**, as above.
   itself, as text. The hub's `message` is never read. Repository text (commit
   titles, check names, the version file's value, notes) is shown only as text.
   With `signing_set` false the page says the signing key is not set up and
-  offers no Release button.
-- **One request id for each attempt.** The Release button opens a confirm that
-  names the service, the version and the full commit of the preview, and the
-  page sends that commit back unchanged. The body is built once for the attempt
+  offers no stable button.
+- **One request id for each attempt.** The stable button, "Publish stable
+  vX.Y.Z" with the chosen version, opens a confirm: "Publish stable vX.Y.Z of
+  <service> at commit <full commit>?", with a button that says "Publish stable
+  vX.Y.Z". When the service can also publish alphas it adds "This is a stable
+  release, not an alpha." The version and commit are the attempt's, taken from
+  the preview when it opened, and the page sends them back unchanged. Only one
+  confirmation of a service is open at a time: opening the stable, alpha or bump
+  one closes another that is still only a panel, and never an attempt that is
+  being sent, has no answer or has ended. The body is built once for the attempt
   and sent through the P2-04 step-up helper. "Try again" after no answer sends
   the same text with the same `request_id`; a refusal or a step-up problem ends
   the attempt, and the next click makes a new id. The preview of the service is
@@ -1213,14 +1219,17 @@ own and so **Proposed**, as above.
   `tag_url` is never used.
 - **Style.** Classes only, no `style` attribute and no form that can submit, as
   the page's policy needs.
-- **Two rows (Proposed).** The card shows `Stable:` with the latest stable tag or
-  "No stable tag yet", and `Alpha:` with the newest alpha of the declared version
-  and its short commit, or "No alpha yet". A preview with no `prerelease` object
+- **Two rows (Proposed).** The card's head shows `Stable:` with the latest stable
+  tag or "No stable tag yet", and the "Alpha build" section shows `Alpha:` with
+  the newest alpha of the declared version and its short commit, or "No alpha
+  yet". A preview with no `prerelease` object
   (or a malformed one, which the parser reads as none) shows "The hub sent no
   alpha details."; `configured` false shows the `no_prerelease` text. Neither
   shows a button, and neither touches the stable card.
-- **The Publish alpha button (Proposed).** It sits beside the stable controls
-  and does not depend on the signing key. It is off, with the reason in words,
+- **The Publish alpha button (Proposed).** It sits in its own "Alpha build"
+  section, under the "Stable release" one and never in a row with the stable
+  button, with its reason, confirm, attempt and latest request below it. It does
+  not depend on the signing key. It is off, with the reason in words,
   while the stream is not live, while a request is being sent, while an alpha
   attempt is open, while the latest alpha request is live (`dispatching`,
   `queued`, `waiting`, `running`) and when the preview's `outcome` is not
@@ -1274,7 +1283,7 @@ own and so **Proposed**, as above.
   in words: the stream is not live; a request (stable, alpha or bump) is being
   sent for this service; a bump request of the page is open; `latest.state` is
   `opening` or `open`; `can_ask` is false (the text for `refusal`, or a fixed line
-  when `refusal` is null or a name the page does not know). The stable Release
+  when `refusal` is null or a name the page does not know). The stable
   button is not blocked while a bump is open.
 - **The offers and the confirm (Proposed).** The button shows three buttons,
   `patch: X.Y.Z`, `minor: X.Y.Z` and `major: X.Y.Z`, from `offers`, then a confirm:
@@ -1768,6 +1777,8 @@ The Release panel also follows a tagged release to production: see
 One page, `#/ship`, replaces the Deploys and Releases screens. For Sam, releasing
 and deploying are one flow. It is a move and a re-layout: no hub route, no
 button and no refusal is new, and every text keeps the name and wording it had.
+Since that merge the Release panel has been split into titled sections, and the
+stable button and its confirm now say "Publish stable vX.Y.Z".
 Everything here is **Proposed**.
 
 - **Route.** The section id is `ship` and its label "Release and deploy", in the
@@ -1798,11 +1809,14 @@ Everything here is **Proposed**.
   `message` and URLs are never shown. Long texts wrap inside the column.
 - **The detail.** On the right: the service's name and repository as text, then
   the Release panel (`ReleasePanel.svelte`), then the Environments panel
-  (`EnvironmentsPanel.svelte`). The Release panel is the card the Releases screen
-  showed: the stable and alpha rows, head, CI, version file, commits, the next
-  version choice, notes and Release, Publish alpha, and Prepare next version with
-  its pull request, with every refusal and state text, and Refresh with its
-  last-read time. A service with no release rules says "Not released from the
+  (`EnvironmentsPanel.svelte`). The Release panel starts with its head (Refresh
+  with its last-read time, the stable tag, the follow, commits, CI and version
+  file), then has these sections in order, each ruled off and titled: "Stable
+  release" (the next version choice, notes, the stable button and, below it, its
+  confirm, attempt and latest request), "Alpha build" (the newest alpha, Publish
+  alpha and, below it, its confirm, attempt and latest request) and "Version
+  bump" (Prepare next version with its pull request). Every refusal and state
+  text is shown. A service with no release rules says "Not released from the
   panel." in its place. The Environments panel shows, for each environment of the
   board row in the board's order, the live version and smoke result, the run
   state, the Deploy button with its offer and reason, the break-glass flow, and

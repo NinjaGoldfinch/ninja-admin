@@ -996,6 +996,27 @@ export function kindsOf(p: Preview): Kind[] {
 	return p.proposals.file === undefined ? KINDS : [...KINDS, "file"];
 }
 
+// The version a choice stands for: the whole tag. A `file` choice the preview
+// no longer offers falls back to patch rather than sending nothing.
+export function versionFor(p: Preview, k: Kind): string {
+	if (k === "file") return p.proposals.file ?? p.proposals.patch;
+	return p.proposals[k];
+}
+
+export function stableButtonText(tag: string): string {
+	return `Publish stable ${tag}`;
+}
+
+export function stableConfirmText(
+	service: string,
+	version: string,
+	commit: string,
+): string {
+	return `Publish stable ${version} of ${service} at commit ${commit}?`;
+}
+
+export const NOT_ALPHA_TEXT = "This is a stable release, not an alpha.";
+
 export type ReleaseCard = {
 	status: "loading" | "ready" | "hidden" | "failed";
 	preview: Preview | null;

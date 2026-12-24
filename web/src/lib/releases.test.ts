@@ -25,6 +25,7 @@ import {
 	followLive,
 	followText,
 	lastReadText,
+	NOT_ALPHA_TEXT,
 	NOTES_MAX,
 	notesStateText,
 	notVerifiedText,
@@ -42,7 +43,10 @@ import {
 	requestStateText,
 	runLink,
 	SIGNING_NOT_SET_TEXT,
+	stableButtonText,
+	stableConfirmText,
 	tagLink,
+	versionFor,
 } from "./releases";
 import { STEP_UP_TEXT } from "./stepup";
 
@@ -1220,5 +1224,29 @@ describe("following a release (P3-04)", () => {
 
 	test("the deploy button id is built from the service and environment", () => {
 		expect(deployButtonId("kage-api", "prod")).toBe("deploy-kage-api-prod");
+	});
+});
+
+describe("the stable release's words and version", () => {
+	const preview = (proposals: Record<string, string>) =>
+		({ proposals }) as unknown as Parameters<typeof versionFor>[0];
+
+	test("the version is the choice's whole tag, and a gone file choice is patch", () => {
+		const p = preview({ patch: "v0.4.1", minor: "v0.5.0", major: "v1.0.0" });
+		expect(versionFor(p, "patch")).toBe("v0.4.1");
+		expect(versionFor(p, "minor")).toBe("v0.5.0");
+		expect(versionFor(p, "major")).toBe("v1.0.0");
+		expect(versionFor(p, "file")).toBe("v0.4.1");
+		expect(
+			versionFor(preview({ patch: "v0.4.1", file: "v0.6.0" }), "file"),
+		).toBe("v0.6.0");
+	});
+
+	test("the button, the question and the warning say it is stable", () => {
+		expect(stableButtonText("v0.4.1")).toBe("Publish stable v0.4.1");
+		expect(stableConfirmText("ninja-admin", "v0.4.1", SHA)).toBe(
+			`Publish stable v0.4.1 of ninja-admin at commit ${SHA}?`,
+		);
+		expect(NOT_ALPHA_TEXT).toBe("This is a stable release, not an alpha.");
 	});
 });

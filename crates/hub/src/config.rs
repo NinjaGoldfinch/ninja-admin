@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 
 use crate::registry::{self, IngestUrl, Service};
 
@@ -79,20 +80,92 @@ impl ReleaseSigningConfig {
 pub struct CloudflareConfig {
     /// The account id: 32 lower-case hex characters.
     pub account_id: String,
-    /// Zones whose requests are summarised (P4-03): up to 10 zone ids, each 32
-    /// lower-case hex characters, no repeats. Empty or absent: the request
-    /// collector does not run. The token needs Zone > Analytics > Read.
+    /// Zones whose requests are summarised (P4-03): up to 10 [`Zone`]s, no
+    /// repeated id or name. Empty or absent: the request collector does not
+    /// run. The token needs Zone > Analytics > Read.
     #[serde(default)]
-    pub zones: Vec<String>,
+    pub zones: Vec<Zone>,
+}
+
+/// One entry of `[cloudflare] zones`: the id as text, or a table
+/// `{ id = "...", name = "..." }`. The id is 32 lower-case hex characters. The
+/// name is what the Traffic screen shows: a lower-case DNS name. It is treated
+/// like the id: never logged, and `Debug` prints it as `<set>`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Zone {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+// By hand: neither the id nor the name is to be printed.
+impl std::fmt::Debug for Zone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = if self.name.is_some() {
+            "<set>"
+        } else {
+            "<unset>"
+        };
+        f.debug_struct("Zone")
+            .field("id", &format_args!("<set>"))
+            .field("name", &format_args!("{name}"))
+            .finish()
+    }
+}
+
+// By hand, not an untagged enum: its error would be vague, and every message
+// here must be fixed text.
+impl<'de> Deserialize<'de> for Zone {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ZoneVisitor)
+    }
+}
+
+struct ZoneVisitor;
+
+impl<'de> Visitor<'de> for ZoneVisitor {
+    type Value = Zone;
+
+    // [`redact`] keeps this text after "expected": it holds no value.
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a cloudflare.zones entry: a zone id as text, or a table with id and name")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<Zone, E> {
+        Ok(Zone {
+            id: id.to_string(),
+            name: None,
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Zone, A::Error> {
+        let (mut id, mut name) = (None, None);
+        while let Some(key) = map.next_key::<String>()? {
+            let slot = match key.as_str() {
+                "id" => &mut id,
+                "name" => &mut name,
+                // The key is not repeated: a mistyped one could be a domain.
+                _ => {
+                    return Err(A::Error::custom(
+                        "cloudflare.zones has a table with a key that is not id or name",
+                    ));
+                }
+            };
+            *slot = Some(map.next_value::<String>().map_err(|_| {
+                A::Error::custom("cloudflare.zones has an id or a name that is not text")
+            })?);
+        }
+        let id =
+            id.ok_or_else(|| A::Error::custom("cloudflare.zones has a table without an id"))?;
+        Ok(Zone { id, name })
+    }
 }
 
 // By hand: the ids are not to be printed.
 impl std::fmt::Debug for CloudflareConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let zones: Vec<&str> = self.zones.iter().map(|_| "<set>").collect();
         f.debug_struct("CloudflareConfig")
             .field("account_id", &format_args!("<set>"))
-            .field("zones", &zones)
+            .field("zones", &self.zones)
             .finish()
     }
 }
@@ -115,14 +188,22 @@ impl CloudflareConfig {
                 crate::sources::cloudflare::MAX_ZONES
             ));
         }
-        if self.zones.iter().any(|z| !is_hex32(z)) {
+        if self.zones.iter().any(|z| !is_hex32(&z.id)) {
             return Err(
                 "cloudflare.zones has an entry that is not 32 lower-case hex characters".into(),
             );
         }
         let mut seen = std::collections::BTreeSet::new();
-        if !self.zones.iter().all(|z| seen.insert(z.as_str())) {
+        if !self.zones.iter().all(|z| seen.insert(z.id.as_str())) {
             return Err("cloudflare.zones has a duplicate entry".into());
+        }
+        let names = || self.zones.iter().filter_map(|z| z.name.as_deref());
+        if !names().all(valid_dns_name) {
+            return Err("cloudflare.zones has a name that is not a lower-case DNS name".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if !names().all(|n| seen.insert(n)) {
+            return Err("cloudflare.zones has a duplicate name".into());
         }
         Ok(())
     }

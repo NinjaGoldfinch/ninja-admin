@@ -40,6 +40,7 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::collectors::cloudflare_zones::ZonesPass;
+use crate::config::Zone;
 use crate::db::Db;
 use crate::sources::SourceError;
 use crate::sources::cloudflare::{
@@ -211,7 +212,7 @@ impl<C: Cloudflare + Send + Sync + 'static> CloudflareCollector<C> {
     /// Adds the request collector for `zones` (P4-03). An empty list adds
     /// nothing, so the collector behaves as it did without.
     #[must_use]
-    pub fn with_zones(mut self, zones: Vec<String>) -> Self {
+    pub fn with_zones(mut self, zones: Vec<Zone>) -> Self {
         self.zones = (!zones.is_empty()).then(|| ZonesPass::new(self.db.clone(), zones));
         self
     }

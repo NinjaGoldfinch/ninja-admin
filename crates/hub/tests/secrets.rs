@@ -323,6 +323,53 @@ fn binary_check_says_only_whether_the_cloudflare_token_and_account_are_set() {
         "{all}"
     );
     assert!(!all.contains(&zones[0]) && !all.contains(&zones[1]) && !all.contains(&id));
+    // Names change nothing in the line, and are never printed, not even a
+    // bad one.
+    for (name, good) in [
+        ("planted.example.com", true),
+        ("Planted.example.com", false),
+    ] {
+        let mut text = common::config_text(&dir.join("hub.sqlite3"));
+        text.push_str(&format!(
+            "[cloudflare]\naccount_id = \"{id}\"\n\
+             zones = [{{ id = \"{}\", name = \"{name}\" }}, \"{}\"]\n",
+            zones[0], zones[1]
+        ));
+        fs::write(&cfg, text).unwrap();
+        let o = bin()
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--check")
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert_eq!(o.status.success(), good, "{all}");
+        assert_eq!(all.contains("Cloudflare zones 2"), good, "{all}");
+        assert!(!all.contains("lanted.example.com"), "{all}");
+        assert!(!all.contains(&zones[0]) && !all.contains(&zones[1]));
+    }
+    // Seven plain ids, as a file written before names, count as they did.
+    let seven: Vec<String> = (0..7)
+        .map(|i| format!("\"{}\"", i.to_string().repeat(32)))
+        .collect();
+    let mut text = common::config_text(&dir.join("hub.sqlite3"));
+    text.push_str(&format!(
+        "[cloudflare]\naccount_id = \"{id}\"\nzones = [{}]\n",
+        seven.join(", ")
+    ));
+    fs::write(&cfg, text).unwrap();
+    let o = bin()
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Cloudflare zones 7"));
     // A bad value fails and names the variable, not the value.
     fs::write(&cfg, common::config_text(&dir.join("hub.sqlite3"))).unwrap();
     let o = bin()

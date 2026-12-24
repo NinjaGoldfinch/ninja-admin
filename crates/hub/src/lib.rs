@@ -390,7 +390,7 @@ fn build(
         config
             .cloudflare
             .as_ref()
-            .map(|c| c.zones.clone())
+            .map(|c| c.zones.iter().map(|z| z.id.clone()).collect())
             .unwrap_or_default(),
     ));
     let wake = Arc::new(tokio::sync::Notify::new());

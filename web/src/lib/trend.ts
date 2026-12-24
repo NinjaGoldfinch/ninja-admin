@@ -1,37 +1,66 @@
 // Helpers for the trend lines of the Storage and Traffic screens: a pure
-// sparkline, a count formatter and one fetch of a trend route. No locale call
+// sparkline and its range text, a count formatter and one fetch of a trend route. No locale call
 // and no clock is used, so a picture of it is the same on every machine.
 
 import { type FetchLike, realFetch } from "./auth";
 
 export type Spark = { segments: string[] };
 
+/** One hour or day of a series; `value` is null where nothing is known. */
+export type TrendPoint = { start_ms: number; value: number | null };
+
+/** "zero" for a flow, whose scale starts at 0; "own" for a level. */
+export type Base = "zero" | "own";
+
+export const NO_TREND = "no trend yet";
+
 const PAD = 2;
 
 const round = (v: number): string => String(Math.round(v * 10) / 10);
 
+const knownValues = (points: readonly TrendPoint[]): number[] =>
+	points
+		.map((p) => p.value)
+		.filter((v): v is number => v !== null && Number.isFinite(v));
+
 /**
- * Turns a series into polyline `points` strings. A null breaks the line, so
- * each run of numbers is one segment. One value, or a flat series, is drawn at
- * mid-height. An empty series, or one of nulls, gives no segment.
+ * Turns a series into polyline `points` strings, placing each point by its
+ * time between the first and the last. A null, or two neighbours more than
+ * `stepMs` apart, breaks the line. Fewer than two known values is no trend,
+ * and so are times that do not ascend: both give no segment.
+ *
+ * With base "zero" the scale runs from 0, so an all-zero series sits at the
+ * bottom. With base "own" it runs from the lowest to the highest value, and a
+ * series whose two ends read the same in `format` is drawn at mid-height.
  */
 export function sparkline(
-	values: readonly (number | null)[],
+	points: readonly TrendPoint[],
+	stepMs: number,
 	width: number,
 	height: number,
+	base: Base,
+	format: (n: number) => string = String,
 ): Spark {
-	const known = values.filter((v): v is number => v !== null);
-	if (known.length === 0) return { segments: [] };
-	const lo = Math.min(...known);
-	const hi = Math.max(...known);
-	const flat = lo === hi;
-	const last = values.length - 1;
-	const x = (i: number) =>
-		last === 0 ? width / 2 : PAD + (i * (width - 2 * PAD)) / last;
-	const y = (v: number) =>
-		flat
-			? height / 2
-			: height - PAD - ((v - lo) * (height - 2 * PAD)) / (hi - lo);
+	const known = knownValues(points);
+	if (known.length < 2) return { segments: [] };
+	const first = points[0].start_ms;
+	const span = points[points.length - 1].start_ms - first;
+	const ascending = points.every(
+		(p, i) => i === 0 || p.start_ms > points[i - 1].start_ms,
+	);
+	if (!ascending || !Number.isFinite(span) || span <= 0) {
+		return { segments: [] };
+	}
+	const lowest = known.reduce((a, b) => Math.min(a, b));
+	const hi = known.reduce((a, b) => Math.max(a, b));
+	const lo = base === "zero" ? 0 : lowest;
+	const flat = base === "own" && format(lowest) === format(hi);
+	const x = (t: number) => PAD + ((t - first) / span) * (width - 2 * PAD);
+	const y = (v: number) => {
+		if (flat) return height / 2;
+		const part = hi === lo ? 0 : (v - lo) / (hi - lo);
+		return height - PAD - part * (height - 2 * PAD);
+	};
 	const segments: string[] = [];
 	let run: string[] = [];
 	const flush = () => {
@@ -42,28 +71,32 @@ export function sparkline(
 		if (run.length > 0) segments.push(run.join(" "));
 		run = [];
 	};
-	if (values.length === 1) {
-		// One point: a short mid-height line, not a dot.
-		return {
-			segments: [
-				`${round(PAD)},${round(height / 2)} ${round(width - PAD)},${round(height / 2)}`,
-			],
-		};
-	}
-	values.forEach((v, i) => {
-		if (v === null) {
+	points.forEach((p, i) => {
+		if (i > 0 && p.start_ms - points[i - 1].start_ms > stepMs) flush();
+		if (p.value === null || !Number.isFinite(p.value)) {
 			flush();
 			return;
 		}
-		run.push(`${round(x(i))},${round(y(v))}`);
+		run.push(`${round(x(p.start_ms))},${round(y(p.value))}`);
 	});
 	flush();
 	return { segments };
 }
 
-/** Whether a series has at least one number to draw. */
-export const hasPoints = (values: readonly (number | null)[]): boolean =>
-	values.some((v) => v !== null);
+/**
+ * The lowest and highest known value as "5 to 8,779", or the one value when
+ * both read the same; empty when nothing is known.
+ */
+export function rangeText(
+	points: readonly TrendPoint[],
+	format: (n: number) => string,
+): string {
+	const known = knownValues(points);
+	if (known.length === 0) return "";
+	const lo = format(known.reduce((a, b) => Math.min(a, b)));
+	const hi = format(known.reduce((a, b) => Math.max(a, b)));
+	return lo === hi ? lo : `${lo} to ${hi}`;
+}
 
 /** A whole number with a comma between each three digits, by hand. */
 export function formatCount(n: number): string {

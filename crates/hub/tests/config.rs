@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use hub::config::Config;
+use hub::config::{Config, Zone};
 
 const SECRET: &str = "config-secret-placeholder";
 
@@ -268,7 +268,158 @@ fn zones_are_optional_and_parse() {
     );
     let zones: Vec<String> = (0..10).map(zone).collect();
     let c = with_zones(&zones).unwrap();
-    assert_eq!(c.cloudflare.unwrap().zones, zones);
+    assert_eq!(c.cloudflare.unwrap().zones, unnamed(&zones));
+}
+
+fn unnamed(ids: &[String]) -> Vec<Zone> {
+    ids.iter()
+        .map(|id| Zone {
+            id: id.clone(),
+            name: None,
+        })
+        .collect()
+}
+
+/// A config whose `zones` value is `zones`, as written.
+fn with_zones_value(zones: &str) -> Result<Config, String> {
+    parse(&format!(
+        "{GOOD}[cloudflare]\naccount_id = \"{}\"\nzones = {zones}\n",
+        account()
+    ))
+}
+
+fn table(id: &str, name: &str) -> String {
+    format!("{{ id = \"{id}\", name = \"{name}\" }}")
+}
+
+#[test]
+fn a_list_of_seven_plain_ids_loads_as_before() {
+    let ids: Vec<String> = (0..7).map(zone).collect();
+    let c = with_zones(&ids).unwrap();
+    assert_eq!(c.cloudflare.unwrap().zones, unnamed(&ids));
+}
+
+#[test]
+fn zones_take_tables_and_a_mix_of_both_forms() {
+    let named = |id: usize, name: &str| Zone {
+        id: zone(id),
+        name: Some(name.to_string()),
+    };
+    let longest = format!(
+        "{}{}",
+        format!("{}.", "a".repeat(63)).repeat(3),
+        "b".repeat(61)
+    );
+    assert_eq!(longest.len(), 253);
+    let c = with_zones_value(&format!(
+        "[{}, \"{}\", {}, {{ id = \"{}\" }}]",
+        table(&zone(1), "example.com"),
+        zone(2),
+        table(&zone(3), &longest),
+        zone(4)
+    ))
+    .unwrap();
+    let mut want = vec![named(1, "example.com")];
+    want.extend(unnamed(&[zone(2)]));
+    want.push(named(3, &longest));
+    want.extend(unnamed(&[zone(4)]));
+    assert_eq!(c.cloudflare.unwrap().zones, want);
+    // The long form of a list of tables loads too.
+    let c = parse(&format!(
+        "{GOOD}[cloudflare]\naccount_id = \"{}\"\n[[cloudflare.zones]]\nid = \"{}\"\n\
+         name = \"www.example.com\"\n",
+        account(),
+        zone(5)
+    ))
+    .unwrap();
+    assert_eq!(c.cloudflare.unwrap().zones, [named(5, "www.example.com")]);
+}
+
+#[test]
+fn a_bad_zone_table_is_refused_with_fixed_text_that_holds_no_value() {
+    let id = zone(1);
+    let planted = "planted.example.com";
+    let no_value = |err: &str| {
+        for value in [id.as_str(), &zone(2), "planted", "Planted", "1979", "4242"] {
+            assert!(!err.contains(value), "{err}");
+        }
+    };
+    let too_long = format!(
+        "{}{}",
+        format!("{}.", "a".repeat(63)).repeat(3),
+        "b".repeat(62)
+    );
+    assert_eq!(too_long.len(), 254);
+    for bad in [
+        "Planted.example.com",
+        "192.0.2.1",
+        "planted.example.com.",
+        "planted_x.example.com",
+        "",
+        &too_long,
+    ] {
+        let err = with_zones_value(&format!("[{}]", table(&id, bad))).unwrap_err();
+        assert_eq!(
+            err,
+            "cloudflare.zones has a name that is not a lower-case DNS name"
+        );
+    }
+    // Through `Config::parse`: the whole message, line and all.
+    let expected = "expected a cloudflare.zones entry: a zone id as text, or a table with id \
+                    and name";
+    let unknown = "cloudflare.zones has a table with a key that is not id or name";
+    let not_text = "cloudflare.zones has an id or a name that is not text";
+    for (value, want) in [
+        ("[4242]".to_string(), expected),
+        (format!("[[\"{id}\"]]"), expected),
+        (format!("[[\"{planted}\"]]"), expected),
+        ("[true]".to_string(), expected),
+        ("[1979-05-27]".to_string(), unknown),
+        (
+            format!("[{{ id = \"{id}\", \"{planted}\" = \"x\" }}]"),
+            unknown,
+        ),
+        (
+            format!("[{{ id = \"{id}\", name.x = \"{planted}\" }}]"),
+            not_text,
+        ),
+        (format!("[{{ id = \"{id}\", name = 4242 }}]"), not_text),
+        ("[{ id = 4242 }]".to_string(), not_text),
+        (
+            format!("[{{ name = \"{planted}\" }}]"),
+            "cloudflare.zones has a table without an id",
+        ),
+        (
+            format!("[{{ id = \"{id}\", name = \"{planted}\", name = \"{planted}\" }}]"),
+            "duplicate key",
+        ),
+    ] {
+        let err = with_zones_value(&value).unwrap_err();
+        assert!(err.contains(want), "{value}: {err}");
+        no_value(&err);
+    }
+    let err = with_zones_value(&format!("[{}]", table(&id.to_uppercase(), planted))).unwrap_err();
+    assert_eq!(
+        err,
+        "cloudflare.zones has an entry that is not 32 lower-case hex characters"
+    );
+    // Repeats are found across both forms.
+    let err = with_zones_value(&format!("[\"{id}\", {}]", table(&id, planted))).unwrap_err();
+    assert_eq!(err, "cloudflare.zones has a duplicate entry");
+    let err = with_zones_value(&format!(
+        "[{}, {}]",
+        table(&id, planted),
+        table(&zone(2), planted)
+    ))
+    .unwrap_err();
+    assert_eq!(err, "cloudflare.zones has a duplicate name");
+    let eleven: Vec<String> = (0..11)
+        .map(|n| table(&zone(n), &format!("z{n}.example.com")))
+        .collect();
+    assert_eq!(
+        with_zones_value(&format!("[{}]", eleven.join(", "))).unwrap_err(),
+        "cloudflare.zones has more than 10 entries"
+    );
 }
 
 #[test]
@@ -306,7 +457,12 @@ fn a_bad_zones_list_is_refused_with_fixed_text_that_does_not_echo_a_value() {
 
 #[test]
 fn debug_of_the_config_prints_neither_the_account_id_nor_a_zone_id() {
-    let c = with_zones(&[zone(5), zone(6)]).unwrap();
+    let c = with_zones_value(&format!(
+        "[\"{}\", {}]",
+        zone(5),
+        table(&zone(6), "planted.example.com")
+    ))
+    .unwrap();
     for text in [format!("{c:?}"), format!("{:?}", c.cloudflare)] {
         assert!(!text.contains(&account()), "{text}");
         assert!(
@@ -314,7 +470,13 @@ fn debug_of_the_config_prints_neither_the_account_id_nor_a_zone_id() {
             "{text}"
         );
         assert!(text.contains("account_id: <set>"), "{text}");
-        assert!(text.contains("zones: [\"<set>\", \"<set>\"]"), "{text}");
+        assert!(!text.contains("planted"), "{text}");
+        assert!(
+            text.contains(
+                "zones: [Zone { id: <set>, name: <unset> }, Zone { id: <set>, name: <set> }]"
+            ),
+            "{text}"
+        );
     }
 }
 

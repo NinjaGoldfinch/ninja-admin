@@ -168,9 +168,10 @@ from the day's hour rows, the marker `cloudflare.zones.next_hour_ms` in `meta`
 moves (it is independent of the R2 marker), and rows past their keep time are
 deleted. **Proposed**, not agreed: hour rows are kept 14 days and day rows 400
 days, as for storage. The snapshot `cloudflare`/`zones` holds the newest whole
-hour that was read: `{"start_ms","end_ms","zones":[{"zone","requests","bytes",
-"statuses":{"1xx","2xx","3xx","4xx","5xx","other"}}]}`, zones sorted by id, and
-holds no time from the hub's clock. No other table is proposed.
+hour that was read: `{"start_ms","end_ms","zones":[{"zone","name","requests",
+"bytes","statuses":{"1xx","2xx","3xx","4xx","5xx","other"}}]}`, zones sorted by
+id, `name` being the zone's configured name or null, and holds no time from the
+hub's clock. No other table is proposed.
 
 ## What the hub never holds
 
@@ -240,7 +241,9 @@ way to narrow this; it is not set up by P3-03.
   screen must be told apart by zone, so zone ids do reach the database and the
   UI. Beyond those two, and the request's `zoneTags` variable, they go nowhere:
   `Debug` of the config prints `<set>` for each, and `--check` prints only the
-  count.
+  count. A zone's configured name is treated the same way: it is in the `zones`
+  snapshot body and on the screen, and never in a log line, an error, `--check`
+  output, `meta`, a `Debug` output, the rollups or the request.
 
 ## Collection intervals
 
@@ -547,11 +550,23 @@ shows sign-in on a `401`. The Storage and Traffic screens (P4-04) show the
 routes when they open and again when the snapshot's hour changes. A bucket with
 no size shows "no size yet", never 0, unless an earlier hour or day had one, and
 then it shows "(last known <UTC date and hour>)". A stale snapshot adds
-"(stale)" to the hour's caption, in the warning tone. A zone shows as the first
-8 characters of its id and an ellipsis, with the whole id in its `title`. The
-trend lines are small SVGs drawn by hand with attributes and classes only: the
-page's Content-Security-Policy refuses inline styles, so there is no `style`
-attribute and no `style:` directive.
+"(stale)" to the hour's caption, in the warning tone. A zone shows by its
+configured name, or, without one, as the first 8 characters of its id and an
+ellipsis; the whole id is in its `title`. Zones are sorted by what is shown,
+then by id, and a note under the table says how to name a zone only when one has
+no name. The tables group their columns under "Newest hour" (the hour of the
+caption), "Stored" and "Trend", with number columns aligned right. Traffic has
+a column for each of 2xx, 3xx, 4xx and 5xx (a 5xx count above 0 in the loss
+tone), and shows 1xx and other in the row when they are above 0. Storage shows
+the operations total with the top three action types under it, and Downloaded
+and Uploaded, both "at least". The trend lines are small SVGs drawn by hand with
+attributes and classes only: the page's Content-Security-Policy refuses inline
+styles, so there is no `style` attribute and no `style:` directive. Points are
+placed by time, so a missing hour or day is a gap, and fewer than two known
+points show "no trend yet". A line of a flow (requests, operations) starts its
+scale at 0; the size line runs from its own lowest to its highest value, and is
+flat in the middle when both read the same. The lowest and highest value are
+written under each line, in the column's format, and in its `aria-label`.
 
 **Checks.** The challenge is 32 bytes from the injected random source, kept in
 memory only, used once (removed when a finish handler reads it, whether the
@@ -2169,11 +2184,15 @@ still compiles. The OpenAPI crate is not chosen.
   The optional `[cloudflare]` table (P4-02) has the key `account_id` (**Proposed**
   name): exactly 32 lower-case hex characters, with a fixed error that never
   holds the value. P4-03 adds the optional `zones` (**Proposed** name): a list
-  of 0 to 10 zone ids, each exactly 32 lower-case hex characters, with no
-  repeats, with fixed errors that never hold a value. With none, the request
+  of 0 to 10 zones. An entry is the zone id as text, or a table
+  `{ id = "<ZONE_ID>", name = "example.com" }` (**Proposed** key names), and
+  both forms may be mixed. An id is exactly 32 lower-case hex characters; a name
+  is a lower-case DNS name of at most 253 characters; no id and no name is
+  repeated; any other key in the table is an error. The errors are fixed text
+  that never holds a value. With none, the request
   collector does not run and a leftover `cloudflare`/`zones` snapshot is
   removed (`r2` stays). `Debug` of the config prints `<set>` for the account id
-  and each zone id, and `--check` adds `Cloudflare zones N`, the count. The Cloudflare collector starts only when the table and the
+  and each zone id and name, and `--check` adds `Cloudflare zones N`, the count. The Cloudflare collector starts only when the table and the
   variable `NINJA_ADMIN_HUB_CLOUDFLARE_TOKEN` are both set; with one of them the
   hub logs one warning that names what is missing, and with neither it logs one
   info line, and the hub runs as before. When the collector does not run, the
@@ -2500,7 +2519,9 @@ short. The current UTC day is partial: the traffic day line of requests (a flow)
 leaves out a newest day of fewer than 24 hours, and the storage size line (a
 level, the largest value of the day) keeps it. A bucket that is in the trend but
 not in the snapshot is quiet this hour: its operations and egress show a dash.
-The hub holds zone ids only, so a zone shows by the start of its id; names would
-need a config label or a Cloudflare zones call with Zone:Read, left for a later
-task. Where the screen reads the storage answer's `truncated`, it shows "Showing
+A zone's name comes from the hub's config, beside its id: Cloudflare's List
+Zones route needs Zone Read, which the hub's token does not have. The name is
+put into the `zones` snapshot body from the configuration now loaded, so a new
+name shows at the first good pass after a restart. A zone with no name shows by
+the start of its id. Where the screen reads the storage answer's `truncated`, it shows "Showing
 the first 64 buckets."

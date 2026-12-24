@@ -13,13 +13,13 @@ import {
 	isPlain,
 	loadTrend,
 	type TrendLoad,
+	type TrendPoint,
 } from "./trend";
 
 export const STORAGE_TEXT = {
 	connecting: "Connecting to the hub…",
 	empty: "No buckets yet.",
 	noSize: "no size yet",
-	noTrend: "no trend yet",
 	trendFailed: "Cannot read the trend.",
 	truncated: "Showing the first 64 buckets.",
 	closed: "The stream has closed. Reload the page to try again.",
@@ -193,16 +193,23 @@ export function captionOf(s: Snapshot): string {
 	return `Hour ${hourText(a)}–${hourText(b)} UTC, ${dateText(a)}`;
 }
 
+/** A value and, on a second line, when it was last known. */
+export type Level = { text: string; note: string };
+
 export type StorageRow = {
 	bucket: string;
-	size: string;
-	objects: string;
+	size: Level;
+	objects: Level;
+	/** The total for the newest hour. */
 	operations: string;
-	egress: string;
+	/** The top action types; empty when there is none. */
+	actions: string;
+	downloaded: string;
+	uploaded: string;
 	/** Day sizes for the line (30 days); a level, so the partial day stays. */
-	sizeLine: (number | null)[];
-	/** Hour request totals for the line (48 hours). */
-	operationsLine: number[];
+	sizeLine: TrendPoint[];
+	/** Hour operation totals for the line (48 hours). */
+	operationsLine: TrendPoint[];
 };
 
 export type StorageView = {
@@ -247,10 +254,12 @@ function level(
 	pick: (p: StoragePoint) => number | null,
 	show: (n: number) => string,
 	none: string,
-): string {
-	if (now !== null) return show(now);
+): Level {
+	if (now !== null) return { text: show(now), note: "" };
 	const last = lastKnown(trend, pick);
-	return last === null ? none : `${show(last.value)} (last known ${last.at})`;
+	return last === null
+		? { text: none, note: "" }
+		: { text: show(last.value), note: `(last known ${last.at})` };
 }
 
 function topActions(ops: [string, number][]): string {
@@ -262,8 +271,8 @@ function topActions(ops: [string, number][]): string {
 
 /**
  * One row for each bucket in the snapshot or the trend, sorted by name. A
- * bucket only in the trend is quiet this hour: its operations and egress show
- * a dash.
+ * bucket only in the trend is quiet this hour: its operations, downloaded and
+ * uploaded show a dash.
  */
 export function storageView(
 	item: StreamItem | undefined,
@@ -280,11 +289,6 @@ export function storageView(
 	const rows = names.map((name): StorageRow => {
 		const s = bySnap.get(name);
 		const t = byTrend.get(name);
-		const ops = s
-			? s.operations_total === 0
-				? "0"
-				: `${formatCount(s.operations_total)} (${topActions(s.operations)})`
-			: NONE;
 		return {
 			bucket: name,
 			size: level(
@@ -301,12 +305,18 @@ export function storageView(
 				formatCount,
 				NONE,
 			),
-			operations: ops,
-			egress: s
-				? `down ${formatBytes(s.download_bytes)}, up ${formatBytes(s.upload_bytes)}`
-				: NONE,
-			sizeLine: (t?.day ?? []).map((p) => p.bytes),
-			operationsLine: (t?.hour ?? []).map((p) => p.operations_total),
+			operations: s ? formatCount(s.operations_total) : NONE,
+			actions: s && s.operations_total > 0 ? topActions(s.operations) : "",
+			downloaded: s ? formatBytes(s.download_bytes) : NONE,
+			uploaded: s ? formatBytes(s.upload_bytes) : NONE,
+			sizeLine: (t?.day ?? []).map((p) => ({
+				start_ms: p.start_ms,
+				value: p.bytes,
+			})),
+			operationsLine: (t?.hour ?? []).map((p) => ({
+				start_ms: p.start_ms,
+				value: p.operations_total,
+			})),
 		};
 	});
 	return {
